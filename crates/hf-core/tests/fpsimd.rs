@@ -11,7 +11,7 @@ use hf_core::linux::{Outcome, Process, DEFAULT_RAM};
 const FPSIMD: &[u8] = include_bytes!("fixtures/fpsimd.elf");
 
 fn run_guest() -> (Outcome, String) {
-    let mut p = Process::from_elf(FPSIMD, &["fpsimd"], &[], DEFAULT_RAM).unwrap();
+    let mut p = Process::from_elf(FPSIMD, &["fpsimd"], &[], DEFAULT_RAM, None).unwrap();
     let mut out = Vec::new();
     let r = p.run(&mut out, 500_000_000).unwrap_or_else(|f| panic!("guest faulted: {f}\noutput so far:\n{}", String::from_utf8_lossy(&out)));
     (r, String::from_utf8_lossy(&out).into_owned())

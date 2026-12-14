@@ -6,7 +6,7 @@ const SELFTEST: &[u8] = include_bytes!("fixtures/selftest.elf");
 
 #[test]
 fn selftest_elf_passes_all_checks() {
-    let mut p = Process::from_elf(SELFTEST, &["selftest", "hello", "android"], &["HOME=/"], DEFAULT_RAM).unwrap();
+    let mut p = Process::from_elf(SELFTEST, &["selftest", "hello", "android"], &["HOME=/"], DEFAULT_RAM, None).unwrap();
     let mut out = Vec::new();
     let r = p.run(&mut out, 100_000_000).expect("guest faulted");
     let out = String::from_utf8_lossy(&out);
@@ -20,6 +20,6 @@ fn selftest_elf_passes_all_checks() {
 fn rejects_non_aarch64_and_dynamic_binaries() {
     let mut x86 = SELFTEST.to_vec();
     x86[18] = 62; // EM_X86_64
-    assert!(Process::from_elf(&x86, &[], &[], DEFAULT_RAM).err().unwrap().contains("AArch64"));
-    assert!(Process::from_elf(b"not an elf", &[], &[], DEFAULT_RAM).is_err());
+    assert!(Process::from_elf(&x86, &[], &[], DEFAULT_RAM, None).err().unwrap().contains("AArch64"));
+    assert!(Process::from_elf(b"not an elf", &[], &[], DEFAULT_RAM, None).is_err());
 }

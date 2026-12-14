@@ -23,6 +23,8 @@ pub struct LoadedElf {
     pub start: u64,
     pub end: u64,
     pub bias: u64,
+    /// Requested dynamic linker (`PT_INTERP`), e.g. `/system/bin/linker64`.
+    pub interp: Option<String>,
 }
 
 fn u16_at(d: &[u8], o: usize) -> Result<u16, String> {
@@ -39,8 +41,23 @@ pub fn is_elf(data: &[u8]) -> bool {
     data.starts_with(b"\x7fELF")
 }
 
-/// Copy the `PT_LOAD` segments of `data` into `m`'s memory.
-pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
+struct Seg {
+    p_type: u32,
+    off: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+struct Parsed {
+    dynamic: bool,
+    entry: u64,
+    phoff: u64,
+    phent: u64,
+    segs: Vec<Seg>,
+}
+
+fn parse(data: &[u8]) -> Result<Parsed, String> {
     if !is_elf(data) {
         return Err("not an ELF file".into());
     }
@@ -50,58 +67,82 @@ pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
     if u16_at(data, 18)? != EM_AARCH64 {
         return Err("not an AArch64 ELF".into());
     }
-    let bias = match u16_at(data, 16)? {
-        ET_EXEC => 0,
-        ET_DYN => PIE_BIAS,
+    let dynamic = match u16_at(data, 16)? {
+        ET_EXEC => false,
+        ET_DYN => true,
         t => return Err(format!("unsupported ELF type {t}")),
     };
-    let entry = u64_at(data, 24)?;
-    let phoff = u64_at(data, 32)? as usize;
-    let phent = u16_at(data, 54)? as usize;
-    let phnum = u16_at(data, 56)? as usize;
+    let phoff = u64_at(data, 32)?;
+    let phent = u16_at(data, 54)? as u64;
+    let phnum = u16_at(data, 56)? as u64;
     if phent < 56 {
         return Err("bad program header size".into());
     }
+    let segs = (0..phnum)
+        .map(|k| {
+            let h = (phoff + k * phent) as usize;
+            Ok(Seg {
+                p_type: u32_at(data, h)?,
+                off: u64_at(data, h + 8)?,
+                vaddr: u64_at(data, h + 16)?,
+                filesz: u64_at(data, h + 32)?,
+                memsz: u64_at(data, h + 40)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Parsed { dynamic, entry: u64_at(data, 24)?, phoff, phent, segs })
+}
 
+/// Lowest and highest (exclusive) virtual address of the `PT_LOAD` segments,
+/// before relocation. Used to reserve space for a position-independent image.
+pub fn span(data: &[u8]) -> Result<(u64, u64), String> {
+    let p = parse(data)?;
+    let loads = p.segs.iter().filter(|s| s.p_type == PT_LOAD);
+    let lo = loads.clone().map(|s| s.vaddr).min().ok_or("no loadable segments")?;
+    let hi = loads.map(|s| s.vaddr + s.memsz).max().unwrap_or(lo);
+    Ok((lo, hi))
+}
+
+/// Load an executable; position-independent images go at [`PIE_BIAS`].
+pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
+    load_at(m, data, PIE_BIAS)
+}
+
+/// Copy the `PT_LOAD` segments of `data` into `m`'s memory. `ET_DYN` images
+/// are shifted by `dyn_bias`; `ET_EXEC` images load at their own addresses.
+pub fn load_at(m: &mut Machine, data: &[u8], dyn_bias: u64) -> Result<LoadedElf, String> {
+    let p = parse(data)?;
+    let bias = if p.dynamic { dyn_bias } else { 0 };
     let mut phdr = None;
+    let mut interp = None;
     let mut start = u64::MAX;
     let mut end = 0;
-    for k in 0..phnum {
-        let h = phoff + k * phent;
-        let p_type = u32_at(data, h)?;
-        let off = u64_at(data, h + 8)?;
-        let vaddr = u64_at(data, h + 16)?;
-        let filesz = u64_at(data, h + 32)?;
-        let memsz = u64_at(data, h + 40)?;
-        match p_type {
+    for s in &p.segs {
+        match s.p_type {
             PT_INTERP => {
-                let path = data
-                    .get(off as usize..(off + filesz) as usize)
-                    .map(|s| String::from_utf8_lossy(s).trim_end_matches('\0').to_string())
-                    .unwrap_or_default();
-                return Err(format!(
-                    "dynamically linked (needs {path}); only static executables are supported so far"
-                ));
+                interp = data
+                    .get(s.off as usize..(s.off + s.filesz) as usize)
+                    .map(|b| String::from_utf8_lossy(b).trim_end_matches('\0').to_string());
             }
-            PT_PHDR => phdr = Some(vaddr + bias),
+            PT_PHDR => phdr = Some(s.vaddr + bias),
             PT_LOAD => {
-                if filesz > memsz {
+                if s.filesz > s.memsz {
                     return Err("segment file size exceeds memory size".into());
                 }
                 let src = data
-                    .get(off as usize..(off + filesz) as usize)
+                    .get(s.off as usize..(s.off + s.filesz) as usize)
                     .ok_or("segment extends past end of file")?;
-                let addr = vaddr + bias;
+                let addr = s.vaddr + bias;
                 let oob = |a: u64| format!("segment does not fit in guest RAM (at {a:#x})");
                 m.load(addr, src).map_err(oob)?;
-                if memsz > filesz {
-                    m.load(addr + filesz, &vec![0; (memsz - filesz) as usize]).map_err(oob)?;
+                if s.memsz > s.filesz {
+                    m.load(addr + s.filesz, &vec![0; (s.memsz - s.filesz) as usize]).map_err(oob)?;
                 }
-                if phdr.is_none() && (off..off + filesz).contains(&(phoff as u64)) {
-                    phdr = Some(addr + (phoff as u64 - off));
+                if phdr.is_none() && (s.off..s.off + s.filesz).contains(&p.phoff) {
+                    phdr = Some(addr + (p.phoff - s.off));
                 }
                 start = start.min(addr);
-                end = end.max(addr + memsz);
+                end = end.max(addr + s.memsz);
             }
             _ => {}
         }
@@ -110,12 +151,13 @@ pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
         return Err("no loadable segments".into());
     }
     Ok(LoadedElf {
-        entry: entry + bias,
+        entry: p.entry + bias,
         phdr: phdr.unwrap_or(0),
-        phnum: phnum as u64,
-        phent: phent as u64,
+        phnum: p.segs.len() as u64,
+        phent: p.phent,
         start,
         end,
         bias,
+        interp,
     })
 }

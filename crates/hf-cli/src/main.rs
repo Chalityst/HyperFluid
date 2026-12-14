@@ -9,9 +9,12 @@ const USAGE: &str = "\
 hyperfluid - AArch64 emulator (early prototype)
 
 USAGE:
-    hf run <program> [--mem MiB] [--limit N] [--base ADDR] [--strace] [-- ARGS...]
-        Run a static AArch64 Linux ELF executable (or a raw binary loaded
+    hf run <program> [--root DIR] [--mem MiB] [--limit N] [--base ADDR] [--strace] [-- ARGS...]
+        Run an AArch64 Linux ELF executable (or a raw binary loaded
         at ADDR, default 0x400000) as a Linux user process.
+        --root DIR makes a host folder the guest's `/` (files, and the dynamic
+        linker and libraries of dynamically linked programs). With --root,
+        <program> may be a guest path such as /bin/busybox.
         --strace prints every syscall. Arguments after `--` go to the guest.
     hf bench [--iters N]
         Run a tight arithmetic loop and report interpreter speed (MIPS).
@@ -46,14 +49,34 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         Some(i) => (&args[..i], &args[i + 1..]),
         None => (args, &[][..]),
     };
-    let path = args.first().filter(|a| !a.starts_with("--")).ok_or("missing <program>")?;
+    // The program is the first argument that is neither a flag nor a flag's value.
+    let mut path = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--root" | "--mem" | "--limit" | "--base" => {
+                it.next();
+            }
+            s if s.starts_with("--") => {}
+            _ => {
+                path = Some(a);
+                break;
+            }
+        }
+    }
+    let path = path.ok_or("missing <program>")?;
+    let root = args.iter().position(|a| a == "--root").map(|i| args.get(i + 1).ok_or("--root needs a value")).transpose()?;
+    let root = root.map(std::path::PathBuf::from);
     let mem = flag(args, "--mem")?.map_or(DEFAULT_RAM, |m| m as usize * 1024 * 1024);
     let limit = flag(args, "--limit")?.unwrap_or(u64::MAX);
-    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // With --root, an absolute guest path like /bin/sh is looked up inside the root.
+    let in_root = root.as_ref().filter(|_| path.starts_with('/')).map(|r| r.join(path.trim_start_matches('/'))).filter(|p| p.is_file());
+    let host_path = in_root.unwrap_or_else(|| std::path::PathBuf::from(path));
+    let data = std::fs::read(&host_path).map_err(|e| format!("{}: {e}", host_path.display()))?;
     let mut p = if elf::is_elf(&data) {
         let mut argv = vec![path.as_str()];
         argv.extend(guest_args.iter().map(String::as_str));
-        Process::from_elf(&data, &argv, &["PATH=/system/bin", "ANDROID_ROOT=/system"], mem)?
+        Process::from_elf(&data, &argv, &["PATH=/system/bin:/bin:/usr/bin", "ANDROID_ROOT=/system", "HOME=/"], mem, root)?
     } else {
         let base = flag(args, "--base")?.unwrap_or(0x40_0000);
         let m = boot_raw(base, mem, &data).map_err(|a| format!("binary does not fit in RAM (at {a:#x})"))?;
@@ -65,7 +88,8 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     report(out, p.m.retired, t.elapsed().as_secs_f64());
     Ok(match out {
         Outcome::Exited(c) => c,
-        Outcome::Stopped(_) => 1,
+        Outcome::Signaled(s) => 128 + s,
+        Outcome::Deadlock | Outcome::Stopped(_) => 1,
     })
 }
 

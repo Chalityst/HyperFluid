@@ -1,0 +1,18 @@
+# Guest POSIX test: files and threads through raw Linux syscalls, run inside HyperFluid.
+# Build with guest/build.sh (not part of the host workspace).
+[package]
+name = "posix"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+debug = false
+strip = true
+
+[profile.dev]
+panic = "abort"

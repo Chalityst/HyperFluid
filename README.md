@@ -2,9 +2,10 @@
 
 A high-performance Android emulator written from scratch in Rust.
 
-> Status: **early prototype.** HyperFluid runs static ARM64 Linux executables
-> built by a real compiler, including floating-point and NEON (SIMD) code. It
-> does not boot Android yet.
+> Status: **early prototype.** HyperFluid runs ARM64 Linux executables built
+> by a real compiler, including floating-point/NEON code, files and threads.
+> Real dynamically linked programs work too: Alpine Linux's BusyBox runs
+> through musl's own dynamic linker. It does not boot Android yet.
 
 ## Why from scratch
 
@@ -13,7 +14,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: static ELF loading, process stack, memory and basic syscalls work; files, threads, signals and dynamic linking to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, threads and futexes work; signals, fork/exec, sockets and pipes to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -27,12 +28,13 @@ one can be measured and optimized on its own:
 
 ```
 crates/
-  hf-core/   CPU, decoder, FP/SIMD, memory, ELF loader, Linux process layer, test assembler
+  hf-core/   CPU, decoder, FP/SIMD, memory, ELF loader, Linux process layer, filesystem, test assembler
   hf-cli/    `hf` binary: run programs, benchmark
 guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
+  posix/     files and threads test program (raw syscalls, clone, futex mutex)
 ```
 
 Key design choices in `hf-core`:
@@ -59,6 +61,20 @@ bit-exact on any CPU: the host test compiles the same file natively and
 requires HyperFluid's output to match **bit for bit**. Arm-specific behavior
 (default NaN, fused multiply-add, rounding modes, square root) is checked
 inside the guest.
+
+### Real-world check: Alpine Linux
+
+`crates/hf-core/tests/alpine.rs` runs Alpine's BusyBox (a dynamically linked
+musl program) through musl's real dynamic linker: `echo`, `uname`, shell
+loops, `awk` with floating point, `expr`, `cat`, `ls`, `sha256sum`. The Alpine
+files are not checked in (BusyBox is GPL), so the test is opt-in:
+
+```sh
+./guest/fetch-alpine.sh /path/to/alpine-root     # ~4 MB, SHA-256 verified
+HF_ALPINE_ROOT=/path/to/alpine-root cargo test --test alpine
+```
+
+Shell pipelines (`a | b`) don't work yet: they need pipes and `fork`/`exec`.
 
 ## Supported AArch64 subset
 
@@ -96,14 +112,31 @@ arithmetic, compares, rounding, conversions and reciprocal estimates.
 Not yet: half precision, crypto (AES/SHA), polynomial multiply-long,
 saturating shifts by register; MMU and exception levels.
 
-## Linux syscalls
+## Linux process layer
 
-`read` (stdin at EOF), `write`, `writev`, `exit`, `exit_group`, `brk`,
-anonymous `mmap`, `munmap`, `mprotect`, `madvise`, `clock_gettime`, `uname`,
-`getrandom`, `getpid`/`gettid`/`getuid` and friends, `set_tid_address`,
-`set_robust_list`, `futex`, signal setup (accepted, no delivery yet).
-File access returns `ENOENT` until the filesystem layer exists. Unknown
-syscalls return `ENOSYS`; run with `--strace` to see them.
+- **Filesystem:** `--root DIR` makes a host folder the guest's `/`. Paths are
+  normalized so `..` cannot climb out of it. `/dev/null`, `/dev/zero` and
+  `/dev/urandom` are virtual. Supported: `openat`, `close`, `read(v)`,
+  `write(v)`, `pread64`/`pwrite64`, `lseek`, `fstat`/`newfstatat`,
+  `getdents64`, `mkdirat`, `unlinkat`, `renameat(2)`, `ftruncate`, `fsync`,
+  `faccessat`, `chdir`/`getcwd`, `dup`/`dup3`/`fcntl`, `readlinkat`
+  (`/proc/self/exe`). Symlinks, permissions and pipes are not modeled yet.
+- **Memory:** `brk`, anonymous and file-backed `mmap` (copied in; `MAP_SHARED`
+  writes are not written back yet), `munmap`, `mprotect`/`madvise` (no-ops:
+  there is no MMU yet).
+- **Threads:** `clone` with `CLONE_VM` (TLS, set/clear child tid), `futex`
+  (wait, wake, bitset, requeue), `sched_yield`, `exit` vs `exit_group`.
+  Threads run one at a time, switching every 20,000 instructions or when
+  they block, so runs are deterministic and reproducible. `fork` is not
+  supported yet.
+- **Dynamic linking:** a program with `PT_INTERP` (e.g. `/system/bin/linker64`)
+  gets its interpreter loaded from the guest root, with `AT_BASE`/`AT_ENTRY`
+  set as Linux does; the dynamic linker then maps the libraries itself.
+  Verified with musl's `ld-musl-aarch64.so.1` (Alpine Linux).
+- **Other:** `clock_gettime`, `uname`, `getrandom`, `sysinfo`, `prlimit64`,
+  ids, `set_robust_list`, signal setup (accepted, no delivery yet; `kill`
+  and `abort()` terminate the process). Unknown syscalls return `ENOSYS`;
+  run with `--strace` to see them.
 
 ## Usage
 
@@ -112,10 +145,19 @@ cargo test
 cargo run --release -p hf-cli -- bench
 cargo run --release -p hf-cli -- run crates/hf-core/tests/fixtures/fpsimd.elf
 cargo run --release -p hf-cli -- run crates/hf-core/tests/fixtures/selftest.elf --strace -- hello
+cargo run --release -p hf-cli -- run --root some/folder crates/hf-core/tests/fixtures/posix.elf
 ```
 
-`hf run` takes a static AArch64 ELF executable, or a raw little-endian image
-with `--base ADDR`. Arguments after `--` are passed to the guest.
+`hf run` takes an AArch64 ELF executable (static, static-PIE or dynamically
+linked), or a raw little-endian image with `--base ADDR`. With `--root DIR`,
+the program may also be a guest path such as `/bin/sh`. Arguments after `--`
+are passed to the guest.
+
+Run Alpine's BusyBox (after `./guest/fetch-alpine.sh`):
+
+```sh
+hf run --root /path/to/alpine-root /bin/busybox -- sh -c 'echo hello; ls /lib'
+```
 
 To rebuild the guest programs (needs
 `rustup target add aarch64-unknown-none-softfloat aarch64-unknown-none`):

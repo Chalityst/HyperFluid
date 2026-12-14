@@ -5,7 +5,8 @@
 //! - [`machine`]: CPU state, per-page decoded-instruction cache, interpreter loop
 //! - [`memory`]: guest RAM
 //! - [`elf`]: ELF64 executable loader
-//! - [`linux`]: Linux user-mode syscall ABI (the path to running Android binaries)
+//! - [`linux`]: Linux user-mode process: syscalls, threads, futexes, dynamic-linker loading
+//! - [`vfs`]: guest filesystem and file descriptors
 //! - [`asm`]: small encoder used by tests and benchmarks
 
 pub mod asm;
@@ -16,6 +17,7 @@ pub mod linux;
 pub mod machine;
 pub mod memory;
 pub mod simd;
+pub mod vfs;
 
 pub use machine::{Cpu, Exit, Fault, Machine};
 pub use memory::Memory;

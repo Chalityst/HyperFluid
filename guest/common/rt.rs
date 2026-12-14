@@ -2,6 +2,8 @@
 //! `_start`, syscalls, a brk-based heap, `println!` and a panic handler.
 //! The including crate provides `fn main(args: &[&str]) -> i32`.
 
+#![allow(dead_code)]
+
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, naked_asm};
@@ -11,6 +13,17 @@ pub unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
     let r: i64;
     asm!("svc 0", in("x8") n, inlateout("x0") a => r, in("x1") b, in("x2") c, options(nostack));
     r
+}
+
+pub unsafe fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let r: i64;
+    asm!("svc 0", in("x8") n, inlateout("x0") a => r, in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f, options(nostack));
+    r
+}
+
+/// Exit only the calling thread (Linux `exit`, not `exit_group`).
+pub fn thread_exit(code: i32) -> ! {
+    unsafe { asm!("svc 0", in("x8") 93u64, in("x0") code as u64, options(noreturn, nostack)) }
 }
 
 pub fn write(fd: u64, buf: &[u8]) {
