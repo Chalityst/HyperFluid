@@ -85,7 +85,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     p.trace = args.iter().any(|a| a == "--strace");
     let t = Instant::now();
     let out = p.run(&mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
-    report(out, p.m.retired, t.elapsed().as_secs_f64());
+    report(out, p.instructions(), t.elapsed().as_secs_f64());
     Ok(match out {
         Outcome::Exited(c) => c,
         Outcome::Signaled(s) => 128 + s,
@@ -116,7 +116,7 @@ fn cmd_bench(args: &[String]) -> Result<i32, String> {
     let mut p = Process::from_machine(m, 0x40_0000 + code.len() as u64);
     let t = Instant::now();
     let out = p.run(&mut std::io::sink(), u64::MAX).map_err(|f| f.to_string())?;
-    report(out, p.m.retired, t.elapsed().as_secs_f64());
+    report(out, p.instructions(), t.elapsed().as_secs_f64());
     Ok(0)
 }
 

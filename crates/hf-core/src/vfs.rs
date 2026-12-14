@@ -5,17 +5,23 @@
 //! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
 //! Without a root, only the virtual devices exist.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
+use std::rc::Rc;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub mod errno {
     pub const ENOENT: i64 = 2;
+    pub const ESRCH: i64 = 3;
+    pub const ENOEXEC: i64 = 8;
     pub const EIO: i64 = 5;
     pub const EBADF: i64 = 9;
     pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
+    pub const E2BIG: i64 = 7;
     pub const EACCES: i64 = 13;
     pub const EFAULT: i64 = 14;
     pub const EEXIST: i64 = 17;
@@ -26,10 +32,14 @@ pub mod errno {
     pub const EMFILE: i64 = 24;
     pub const ENOTTY: i64 = 25;
     pub const ESPIPE: i64 = 29;
+    pub const EPIPE: i64 = 32;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECHILD: i64 = 10;
+    /// Internal, never returned to the guest: the call must wait (the
+    /// process layer blocks the thread and retries the syscall later).
+    pub const EBLOCK: i64 = 1 << 20;
 }
 use errno::*;
 
@@ -39,9 +49,11 @@ pub const O_CREAT: u64 = 0o100;
 pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
+pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o40000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
+const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
@@ -70,11 +82,78 @@ pub enum Dev {
     Random,
 }
 
+/// Capacity of a pipe buffer, as on Linux.
+pub const PIPE_CAP: usize = 64 * 1024;
+
+/// A pipe's buffer, shared by its read and write ends (in any process).
+#[derive(Default)]
+pub struct Pipe {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+/// One end of a pipe. Copies (dup, fork) and drops (close, exit, exec with
+/// O_CLOEXEC) keep the reader/writer counts that give EOF and EPIPE.
+pub struct PipeEnd {
+    pipe: Rc<RefCell<Pipe>>,
+    write: bool,
+}
+
+impl PipeEnd {
+    fn new(pipe: &Rc<RefCell<Pipe>>, write: bool) -> Self {
+        let mut p = pipe.borrow_mut();
+        if write {
+            p.writers += 1;
+        } else {
+            p.readers += 1;
+        }
+        Self { pipe: pipe.clone(), write }
+    }
+}
+
+impl Clone for PipeEnd {
+    fn clone(&self) -> Self {
+        Self::new(&self.pipe, self.write)
+    }
+}
+
+/// What a blocked thread waits for on a pipe: data (or EOF) to read, or room
+/// (or no readers left) to write.
+#[derive(Clone)]
+pub struct PipeWait {
+    pipe: Rc<RefCell<Pipe>>,
+    write: bool,
+}
+
+impl PipeWait {
+    pub fn ready(&self) -> bool {
+        let p = self.pipe.borrow();
+        if self.write {
+            p.readers == 0 || p.buf.len() < PIPE_CAP
+        } else {
+            p.writers == 0 || !p.buf.is_empty()
+        }
+    }
+}
+
+impl Drop for PipeEnd {
+    fn drop(&mut self) {
+        let mut p = self.pipe.borrow_mut();
+        if self.write {
+            p.writers -= 1;
+        } else {
+            p.readers -= 1;
+        }
+    }
+}
+
 pub enum Node {
     Stdin,
     Stdout,
     Stderr,
     Dev(Dev),
+    Pipe(PipeEnd),
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -98,6 +177,10 @@ pub struct Stat {
 }
 
 impl Stat {
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170000 == S_IFDIR
+    }
+
     /// Serialize as the AArch64 (asm-generic) 128-byte `struct stat`.
     pub fn to_bytes(&self) -> [u8; 128] {
         let mut b = [0u8; 128];
@@ -261,17 +344,63 @@ impl Vfs {
         Ok(())
     }
 
-    pub fn dup(&mut self, fd: i64, min: usize, exact: Option<usize>, cloexec: bool) -> Result<i64, i64> {
-        let f = self.fd(fd)?;
+    /// A new descriptor for the same open file (shared offset, like POSIX `dup`).
+    fn copy_fd(f: &Fd, cloexec: bool) -> Result<Fd, i64> {
         let node = match &f.node {
             Node::Stdin => Node::Stdin,
             Node::Stdout => Node::Stdout,
             Node::Stderr => Node::Stderr,
             Node::Dev(d) => Node::Dev(*d),
+            Node::Pipe(e) => Node::Pipe(e.clone()),
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
         };
-        let new = Fd { node, path: f.path.clone(), flags: f.flags, cloexec };
+        Ok(Fd { node, path: f.path.clone(), flags: f.flags, cloexec })
+    }
+
+    /// The descriptor table a `fork`ed child inherits.
+    pub fn fork(&self) -> Result<Vfs, i64> {
+        let fds = self.fds.iter().map(|f| f.as_ref().map(|f| Self::copy_fd(f, f.cloexec)).transpose()).collect::<Result<_, _>>()?;
+        Ok(Vfs { root: self.root.clone(), cwd: self.cwd.clone(), fds, rng: self.rng ^ 0x9e37_79b9 })
+    }
+
+    /// Close every descriptor marked close-on-exec (at `execve`).
+    pub fn close_on_exec(&mut self) {
+        for f in &mut self.fds {
+            if f.as_ref().is_some_and(|f| f.cloexec) {
+                *f = None;
+            }
+        }
+    }
+
+    /// The pipe a blocking call on `fd` waits for.
+    pub fn wait_on(&self, fd: i64) -> Option<PipeWait> {
+        match &self.fd(fd).ok()?.node {
+            Node::Pipe(e) => Some(PipeWait { pipe: e.pipe.clone(), write: e.write }),
+            _ => None,
+        }
+    }
+
+    /// `F_SETFL`: only O_NONBLOCK and O_APPEND can change.
+    pub fn set_status_flags(&mut self, fd: i64, flags: u64) -> Result<(), i64> {
+        let f = self.fd_mut(fd)?;
+        let m = O_NONBLOCK | O_APPEND;
+        f.flags = (f.flags & !m) | (flags & m);
+        Ok(())
+    }
+
+    /// Create a pipe; returns (read fd, write fd).
+    pub fn pipe(&mut self, flags: u64) -> Result<(i64, i64), i64> {
+        let p = Rc::new(RefCell::new(Pipe::default()));
+        let cloexec = flags & O_CLOEXEC != 0;
+        let nb = flags & O_NONBLOCK;
+        let r = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, false)), path: "pipe:".into(), flags: nb, cloexec }, 0)?;
+        let w = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, true)), path: "pipe:".into(), flags: 1 | nb, cloexec }, 0)?;
+        Ok((r, w))
+    }
+
+    pub fn dup(&mut self, fd: i64, min: usize, exact: Option<usize>, cloexec: bool) -> Result<i64, i64> {
+        let new = Self::copy_fd(self.fd(fd)?, cloexec)?;
         match exact {
             Some(i) => {
                 if i >= 1024 {
@@ -315,6 +444,23 @@ impl Vfs {
                 }
                 Ok(buf.len())
             }
+            Node::Pipe(e) => {
+                let mut p = e.pipe.borrow_mut();
+                if p.buf.is_empty() {
+                    return if p.writers == 0 || buf.is_empty() {
+                        Ok(0)
+                    } else if f.flags & O_NONBLOCK != 0 {
+                        Err(EAGAIN)
+                    } else {
+                        Err(EBLOCK)
+                    };
+                }
+                let n = buf.len().min(p.buf.len());
+                for (d, s) in buf.iter_mut().zip(p.buf.drain(..n)) {
+                    *d = s;
+                }
+                Ok(n)
+            }
             Node::File(h) => h.read(buf).map_err(|e| io_errno(&e)),
             Node::Dir(..) => Err(EISDIR),
         }
@@ -350,6 +496,20 @@ impl Vfs {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) => Err(EBADF),
             Node::Dev(_) => Ok(WriteTo::Done(data.len() as i64)),
+            Node::Pipe(e) if !e.write => Err(EBADF),
+            Node::Pipe(e) => {
+                let mut p = e.pipe.borrow_mut();
+                if p.readers == 0 {
+                    return Err(EPIPE);
+                }
+                let space = PIPE_CAP - p.buf.len();
+                if space == 0 {
+                    return Err(if f.flags & O_NONBLOCK != 0 { EAGAIN } else { EBLOCK });
+                }
+                let n = space.min(data.len());
+                p.buf.extend(&data[..n]);
+                Ok(WriteTo::Done(n as i64))
+            }
             Node::File(h) => h.write(data).map(|n| WriteTo::Done(n as i64)).map_err(|e| io_errno(&e)),
         }
     }
@@ -412,6 +572,7 @@ impl Vfs {
     pub fn fstat(&self, fd: i64) -> Result<Stat, i64> {
         let f = self.fd(fd)?;
         match &f.node {
+            Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }

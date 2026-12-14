@@ -175,6 +175,13 @@ impl Machine {
         Self { cpu: Cpu::default(), mem, icache, retired: 0 }
     }
 
+    /// A copy for `fork`: same registers and memory contents, fresh decode cache.
+    pub fn fork(&self) -> Self {
+        let mut m = Machine::new(self.mem.fork());
+        m.cpu = self.cpu.clone();
+        m
+    }
+
     /// Copy bytes into guest memory (invalidating any cached decode there).
     pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
         self.mem.load_bytes(addr, bytes)?;

@@ -3,9 +3,10 @@
 A high-performance Android emulator written from scratch in Rust.
 
 > Status: **early prototype.** HyperFluid runs ARM64 Linux executables built
-> by a real compiler, including floating-point/NEON code, files and threads.
-> Real dynamically linked programs work too: Alpine Linux's BusyBox runs
-> through musl's own dynamic linker. It does not boot Android yet.
+> by a real compiler, including floating-point/NEON code, files, threads and
+> processes. Real dynamically linked programs work too: Alpine Linux's
+> BusyBox shell runs pipelines like `seq 1 2000 | sort -rn | head -1` through
+> musl's own dynamic linker. It does not boot Android yet.
 
 ## Why from scratch
 
@@ -14,7 +15,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, threads and futexes work; signals, fork/exec, sockets and pipes to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, pipes, threads, futexes, fork/exec/wait work; signal handlers, sockets, poll and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -34,7 +35,7 @@ guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
-  posix/     files and threads test program (raw syscalls, clone, futex mutex)
+  posix/     files, threads and processes test program (raw syscalls: clone, futex, fork, pipe, execve)
 ```
 
 Key design choices in `hf-core`:
@@ -66,15 +67,17 @@ inside the guest.
 
 `crates/hf-core/tests/alpine.rs` runs Alpine's BusyBox (a dynamically linked
 musl program) through musl's real dynamic linker: `echo`, `uname`, shell
-loops, `awk` with floating point, `expr`, `cat`, `ls`, `sha256sum`. The Alpine
-files are not checked in (BusyBox is GPL), so the test is opt-in:
+loops, `awk` with floating point, `expr`, `cat`, `ls`, `sha256sum`, and shell
+pipelines, command substitution and `xargs` (fork, exec, pipes, SIGPIPE). The
+Alpine files are not checked in (BusyBox is GPL), so the test is opt-in:
 
 ```sh
 ./guest/fetch-alpine.sh /path/to/alpine-root     # ~4 MB, SHA-256 verified
 HF_ALPINE_ROOT=/path/to/alpine-root cargo test --test alpine
 ```
 
-Shell pipelines (`a | b`) don't work yet: they need pipes and `fork`/`exec`.
+The script turns the tarball's symlinks (`/bin/sh` -> `/bin/busybox`, ...) into
+hard links inside the root, since the guest filesystem has no symlinks yet.
 
 ## Supported AArch64 subset
 
@@ -120,22 +123,30 @@ saturating shifts by register; MMU and exception levels.
   `write(v)`, `pread64`/`pwrite64`, `lseek`, `fstat`/`newfstatat`,
   `getdents64`, `mkdirat`, `unlinkat`, `renameat(2)`, `ftruncate`, `fsync`,
   `faccessat`, `chdir`/`getcwd`, `dup`/`dup3`/`fcntl`, `readlinkat`
-  (`/proc/self/exe`). Symlinks, permissions and pipes are not modeled yet.
+  (`/proc/self/exe`), `pipe2`. Symlinks and permissions are not modeled yet.
 - **Memory:** `brk`, anonymous and file-backed `mmap` (copied in; `MAP_SHARED`
   writes are not written back yet), `munmap`, `mprotect`/`madvise` (no-ops:
   there is no MMU yet).
 - **Threads:** `clone` with `CLONE_VM` (TLS, set/clear child tid), `futex`
   (wait, wake, bitset, requeue), `sched_yield`, `exit` vs `exit_group`.
   Threads run one at a time, switching every 20,000 instructions or when
-  they block, so runs are deterministic and reproducible. `fork` is not
-  supported yet.
+  they block, so runs are deterministic and reproducible.
+- **Processes:** `fork` (and `vfork`, as a copy), `execve` (ELF and `#!`
+  scripts; close-on-exec honored), `wait4` (incl. `WNOHANG`), `getppid`.
+  Each process has its own memory and file table; `fork` copies only the
+  pages that were written. Processes are scheduled like threads. Reading an
+  empty pipe, writing a full one or waiting for a running child blocks the
+  thread, and the syscall reruns once it can make progress. Writing to a
+  pipe with no readers raises SIGPIPE. A crash in a child kills only that
+  child (SIGSEGV/SIGILL), as on Linux.
 - **Dynamic linking:** a program with `PT_INTERP` (e.g. `/system/bin/linker64`)
   gets its interpreter loaded from the guest root, with `AT_BASE`/`AT_ENTRY`
   set as Linux does; the dynamic linker then maps the libraries itself.
   Verified with musl's `ld-musl-aarch64.so.1` (Alpine Linux).
 - **Other:** `clock_gettime`, `uname`, `getrandom`, `sysinfo`, `prlimit64`,
-  ids, `set_robust_list`, signal setup (accepted, no delivery yet; `kill`
-  and `abort()` terminate the process). Unknown syscalls return `ENOSYS`;
+  ids, `set_robust_list`, `umask`, process groups (stubbed), signal setup
+  (dispositions tracked, no handler delivery yet; `kill` and `abort()`
+  terminate the target process). Unknown syscalls return `ENOSYS`;
   run with `--strace` to see them.
 
 ## Usage
@@ -156,7 +167,7 @@ are passed to the guest.
 Run Alpine's BusyBox (after `./guest/fetch-alpine.sh`):
 
 ```sh
-hf run --root /path/to/alpine-root /bin/busybox -- sh -c 'echo hello; ls /lib'
+hf run --root /path/to/alpine-root /bin/sh -- -c 'ls /bin | wc -l; echo hi | tr a-z A-Z'
 ```
 
 To rebuild the guest programs (needs

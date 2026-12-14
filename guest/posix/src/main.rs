@@ -1,7 +1,9 @@
-//! HyperFluid POSIX guest test: files and threads through raw Linux syscalls.
+//! HyperFluid POSIX guest test: files, threads and processes through raw
+//! Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
-//! the host test). Writes `/out.txt`, which the host test checks afterwards.
+//! the host test) and a copy of itself as `/posix` (for `execve`). Writes
+//! `/out.txt`, which the host test checks afterwards.
 //! Exit status = number of failed checks.
 
 #![no_std]
@@ -74,6 +76,26 @@ fn futex_wait(a: &AtomicU32, val: u32) {
 fn futex_wake(a: &AtomicU32, n: u32) {
     sys(98, [a as *const _ as u64, 1 | 128, n as u64, 0, 0, 0]);
 }
+fn fork() -> i64 {
+    sys(220, [17, 0, 0, 0, 0, 0]) // clone(SIGCHLD): a new process
+}
+fn pipe(flags: u64) -> (i64, i64) {
+    let mut fds = [0i32; 2];
+    let r = sys(59, [fds.as_mut_ptr() as u64, flags, 0, 0, 0, 0]);
+    assert!(r == 0);
+    (fds[0] as i64, fds[1] as i64)
+}
+/// wait4(pid): (reaped pid, status word).
+fn wait(pid: i64, options: u64) -> (i64, u32) {
+    let mut status = 0u32;
+    let r = sys(260, [pid as u64, &mut status as *mut u32 as u64, options, 0, 0, 0]);
+    (r, status)
+}
+fn exit_now(code: i32) -> ! {
+    sys(94, [code as u64, 0, 0, 0, 0, 0]);
+    unreachable!()
+}
+
 fn read_all(path: &str) -> Option<Vec<u8>> {
     let fd = open(path, O_RDONLY);
     if fd < 0 {
@@ -168,7 +190,17 @@ unsafe fn spawn(stack_top: u64, ctid: &AtomicU32, f: extern "C" fn(usize) -> !, 
     r
 }
 
-fn main(_args: &[&str]) -> i32 {
+/// Mode used by the execve check: `/posix exec-child <fd>` exits 33 when
+/// `fd` (opened O_CLOEXEC before exec) was closed by the exec, else 34.
+fn exec_child(args: &[&str]) -> i32 {
+    let fd: u64 = args[2].parse().unwrap_or(0);
+    if sys(25, [fd, 1, 0, 0, 0, 0]) == -9 { 33 } else { 34 } // fcntl(F_GETFD) == EBADF
+}
+
+fn main(args: &[&str]) -> i32 {
+    if args.len() >= 3 && args[1] == "exec-child" {
+        return exec_child(args);
+    }
     let mut failures = 0;
     let mut check = |name: &str, ok: bool| {
         println!("[{}] {name}", if ok { " ok " } else { "FAIL" });
@@ -269,6 +301,111 @@ fn main(_args: &[&str]) -> i32 {
     check("each thread has its own tid", tids.len() == THREADS && tids[0] > 1000);
     check("threads really interleaved (lock was contended)", CONTENDED.load(Relaxed) > 0);
     check("main thread tid is the pid", sys(178, [0; 6]) == sys(172, [0; 6]));
+
+    // ---------------- processes
+    let me = sys(172, [0; 6]);
+    check("wait4 with no children gives ECHILD", wait(-1, 0).0 == -10);
+
+    // fork + pipe: the child reports through the pipe and its exit status.
+    let (r, w) = pipe(0);
+    let child = fork();
+    if child == 0 {
+        close(r);
+        let ppid_ok = sys(173, [0; 6]) == me;
+        let own_pid = sys(172, [0; 6]) != me;
+        write(w, b"hello from the child");
+        exit_now(if ppid_ok && own_pid { 42 } else { 43 });
+    }
+    check("fork returns the child's pid", child > me);
+    close(w);
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = read(r, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n as usize]);
+    }
+    close(r);
+    check("read the child's message until EOF", got == b"hello from the child");
+    let (pid, status) = wait(-1, 0);
+    check("wait4 reaps the child with exit status 42", pid == child && status == 42 << 8);
+
+    // A transfer bigger than the pipe buffer: both sides must block and resume.
+    const BIG: usize = 300_000;
+    let (r, w) = pipe(0);
+    let child = fork();
+    if child == 0 {
+        close(r);
+        let chunk: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let mut sent = 0;
+        while sent < BIG {
+            // Writes may be short when the pipe is nearly full: resume mid-chunk.
+            let off = sent % chunk.len();
+            let n = write(w, &chunk[off..(off + BIG - sent).min(chunk.len())]);
+            if n <= 0 {
+                exit_now(1);
+            }
+            sent += n as usize;
+        }
+        exit_now(0);
+    }
+    close(w);
+    check("WNOHANG on a running child returns 0", wait(child, 1).0 == 0);
+    let (mut total, mut sum) = (0usize, 0u64);
+    let mut buf = vec![0u8; 7_000];
+    loop {
+        let n = read(r, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        for &b in &buf[..n as usize] {
+            sum = sum.wrapping_mul(31).wrapping_add(b as u64);
+        }
+        total += n as usize;
+    }
+    close(r);
+    let mut want = 0u64;
+    for i in 0..BIG {
+        want = want.wrapping_mul(31).wrapping_add(((i % 10_000) % 251) as u64);
+    }
+    check("300 KB through a 64 KB pipe arrives intact", total == BIG && sum == want);
+    check("big-transfer child exits 0", wait(child, 0) == (child, 0));
+
+    // Writing to a pipe nobody reads kills the writer with SIGPIPE.
+    let (r, w) = pipe(0);
+    let child = fork();
+    if child == 0 {
+        close(r);
+        loop {
+            write(w, &[0u8; 4096]);
+        }
+    }
+    close(r);
+    close(w);
+    let (pid, status) = wait(child, 0);
+    check("writer to a closed pipe dies of SIGPIPE", pid == child && status == 13);
+
+    // execve: the child becomes a fresh copy of this program, and a
+    // close-on-exec descriptor does not survive the exec.
+    let child = fork();
+    if child == 0 {
+        let (_, wfd) = pipe(0o2000000); // O_CLOEXEC
+        let mut fd_arg = String::new();
+        let _ = core::fmt::write(&mut fd_arg, format_args!("{wfd}"));
+        let (path, a1, a2) = (c("/posix"), c("exec-child"), c(&fd_arg));
+        let argv = [path.as_ptr() as u64, a1.as_ptr() as u64, a2.as_ptr() as u64, 0];
+        let env = c("HF_EXEC=1");
+        let envp = [env.as_ptr() as u64, 0];
+        sys(221, [path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0]);
+        exit_now(99); // execve failed
+    }
+    let (pid, status) = wait(child, 0);
+    check("execve runs the new program (and closes O_CLOEXEC fds)", pid == child && status == 33 << 8);
+    let p = c("/no/such/program");
+    let argv = [p.as_ptr() as u64, 0];
+    check("execve of a missing file gives ENOENT", sys(221, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]) == -ENOENT);
 
     let _ = vec![0u8; 1]; // keep alloc linked
     println!("{failures} checks failed");

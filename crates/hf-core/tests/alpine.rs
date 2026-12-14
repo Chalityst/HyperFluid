@@ -60,3 +60,28 @@ fn busybox_through_musl_dynamic_linker() {
     let (r, _) = busybox(&root, &["ls", "/nonexistent"]);
     assert_eq!(r, Outcome::Exited(1));
 }
+
+#[test]
+fn shell_pipelines_fork_and_exec() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ALPINE_ROOT (see guest/fetch-alpine.sh)");
+        return;
+    };
+    assert!(root.join("usr/bin/tr").is_file(), "re-run guest/fetch-alpine.sh: applet links (/usr/bin/tr ...) are missing");
+    let cases: &[(&str, &str)] = &[
+        ("echo a | cat", "a\n"),
+        ("echo banana apple cherry | tr ' ' '\\n' | sort | xargs", "apple banana cherry\n"),
+        ("x=$(echo hello | tr a-z A-Z); echo \"got $x\"", "got HELLO\n"),
+        ("echo compress me | gzip -c | gzip -dc", "compress me\n"),
+        ("yes | head -2", "y\ny\n"), // yes dies of SIGPIPE
+        ("sh -c 'exit 7'; echo $?", "7\n"),
+        ("nosuchcmd 2>/dev/null; echo $?", "127\n"),
+        ("(echo sub; echo shell) | wc -l", "2\n"),
+        ("seq 1 2000 | sort -rn | head -1", "2000\n"),
+    ];
+    for (script, want) in cases {
+        let (r, out) = busybox(&root, &["sh", "-c", script]);
+        assert_eq!(r, Outcome::Exited(0), "sh -c {script:?}: {out}");
+        assert_eq!(&out, want, "sh -c {script:?}");
+    }
+}

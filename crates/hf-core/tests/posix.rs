@@ -1,4 +1,5 @@
-//! Files and threads: runs guest/posix with a temporary host folder as its `/`.
+//! Files, threads and processes: runs guest/posix with a temporary host
+//! folder as its `/`.
 
 use std::path::PathBuf;
 
@@ -14,9 +15,10 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 #[test]
-fn files_and_threads() {
+fn files_threads_and_processes() {
     let root = temp_root("posix");
     std::fs::write(root.join("input.txt"), "seed file from the host\n").unwrap();
+    std::fs::write(root.join("posix"), POSIX).unwrap(); // the guest execs itself
 
     let mut p = Process::from_elf(POSIX, &["/posix"], &[], DEFAULT_RAM, Some(root.clone())).unwrap();
     let mut out = Vec::new();

@@ -9,6 +9,12 @@
 //! a fixed instruction slice or when it blocks (futex wait, yield, exit).
 //! Runs are therefore reproducible.
 //!
+//! Processes (`fork`, `execve`, `wait4`) each get their own memory and file
+//! table and are scheduled the same way. The running process's state lives in
+//! [`Process`] itself; the others are parked and swapped in when they run.
+//! A syscall that must wait (an empty pipe, a child still running) blocks its
+//! thread and is re-executed once it can make progress.
+//!
 //! Guest address-space layout (one flat RAM region):
 //!
 //! ```text
@@ -22,7 +28,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::elf::{self, LoadedElf};
 use crate::machine::{Cpu, Exit, Fault, Machine};
 use crate::memory::Memory;
-use crate::vfs::{errno::*, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
+use crate::vfs::{errno::*, PipeWait, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
 pub const RAM_BASE: u64 = 0x1_0000;
@@ -39,6 +45,7 @@ mod nr {
     pub const DUP: u64 = 23;
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
+    pub const PIPE2: u64 = 59;
     pub const IOCTL: u64 = 29;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
@@ -76,8 +83,13 @@ mod nr {
     pub const SIGALTSTACK: u64 = 132;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
+    pub const GETSID: u64 = 156;
+    pub const SETSID: u64 = 157;
     pub const UNAME: u64 = 160;
     pub const GETRLIMIT: u64 = 163;
+    pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
     pub const GETPID: u64 = 172;
     pub const GETPPID: u64 = 173;
@@ -90,6 +102,7 @@ mod nr {
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
     pub const CLONE: u64 = 220;
+    pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
@@ -130,10 +143,14 @@ mod clone_flags {
     pub const CLONE_SETTLS: u64 = 0x80000;
     pub const CLONE_PARENT_SETTID: u64 = 0x100000;
     pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+    pub const CLONE_VFORK: u64 = 0x4000;
     pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 }
 
 const PID: u64 = 1000;
+const SIGPIPE: usize = 13;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -141,17 +158,49 @@ pub enum Outcome {
     Exited(i32),
     /// The guest was killed by this signal (`abort()` raises SIGABRT, 6).
     Signaled(i32),
-    /// Every thread is blocked on a futex with no timeout.
+    /// Every thread is blocked (futex, pipe, wait) and nothing can wake it.
     Deadlock,
     /// The guest stopped on BRK/HLT, or the instruction budget ran out.
     Stopped(Exit),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a process ended.
+#[derive(Clone, Copy)]
+enum Term {
+    Code(i32),
+    Sig(i32),
+}
+
+impl Term {
+    /// The status word `wait4` reports.
+    fn wait_status(self) -> u32 {
+        match self {
+            Term::Code(c) => ((c & 0xff) as u32) << 8,
+            Term::Sig(s) => (s & 0x7f) as u32,
+        }
+    }
+}
+
+/// Why a thread waits; the syscall is re-executed once this is ready.
+#[derive(Clone)]
+enum Block {
+    Pipe(PipeWait),
+    /// `wait4` for a child: pid, or -1 for any.
+    Child(i64),
+}
+
+#[derive(Clone)]
 enum TState {
     Runnable,
     Futex { addr: u64, bitset: u32, timed: bool },
+    Blocked(Block),
     Dead,
+}
+
+impl TState {
+    fn runnable(&self) -> bool {
+        matches!(self, TState::Runnable)
+    }
 }
 
 struct Thread {
@@ -171,24 +220,57 @@ enum Flow {
     Switch,
     Exit(i32),
     Signal(i32),
+    /// Registers already hold the result (execve replaced them).
+    Keep,
 }
 
-/// A Linux process running on a [`Machine`].
+/// A process that is not running right now (or a zombie awaiting `wait4`).
+/// Mirrors the per-process fields of [`Process`].
+struct Parked {
+    pid: u64,
+    ppid: u64,
+    m: Machine,
+    vfs: Vfs,
+    threads: Vec<Thread>,
+    cur: usize,
+    brk_start: u64,
+    brk: u64,
+    mmap_top: u64,
+    mmap_floor: u64,
+    exe: String,
+    last_exit: i32,
+    sigact: [u64; 65],
+    ended: Option<Term>,
+}
+
+/// The guest: the running Linux process (its fields here) plus any other
+/// processes it created (parked).
 pub struct Process {
+    // ---- the running process
     pub m: Machine,
     pub vfs: Vfs,
     threads: Vec<Thread>,
     cur: usize,
-    next_tid: u64,
+    pid: u64,
+    ppid: u64,
     brk_start: u64,
     brk: u64,
     /// Next free address below which `mmap` allocates (grows down).
     mmap_top: u64,
     mmap_floor: u64,
-    rng: u64,
-    started: Instant,
     exe: String,
     last_exit: i32,
+    /// Signal handlers as set by `rt_sigaction` (only SIG_DFL/SIG_IGN matter
+    /// until signal delivery exists).
+    sigact: [u64; 65],
+    ended: Option<Term>,
+    // ---- shared
+    procs: Vec<Parked>,
+    next_tid: u64,
+    rng: u64,
+    started: Instant,
+    /// Instructions retired by processes no longer swapped in.
+    retired_other: u64,
     /// Print every syscall to stderr.
     pub trace: bool,
 }
@@ -207,17 +289,49 @@ impl Process {
             vfs: Vfs::new(root),
             threads: vec![Thread { tid: PID, cpu, clear_tid: 0, state: TState::Runnable }],
             cur: 0,
-            next_tid: PID + 1,
+            pid: PID,
+            ppid: 1,
             brk_start,
             brk: brk_start,
             mmap_top: top.saturating_sub(STACK_SIZE).max(brk_start) & !(PAGE - 1),
             mmap_floor: brk_start + BRK_MAX,
-            rng: 0x9e37_79b9_7f4a_7c15,
-            started: Instant::now(),
             exe: String::new(),
             last_exit: 0,
+            sigact: [SIG_DFL; 65],
+            ended: None,
+            procs: Vec::new(),
+            next_tid: PID + 1,
+            rng: 0x9e37_79b9_7f4a_7c15,
+            started: Instant::now(),
+            retired_other: 0,
             trace: false,
         }
+    }
+
+    /// Guest instructions retired so far, over all processes.
+    pub fn instructions(&self) -> u64 {
+        self.retired_other + self.m.retired + self.procs.iter().map(|p| p.m.retired).sum::<u64>()
+    }
+
+    /// Exchange the running process with parked process `k`.
+    fn swap_proc(&mut self, k: usize) {
+        let p = &mut self.procs[k];
+        std::mem::swap(&mut self.pid, &mut p.pid);
+        std::mem::swap(&mut self.ppid, &mut p.ppid);
+        std::mem::swap(&mut self.m, &mut p.m);
+        std::mem::swap(&mut self.vfs, &mut p.vfs);
+        std::mem::swap(&mut self.threads, &mut p.threads);
+        std::mem::swap(&mut self.cur, &mut p.cur);
+        std::mem::swap(&mut self.brk_start, &mut p.brk_start);
+        std::mem::swap(&mut self.brk, &mut p.brk);
+        std::mem::swap(&mut self.mmap_top, &mut p.mmap_top);
+        std::mem::swap(&mut self.mmap_floor, &mut p.mmap_floor);
+        std::mem::swap(&mut self.exe, &mut p.exe);
+        std::mem::swap(&mut self.last_exit, &mut p.last_exit);
+        std::mem::swap(&mut self.sigact, &mut p.sigact);
+        std::mem::swap(&mut self.ended, &mut p.ended);
+        // Another thread may have written the reserved address: drop the reservation.
+        self.m.cpu.excl = None;
     }
 
     /// Wrap a machine that already has code loaded (raw images, tests).
@@ -391,20 +505,105 @@ impl Process {
         self.m.cpu.excl = None;
     }
 
-    /// Switch to the next runnable thread after the current one (round-robin).
+    /// Is a blocked syscall able to make progress now?
+    fn block_ready(&self, waiter: u64, b: &Block) -> bool {
+        match b {
+            Block::Pipe(w) => w.ready(),
+            Block::Child(want) => {
+                let all = std::iter::once((self.pid, self.ppid, self.ended.is_some()))
+                    .chain(self.procs.iter().map(|p| (p.pid, p.ppid, p.ended.is_some())));
+                let mut any = false;
+                for (pid, ppid, ended) in all {
+                    if ppid == waiter && (*want < 0 || pid == *want as u64) {
+                        if ended {
+                            return true;
+                        }
+                        any = true;
+                    }
+                }
+                !any // no such child left: wait4 now fails with ECHILD
+            }
+        }
+    }
+
+    /// Make every thread whose blocked syscall can now proceed runnable,
+    /// stepping its PC back so the `svc` runs again.
+    fn wake_ready(&mut self) {
+        // None = the running process, Some(k) = parked process k.
+        let mut ready = Vec::new();
+        for (t, th) in self.threads.iter().enumerate() {
+            if let TState::Blocked(b) = &th.state {
+                if self.block_ready(self.pid, b) {
+                    ready.push((None, t));
+                }
+            }
+        }
+        for (k, p) in self.procs.iter().enumerate() {
+            for (t, th) in p.threads.iter().enumerate() {
+                if let TState::Blocked(b) = &th.state {
+                    if self.block_ready(p.pid, b) {
+                        ready.push((Some(k), t));
+                    }
+                }
+            }
+        }
+        for (k, t) in ready {
+            let (m, threads, cur) = match k {
+                None => (&mut self.m, &mut self.threads, self.cur),
+                Some(k) => {
+                    let p = &mut self.procs[k];
+                    (&mut p.m, &mut p.threads, p.cur)
+                }
+            };
+            threads[t].state = TState::Runnable;
+            let cpu = if t == cur { &mut m.cpu } else { &mut threads[t].cpu };
+            cpu.pc -= 4;
+        }
+    }
+
+    /// Switch to the next runnable thread (round-robin over the running
+    /// process's threads, then the other processes in pid order).
     /// Returns false if nothing can run.
     fn schedule(&mut self) -> bool {
+        self.wake_ready();
         let n = self.threads.len();
-        let pick = (1..=n).map(|k| (self.cur + k) % n).find(|&t| self.threads[t].state == TState::Runnable);
-        let pick = pick.or_else(|| {
+        let here = |s: &Self, mut ks: std::ops::Range<usize>| ks.find(|&t| s.threads[t].state.runnable());
+        // Other threads of this process first, then other processes, then
+        // the current thread itself.
+        let mut pick = here(self, self.cur + 1..n).map(|t| (None, t));
+        if pick.is_none() {
+            let mut order: Vec<usize> = (0..self.procs.len()).collect();
+            order.sort_by_key(|&k| self.procs[k].pid.wrapping_sub(self.pid + 1));
+            pick = order.into_iter().find_map(|k| {
+                let p = &self.procs[k];
+                let n = p.threads.len();
+                (0..n).map(|i| (p.cur + i) % n).find(|&t| p.threads[t].state.runnable()).map(|t| (Some(k), t))
+            });
+        }
+        if pick.is_none() {
+            pick = here(self, 0..(self.cur + 1).min(n)).map(|t| (None, t));
+        }
+        if pick.is_none() {
             // Nothing runnable: time out the first timed futex wait, if any.
-            let t = (1..=n).map(|k| (self.cur + k) % n).find(|&t| matches!(self.threads[t].state, TState::Futex { timed: true, .. }))?;
-            self.threads[t].state = TState::Runnable;
-            self.set_ret(t, -ETIMEDOUT);
-            Some(t)
-        });
+            let timed = |th: &Thread| matches!(th.state, TState::Futex { timed: true, .. });
+            pick = (0..n).find(|&t| timed(&self.threads[t])).map(|t| (None, t)).or_else(|| {
+                self.procs.iter().enumerate().find_map(|(k, p)| p.threads.iter().position(timed).map(|t| (Some(k), t)))
+            });
+            if let Some((k, t)) = pick {
+                if let Some(k) = k {
+                    self.swap_proc(k);
+                }
+                self.threads[t].state = TState::Runnable;
+                self.set_ret(t, -ETIMEDOUT);
+                self.switch_to(t);
+                return true;
+            }
+        }
         match pick {
-            Some(t) => {
+            Some((k, t)) => {
+                if let Some(k) = k {
+                    self.swap_proc(k);
+                }
                 self.switch_to(t);
                 true
             }
@@ -413,7 +612,68 @@ impl Process {
     }
 
     fn live_threads(&self) -> usize {
-        self.threads.iter().filter(|t| t.state != TState::Dead).count()
+        self.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).count()
+    }
+
+    /// Block the current thread until `b` is ready; the syscall then reruns.
+    fn block(&mut self, b: Block) -> Flow {
+        self.threads[self.cur].state = TState::Blocked(b);
+        Flow::Switch
+    }
+
+    /// End the running process. The first process ending ends the run;
+    /// any other becomes a zombie until its parent reaps it with `wait4`.
+    fn exit_process(&mut self, how: Term) -> Flow {
+        if self.pid == PID {
+            return match how {
+                Term::Code(c) => Flow::Exit(c),
+                Term::Sig(s) => Flow::Signal(s),
+            };
+        }
+        if self.trace {
+            let what = match how {
+                Term::Code(c) => format!("exited with {c}"),
+                Term::Sig(s) => format!("killed by signal {s}"),
+            };
+            eprintln!("[strace] process {} {what}", self.pid);
+        }
+        self.ended = Some(how);
+        for t in &mut self.threads {
+            t.state = TState::Dead;
+        }
+        // Free its memory and close its files (pipe readers then see EOF).
+        self.retired_other += self.m.retired;
+        self.m = Machine::new(Memory::new(RAM_BASE, 0));
+        self.vfs = Vfs::new(None);
+        // Orphans: nobody will wait for them, so reap them right away.
+        let me = self.pid;
+        self.procs.retain(|p| !(p.ppid == me && p.ended.is_some()));
+        for p in &mut self.procs {
+            if p.ppid == me {
+                p.ppid = 1;
+            }
+        }
+        Flow::Switch
+    }
+
+    /// Terminate process `pid` by signal `sig` (default action: no handlers yet).
+    fn kill_pid(&mut self, pid: u64, sig: i32) -> Flow {
+        if pid == self.pid {
+            return self.exit_process(Term::Sig(sig));
+        }
+        let Some(k) = self.procs.iter().position(|p| p.pid == pid) else {
+            return Flow::Ret(-ESRCH);
+        };
+        if self.procs[k].ended.is_some() {
+            return Flow::Ret(0);
+        }
+        self.swap_proc(k);
+        let f = self.exit_process(Term::Sig(sig));
+        if matches!(f, Flow::Signal(_)) {
+            return f; // the first process was killed: the run is over
+        }
+        self.swap_proc(k);
+        Flow::Ret(0)
     }
 
     fn futex_wake(&mut self, addr: u64, n: u64, bitset: u32) -> i64 {
@@ -441,43 +701,48 @@ impl Process {
             if budget == 0 {
                 return Ok(Outcome::Stopped(Exit::Limit));
             }
-            let slice = if self.live_threads() > 1 { budget.min(SLICE) } else { budget };
+            let shared = self.live_threads() > 1 || !self.procs.is_empty();
+            let slice = if shared { budget.min(SLICE) } else { budget };
             let start = self.m.retired;
-            let exit = self.m.run(slice)?;
+            let res = self.m.run(slice);
             budget = budget.saturating_sub(self.m.retired - start);
-            match exit {
-                Exit::Limit => {
+            let flow = match res {
+                Ok(Exit::Limit) => {
+                    self.schedule();
+                    continue;
+                }
+                Ok(Exit::Svc(_)) => self.syscall(out),
+                // A crash or trap in a child process kills just that process.
+                Err(f) if self.pid != PID => {
+                    eprintln!("[hf] process {}: {f}", self.pid);
+                    let sig = if matches!(f, Fault::Undefined { .. }) { 4 } else { 11 }; // SIGILL, SIGSEGV
+                    self.exit_process(Term::Sig(sig))
+                }
+                Ok(_) if self.pid != PID => self.exit_process(Term::Sig(5)), // SIGTRAP
+                Err(f) => return Err(f),
+                Ok(other) => return Ok(Outcome::Stopped(other)),
+            };
+            match flow {
+                Flow::Ret(r) => self.m.cpu.x[0] = r as u64,
+                Flow::Keep => {}
+                Flow::Yield(r) => {
+                    self.m.cpu.x[0] = r as u64;
                     self.schedule();
                 }
-                Exit::Svc(_) => {
-                    let flow = self.syscall(out);
-                    match flow {
-                        Flow::Ret(r) => self.m.cpu.x[0] = r as u64,
-                        Flow::Yield(r) => {
-                            self.m.cpu.x[0] = r as u64;
-                            self.schedule();
-                        }
-                        Flow::Switch => {
-                            if !self.schedule() {
-                                let _ = out.flush();
-                                return Ok(if self.live_threads() == 0 {
-                                    Outcome::Exited(self.last_exit)
-                                } else {
-                                    Outcome::Deadlock
-                                });
-                            }
-                        }
-                        Flow::Exit(c) => {
-                            let _ = out.flush();
-                            return Ok(Outcome::Exited(c));
-                        }
-                        Flow::Signal(s) => {
-                            let _ = out.flush();
-                            return Ok(Outcome::Signaled(s));
-                        }
+                Flow::Switch => {
+                    if !self.schedule() {
+                        let _ = out.flush();
+                        return Ok(Outcome::Deadlock);
                     }
                 }
-                other => return Ok(Outcome::Stopped(other)),
+                Flow::Exit(c) => {
+                    let _ = out.flush();
+                    return Ok(Outcome::Exited(c));
+                }
+                Flow::Signal(s) => {
+                    let _ = out.flush();
+                    return Ok(Outcome::Signaled(s));
+                }
             }
         }
     }
@@ -493,6 +758,7 @@ impl Process {
                 Flow::Switch => "(blocked/exited)".into(),
                 Flow::Exit(c) => format!("(exit {c})"),
                 Flow::Signal(s) => format!("(signal {s})"),
+                Flow::Keep => "0 (new program)".into(),
             };
             eprintln!("[strace {tid}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}", name(n), a[0], a[1], a[2], a[3]);
         }
@@ -524,7 +790,7 @@ impl Process {
         let r = |v: Result<i64, i64>| Flow::Ret(v.unwrap_or_else(|e| -e));
         let fd = a[0] as i64;
         match n {
-            nr::EXIT_GROUP => Flow::Exit(a[0] as i32),
+            nr::EXIT_GROUP => self.exit_process(Term::Code(a[0] as i32)),
             nr::EXIT => {
                 let t = self.cur;
                 let clear = self.threads[t].clear_tid;
@@ -534,46 +800,81 @@ impl Process {
                 }
                 self.threads[t].state = TState::Dead;
                 self.last_exit = a[0] as i32;
+                if self.live_threads() == 0 {
+                    return self.exit_process(Term::Code(self.last_exit));
+                }
                 Flow::Switch
             }
             nr::WRITE => match self.read_bytes(a[1], a[2]) {
-                Ok(buf) => Flow::Ret(self.write_out(a[0], &buf, out)),
+                Ok(buf) => {
+                    let w = self.write_out(a[0], &buf, out);
+                    self.io_result(fd, w, 0)
+                }
                 Err(e) => Flow::Ret(-e),
             },
-            nr::WRITEV => r((|| {
+            nr::WRITEV => {
+                let iov = match self.iovecs(a[1], a[2]) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Ret(-e),
+                };
                 let mut total = 0;
-                for (base, len) in self.iovecs(a[1], a[2])? {
-                    let buf = self.read_bytes(base, len)?;
-                    let w = self.write_out(a[0], &buf, out);
+                for (base, len) in iov {
+                    let w = match self.read_bytes(base, len) {
+                        Ok(buf) => self.write_out(a[0], &buf, out),
+                        Err(e) => -e,
+                    };
                     if w < 0 {
-                        return Err(-w);
+                        return self.io_result(fd, w, total);
                     }
                     total += w;
+                    if (w as u64) < len {
+                        break; // short write (pipe full)
+                    }
                 }
-                Ok(total)
-            })()),
+                Flow::Ret(total)
+            }
             nr::PWRITE64 => r((|| {
                 let buf = self.read_bytes(a[1], a[2])?;
                 self.vfs.pwrite(fd, &buf, a[3]).map(|n| n as i64)
             })()),
-            nr::READ => r((|| {
-                let mut buf = vec![0; a[2].min(1 << 24) as usize];
-                let k = self.vfs.read(fd, &mut buf)?;
-                self.write_bytes(a[1], &buf[..k])?;
-                Ok(k as i64)
-            })()),
-            nr::READV => r((|| {
-                let mut total = 0;
-                for (base, len) in self.iovecs(a[1], a[2])? {
-                    let mut buf = vec![0; len.min(1 << 24) as usize];
+            nr::READ => {
+                let res: Result<i64, i64> = (|| {
+                    let mut buf = vec![0; a[2].min(1 << 24) as usize];
                     let k = self.vfs.read(fd, &mut buf)?;
-                    self.write_bytes(base, &buf[..k])?;
-                    total += k as i64;
-                    if k < buf.len() {
-                        break;
+                    self.write_bytes(a[1], &buf[..k])?;
+                    Ok(k as i64)
+                })();
+                self.io_result(fd, res.unwrap_or_else(|e| -e), 0)
+            }
+            nr::READV => {
+                let mut total = 0;
+                let res: Result<i64, i64> = (|| {
+                    for (base, len) in self.iovecs(a[1], a[2])? {
+                        let mut buf = vec![0; len.min(1 << 24) as usize];
+                        let k = self.vfs.read(fd, &mut buf)?;
+                        self.write_bytes(base, &buf[..k])?;
+                        total += k as i64;
+                        if k < buf.len() {
+                            break;
+                        }
                     }
+                    Ok(0)
+                })();
+                match res {
+                    Ok(_) => Flow::Ret(total),
+                    Err(e) => self.io_result(fd, -e, total),
                 }
-                Ok(total)
+            }
+            nr::PIPE2 => r((|| {
+                let (rd, wr) = self.vfs.pipe(a[1])?;
+                let mut b = (rd as u32).to_le_bytes().to_vec();
+                b.extend((wr as u32).to_le_bytes());
+                if let Err(e) = self.write_bytes(a[0], &b) {
+                    let _ = self.vfs.close(rd);
+                    let _ = self.vfs.close(wr);
+                    return Err(e);
+                }
+                Ok(0)
             })()),
             nr::PREAD64 => r((|| {
                 let mut buf = vec![0; a[2].min(1 << 24) as usize];
@@ -596,7 +897,7 @@ impl Process {
                 1 => self.vfs.fd(fd).map(|f| f.cloexec as i64),                // F_GETFD
                 2 => self.vfs.set_cloexec(fd, a[2] & 1 != 0).map(|_| 0),       // F_SETFD
                 3 => self.vfs.fd(fd).map(|f| f.flags as i64 & !(O_CLOEXEC as i64)), // F_GETFL
-                4 => self.vfs.fd(fd).map(|_| 0),                                // F_SETFL
+                4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
                 _ => Err(EINVAL),
             }),
             nr::IOCTL => r(self.vfs.fd(fd).and(Err(ENOTTY))),
@@ -666,21 +967,53 @@ impl Process {
                 self.threads[self.cur].clear_tid = a[0];
                 Flow::Ret(self.tid() as i64)
             }
-            nr::GETPID => Flow::Ret(PID as i64),
+            nr::GETPID => Flow::Ret(self.pid as i64),
             nr::GETTID => Flow::Ret(self.tid() as i64),
-            nr::GETPPID => Flow::Ret(1),
+            nr::GETPPID => Flow::Ret(self.ppid as i64),
+            // One session, each process its own group leader.
+            nr::GETPGID | nr::GETSID => Flow::Ret(if a[0] == 0 { self.pid as i64 } else { a[0] as i64 }),
+            nr::SETSID => Flow::Ret(self.pid as i64),
+            nr::SETPGID => Flow::Ret(0),
+            nr::UMASK => Flow::Ret(0o022),
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => Flow::Ret(0),
-            nr::SET_ROBUST_LIST | nr::RT_SIGACTION | nr::RT_SIGPROCMASK | nr::SIGALTSTACK | nr::PRCTL => Flow::Ret(0),
+            nr::RT_SIGACTION => r((|| {
+                let sig = a[0] as usize;
+                if !(1..=64).contains(&sig) {
+                    return Err(EINVAL);
+                }
+                let old = self.sigact[sig];
+                if a[1] != 0 {
+                    self.sigact[sig] = self.m.mem.read(a[1], 3).map_err(|_| EFAULT)?;
+                }
+                if a[2] != 0 {
+                    let mut b = old.to_le_bytes().to_vec();
+                    b.resize(32, 0);
+                    self.write_bytes(a[2], &b)?;
+                }
+                Ok(0)
+            })()),
+            nr::SET_ROBUST_LIST | nr::RT_SIGPROCMASK | nr::SIGALTSTACK | nr::PRCTL => Flow::Ret(0),
             nr::MPROTECT | nr::MADVISE => Flow::Ret(0),
             nr::SCHED_YIELD | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => Flow::Yield(0),
             nr::SCHED_GETAFFINITY => r(self.write_bytes(a[2], &1u64.to_le_bytes()).map(|_| 8)),
-            nr::WAIT4 => Flow::Ret(-ECHILD),
-            nr::KILL | nr::TKILL | nr::TGKILL => {
-                let sig = if n == nr::TGKILL { a[2] } else { a[1] };
-                if sig == 0 {
-                    Flow::Ret(0)
+            nr::WAIT4 => self.wait4(a),
+            nr::EXECVE => self.execve(a),
+            nr::KILL => {
+                let (pid, sig) = (a[0] as i32 as i64, a[1] as usize);
+                // 0 / negative = process group: every process is its own group here.
+                let pid = if pid <= 0 { if pid < -1 { -pid as u64 } else { self.pid } } else { pid as u64 };
+                self.signal(pid, sig)
+            }
+            nr::TKILL | nr::TGKILL => {
+                let (tid, sig) = if n == nr::TGKILL { (a[1], a[2] as usize) } else { (a[0], a[1] as usize) };
+                let owner = if self.threads.iter().any(|t| t.tid == tid) {
+                    Some(self.pid)
                 } else {
-                    Flow::Signal(sig as i32) // no signal handlers yet: default action terminates
+                    self.procs.iter().find(|p| p.threads.iter().any(|t| t.tid == tid)).map(|p| p.pid)
+                };
+                match owner {
+                    Some(pid) => self.signal(pid, sig),
+                    None => Flow::Ret(-ESRCH),
                 }
             }
             nr::GETRLIMIT | nr::PRLIMIT64 => r((|| {
@@ -729,7 +1062,16 @@ impl Process {
             }
 
             nr::FUTEX => self.futex(a),
-            nr::CLONE => self.clone_thread(a),
+            nr::CLONE => {
+                use clone_flags::*;
+                // vfork shares memory only until the child execs or exits; a
+                // copy behaves the same for programs that follow the rules.
+                if a[0] & CLONE_VM == 0 || a[0] & CLONE_VFORK != 0 {
+                    self.fork(a)
+                } else {
+                    self.clone_thread(a)
+                }
+            }
 
             nr::BRK => {
                 let want = a[0];
@@ -835,9 +1177,6 @@ impl Process {
     fn clone_thread(&mut self, a: [u64; 6]) -> Flow {
         use clone_flags::*;
         let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
-        if flags & CLONE_VM == 0 {
-            return Flow::Ret(-ENOSYS); // fork needs a separate address space (later)
-        }
         let tid = self.next_tid;
         self.next_tid += 1;
         let mut cpu = self.m.cpu.clone();
@@ -860,6 +1199,205 @@ impl Process {
         self.threads.push(Thread { tid, cpu, clear_tid, state: TState::Runnable });
         Flow::Ret(tid as i64)
     }
+
+    // ---------------------------------------------------------- processes
+
+    /// Map an I/O result: wait if it would block, raise SIGPIPE on a pipe
+    /// with no readers, and report partial progress (`done`) over an error.
+    fn io_result(&mut self, fd: i64, r: i64, done: i64) -> Flow {
+        if r >= 0 {
+            return Flow::Ret(r);
+        }
+        if done > 0 {
+            return Flow::Ret(done);
+        }
+        if r == -EBLOCK {
+            return match self.vfs.wait_on(fd) {
+                Some(w) => self.block(Block::Pipe(w)),
+                None => Flow::Ret(-EAGAIN),
+            };
+        }
+        if r == -EPIPE && self.sigact[SIGPIPE] == SIG_DFL {
+            return self.exit_process(Term::Sig(SIGPIPE as i32));
+        }
+        Flow::Ret(r)
+    }
+
+    /// Send `sig` to process `pid`. There is no handler delivery yet, so a
+    /// caught or ignored signal does nothing; otherwise the default action
+    /// (terminate, or nothing for SIGCHLD and friends) applies.
+    fn signal(&mut self, pid: u64, sig: usize) -> Flow {
+        let sigact = if pid == self.pid {
+            Some(self.sigact)
+        } else {
+            self.procs.iter().find(|p| p.pid == pid && p.ended.is_none()).map(|p| p.sigact)
+        };
+        let Some(sigact) = sigact else {
+            return Flow::Ret(-ESRCH);
+        };
+        const IGNORED_BY_DEFAULT: [usize; 4] = [17, 18, 23, 28]; // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
+        if sig == 0 || sig > 64 || sigact[sig] != SIG_DFL || IGNORED_BY_DEFAULT.contains(&sig) {
+            return Flow::Ret(if sig > 64 { -EINVAL } else { 0 });
+        }
+        self.kill_pid(pid, sig as i32)
+    }
+
+    fn fork(&mut self, a: [u64; 6]) -> Flow {
+        use clone_flags::*;
+        let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
+        let vfs = match self.vfs.fork() {
+            Ok(v) => v,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let pid = self.next_tid;
+        self.next_tid += 1;
+        let mut m = self.m.fork();
+        m.cpu.x[0] = 0;
+        m.cpu.excl = None;
+        if stack != 0 {
+            m.cpu.set_sp(stack);
+        }
+        if flags & CLONE_SETTLS != 0 {
+            m.cpu.tpidr_el0 = tls;
+        }
+        let pid32 = (pid as u32).to_le_bytes();
+        if flags & CLONE_CHILD_SETTID != 0 {
+            let _ = m.load(ctid, &pid32);
+        }
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let _ = self.write_bytes(ptid, &pid32);
+        }
+        let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
+        let cpu = m.cpu.clone();
+        self.procs.push(Parked {
+            pid,
+            ppid: self.pid,
+            m,
+            vfs,
+            threads: vec![Thread { tid: pid, cpu, clear_tid, state: TState::Runnable }],
+            cur: 0,
+            brk_start: self.brk_start,
+            brk: self.brk,
+            mmap_top: self.mmap_top,
+            mmap_floor: self.mmap_floor,
+            exe: self.exe.clone(),
+            last_exit: 0,
+            sigact: self.sigact,
+            ended: None,
+        });
+        Flow::Ret(pid as i64)
+    }
+
+    fn wait4(&mut self, a: [u64; 6]) -> Flow {
+        const WNOHANG: u64 = 1;
+        let want = a[0] as i32 as i64;
+        // Process groups are not modeled: 0 and -pgid mean "any child".
+        let want = if want <= 0 { -1 } else { want };
+        let me = self.pid;
+        let mine = |p: &Parked| p.ppid == me && (want < 0 || p.pid == want as u64);
+        if !self.procs.iter().any(mine) {
+            return Flow::Ret(-ECHILD);
+        }
+        let Some(k) = self.procs.iter().position(|p| mine(p) && p.ended.is_some()) else {
+            return if a[2] & WNOHANG != 0 { Flow::Ret(0) } else { self.block(Block::Child(want)) };
+        };
+        let status = self.procs[k].ended.unwrap().wait_status();
+        if a[1] != 0 {
+            if let Err(e) = self.write_bytes(a[1], &status.to_le_bytes()) {
+                return Flow::Ret(-e);
+            }
+        }
+        if a[3] != 0 {
+            let _ = self.write_bytes(a[3], &[0; 144]); // struct rusage
+        }
+        let p = self.procs.remove(k);
+        self.retired_other += p.m.retired;
+        Flow::Ret(p.pid as i64)
+    }
+
+    /// Read a NULL-terminated array of C strings (argv/envp).
+    fn read_strv(&self, mut addr: u64) -> Result<Vec<String>, i64> {
+        let mut v = Vec::new();
+        if addr == 0 {
+            return Ok(v);
+        }
+        loop {
+            let p = self.m.mem.read(addr, 3).map_err(|_| EFAULT)?;
+            if p == 0 {
+                return Ok(v);
+            }
+            if v.len() >= 4096 {
+                return Err(E2BIG);
+            }
+            v.push(self.read_cstr(p)?);
+            addr += 8;
+        }
+    }
+
+    fn execve(&mut self, a: [u64; 6]) -> Flow {
+        match self.try_execve(a) {
+            Ok(()) => Flow::Keep,
+            Err(e) => Flow::Ret(-e),
+        }
+    }
+
+    fn try_execve(&mut self, a: [u64; 6]) -> Result<(), i64> {
+        let path = self.read_cstr(a[0])?;
+        let mut argv = self.read_strv(a[1])?;
+        let envp = self.read_strv(a[2])?;
+        let gpath = self.vfs.resolve(AT_FDCWD, &path)?;
+        let read = |vfs: &Vfs, g: &str| match vfs.stat_path(g) {
+            Ok(st) if st.is_dir() => Err(EACCES),
+            Ok(_) => vfs.read_file(g),
+            Err(e) => Err(e),
+        };
+        let mut data = read(&self.vfs, &gpath)?;
+        // "#!interpreter [arg]": run the interpreter on the script instead.
+        if data.starts_with(b"#!") {
+            let line = data[2..].split(|&b| b == b'\n').next().unwrap_or_default();
+            let line = String::from_utf8_lossy(line).into_owned();
+            let mut parts = line.trim().splitn(2, [' ', '\t']);
+            let interp = parts.next().filter(|s| !s.is_empty()).ok_or(ENOEXEC)?.to_string();
+            let mut new_argv = vec![interp.clone()];
+            if let Some(arg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                new_argv.push(arg.to_string());
+            }
+            new_argv.push(path.clone());
+            new_argv.extend(argv.into_iter().skip(1));
+            argv = new_argv;
+            let g = self.vfs.resolve(AT_FDCWD, &interp)?;
+            data = read(&self.vfs, &g)?;
+        }
+        if !data.starts_with(b"\x7fELF") {
+            return Err(ENOEXEC);
+        }
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let env: Vec<&str> = envp.iter().map(String::as_str).collect();
+        let root = self.vfs.root().map(|r| r.to_path_buf());
+        let new = Process::from_elf(&data, &args, &env, self.m.mem.len(), root).map_err(|msg| {
+            if self.trace {
+                eprintln!("[strace {}] execve {gpath}: {msg}", self.tid());
+            }
+            ENOEXEC
+        })?;
+        // Point of no return: replace the address space and all threads.
+        self.retired_other += self.m.retired;
+        self.m = new.m;
+        self.threads = vec![Thread { tid: self.pid, cpu: self.m.cpu.clone(), clear_tid: 0, state: TState::Runnable }];
+        self.cur = 0;
+        self.brk_start = new.brk_start;
+        self.brk = new.brk;
+        self.mmap_top = new.mmap_top;
+        self.mmap_floor = new.mmap_floor;
+        self.exe = gpath;
+        self.vfs.close_on_exec();
+        for h in &mut self.sigact {
+            if *h != SIG_IGN {
+                *h = SIG_DFL; // caught signals reset; ignored ones stay ignored
+            }
+        }
+        Ok(())
+    }
 }
 
 fn name(n: u64) -> String {
@@ -869,6 +1407,7 @@ fn name(n: u64) -> String {
         DUP => "dup",
         DUP3 => "dup3",
         FCNTL => "fcntl",
+        PIPE2 => "pipe2",
         IOCTL => "ioctl",
         MKDIRAT => "mkdirat",
         UNLINKAT => "unlinkat",
@@ -906,6 +1445,11 @@ fn name(n: u64) -> String {
         SIGALTSTACK => "sigaltstack",
         RT_SIGACTION => "rt_sigaction",
         RT_SIGPROCMASK => "rt_sigprocmask",
+        SETPGID => "setpgid",
+        GETPGID => "getpgid",
+        GETSID => "getsid",
+        SETSID => "setsid",
+        UMASK => "umask",
         UNAME => "uname",
         GETRLIMIT => "getrlimit",
         PRCTL => "prctl",
@@ -920,6 +1464,7 @@ fn name(n: u64) -> String {
         BRK => "brk",
         MUNMAP => "munmap",
         CLONE => "clone",
+        EXECVE => "execve",
         MMAP => "mmap",
         MPROTECT => "mprotect",
         MADVISE => "madvise",
