@@ -1,0 +1,18 @@
+# Guest test program: compiled for AArch64 and run inside HyperFluid.
+# Build with guest/build.sh (not part of the host workspace).
+[package]
+name = "selftest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = false
+strip = true
+
+[profile.dev]
+panic = "abort"

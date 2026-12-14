@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/hf-core", "crates/hf-cli"]
+exclude = ["guest"]
 
 [workspace.package]
 edition = "2021"

@@ -1,5 +1,5 @@
 use hf_core::asm::*;
-use hf_core::linux::{self, Outcome};
+use hf_core::linux::{Outcome, Process};
 use hf_core::{boot_raw, Fault, Machine};
 
 const BASE: u64 = 0x40_0000;
@@ -9,10 +9,11 @@ fn boot(prog: &[u32]) -> Machine {
 }
 
 fn run(prog: &[u32]) -> (Outcome, Vec<u8>, Machine) {
-    let mut m = boot(prog);
+    let m = boot(prog);
+    let mut p = Process::from_machine(m, BASE + 4 * prog.len() as u64);
     let mut out = Vec::new();
-    let r = linux::run(&mut m, &mut out, 10_000_000).expect("guest faulted");
-    (r, out, m)
+    let r = p.run(&mut out, 10_000_000).expect("guest faulted");
+    (r, out, p.m)
 }
 
 fn exit_code(prog: &[u32]) -> i32 {
@@ -181,6 +182,51 @@ fn self_modifying_code_is_seen() {
     // cbnz at index 4 must land on index 9: offset 5 words.
     p[4] = cbnz(true, 6, 5 * 4);
     assert_eq!(exit_code(&p), 42);
+}
+
+#[test]
+fn exclusive_and_lse_atomics() {
+    // x1 = &slot (on stack); slot = 5
+    let p = vec![
+        sub_imm(true, SP, SP, 16),
+        add_imm(true, 1, SP, 0),
+        movz(2, 5, 0),
+        str(2, 1, 0),
+        0xC85F7C23, // ldxr  x3, [x1]          -> 5
+        add_imm(true, 3, 3, 10),
+        0xC8047C23, // stxr  w4, x3, [x1]      -> w4 = 0, slot = 15
+        0xC8057C23, // stxr  w5, x3, [x1]      -> w5 = 1 (no reservation)
+        movz(6, 15, 0),
+        movz(7, 99, 0),
+        0xC8A67C27, // cas   x6, x7, [x1]      -> match: slot = 99, x6 = 15
+        movz(8, 1, 0),
+        0xF8280029, // ldadd x8, x9, [x1]      -> x9 = 99, slot = 100
+        0xF828802A, // swp   x8, x10, [x1]    -> x10 = 100, slot = 1
+        ldr(11, 1, 0),
+        brk(0),
+    ];
+    let (_, _, m) = run(&p);
+    let x = &m.cpu.x;
+    assert_eq!((x[3], x[4], x[5]), (15, 0, 1));
+    assert_eq!(x[6], 15);
+    assert_eq!(x[9], 99);
+    assert_eq!(x[10], 100);
+    assert_eq!(x[11], 1);
+}
+
+#[test]
+fn tls_and_flags_system_registers() {
+    let p = vec![
+        movz(0, 0xBEEF, 0),
+        0xD51BD040, // msr tpidr_el0, x0
+        0xD53BD041, // mrs x1, tpidr_el0
+        cmp(true, 0, 0), // Z=1, C=1
+        0xD53B4202, // mrs x2, nzcv
+        brk(0),
+    ];
+    let (_, _, m) = run(&p);
+    assert_eq!(m.cpu.x[1], 0xBEEF);
+    assert_eq!(m.cpu.x[2], 0x6000_0000);
 }
 
 #[test]

@@ -2,15 +2,17 @@
 
 use std::time::Instant;
 
-use hf_core::{asm, boot_raw, linux, linux::Outcome};
+use hf_core::linux::{Outcome, Process, DEFAULT_RAM};
+use hf_core::{asm, boot_raw, elf};
 
 const USAGE: &str = "\
 hyperfluid - AArch64 emulator (early prototype)
 
 USAGE:
-    hf run <file.bin> [--base ADDR] [--mem MiB] [--limit N]
-        Load a raw little-endian AArch64 binary at ADDR (default 0x400000),
-        run it as a Linux user process (write/exit syscalls), print stats.
+    hf run <program> [--mem MiB] [--limit N] [--base ADDR] [--strace] [-- ARGS...]
+        Run a static AArch64 Linux ELF executable (or a raw binary loaded
+        at ADDR, default 0x400000) as a Linux user process.
+        --strace prints every syscall. Arguments after `--` go to the guest.
     hf bench [--iters N]
         Run a tight arithmetic loop and report interpreter speed (MIPS).
 ";
@@ -40,15 +42,27 @@ fn report(outcome: Outcome, retired: u64, secs: f64) {
 }
 
 fn cmd_run(args: &[String]) -> Result<i32, String> {
-    let path = args.first().filter(|a| !a.starts_with("--")).ok_or("missing <file.bin>")?;
-    let base = flag(args, "--base")?.unwrap_or(0x40_0000);
-    let mem = flag(args, "--mem")?.unwrap_or(64) as usize * 1024 * 1024;
+    let (args, guest_args) = match args.iter().position(|a| a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    let path = args.first().filter(|a| !a.starts_with("--")).ok_or("missing <program>")?;
+    let mem = flag(args, "--mem")?.map_or(DEFAULT_RAM, |m| m as usize * 1024 * 1024);
     let limit = flag(args, "--limit")?.unwrap_or(u64::MAX);
-    let code = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut m = boot_raw(base, mem, &code).map_err(|a| format!("binary does not fit in RAM (at {a:#x})"))?;
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut p = if elf::is_elf(&data) {
+        let mut argv = vec![path.as_str()];
+        argv.extend(guest_args.iter().map(String::as_str));
+        Process::from_elf(&data, &argv, &["PATH=/system/bin", "ANDROID_ROOT=/system"], mem)?
+    } else {
+        let base = flag(args, "--base")?.unwrap_or(0x40_0000);
+        let m = boot_raw(base, mem, &data).map_err(|a| format!("binary does not fit in RAM (at {a:#x})"))?;
+        Process::from_machine(m, base + data.len() as u64)
+    };
+    p.trace = args.iter().any(|a| a == "--strace");
     let t = Instant::now();
-    let out = linux::run(&mut m, &mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
-    report(out, m.retired, t.elapsed().as_secs_f64());
+    let out = p.run(&mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
+    report(out, p.m.retired, t.elapsed().as_secs_f64());
     Ok(match out {
         Outcome::Exited(c) => c,
         Outcome::Stopped(_) => 1,
@@ -74,10 +88,11 @@ fn bench_program(n: u64) -> Vec<u32> {
 fn cmd_bench(args: &[String]) -> Result<i32, String> {
     let n = flag(args, "--iters")?.unwrap_or(200_000_000);
     let code = asm::to_bytes(&bench_program(n));
-    let mut m = boot_raw(0x40_0000, 1 << 20, &code).map_err(|_| "boot failed")?;
+    let m = boot_raw(0x40_0000, 1 << 20, &code).map_err(|_| "boot failed")?;
+    let mut p = Process::from_machine(m, 0x40_0000 + code.len() as u64);
     let t = Instant::now();
-    let out = linux::run(&mut m, &mut std::io::sink(), u64::MAX).map_err(|f| f.to_string())?;
-    report(out, m.retired, t.elapsed().as_secs_f64());
+    let out = p.run(&mut std::io::sink(), u64::MAX).map_err(|f| f.to_string())?;
+    report(out, p.m.retired, t.elapsed().as_secs_f64());
     Ok(0)
 }
 

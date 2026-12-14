@@ -107,9 +107,51 @@ pub enum Op {
     /// `bytes`: 1 = REV16, 2 = REV32 (or 32-bit REV), 3 = REV64.
     Rev { sf: bool, bytes: u8, rd: u8, rn: u8 },
 
+    /// Load/store exclusive (LDXR/STXR/LDAXR/STLXR and pair forms).
+    /// For stores, `rs` receives the status (0 = success).
+    Excl { size: u8, load: bool, pair: bool, rs: u8, rt: u8, rt2: u8, rn: u8 },
+    /// Compare and swap (CAS/CASA/CASL/CASAL, all sizes).
+    Cas { size: u8, rs: u8, rt: u8, rn: u8 },
+    /// LSE atomic read-modify-write; `op`: see [`AtomicOp`].
+    Atomic { size: u8, op: AtomicOp, rs: u8, rt: u8, rn: u8 },
+
+    /// MRS/MSR: `reg` is the 15-bit system register encoding (see [`sysreg`]).
+    Mrs { rt: u8, reg: u16 },
+    Msr { rt: u8, reg: u16 },
+
     Svc { imm: u16 },
     Brk { imm: u16 },
     Hlt { imm: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
+/// System register encodings as `o0:op1:CRn:CRm:op2` (op0 is 2 or 3).
+pub mod sysreg {
+    pub const fn sr(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> u16 {
+        ((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+    }
+    pub const MIDR_EL1: u16 = sr(3, 0, 0, 0, 0);
+    pub const CTR_EL0: u16 = sr(3, 3, 0, 0, 1);
+    pub const DCZID_EL0: u16 = sr(3, 3, 0, 0, 7);
+    pub const NZCV: u16 = sr(3, 3, 4, 2, 0);
+    pub const FPCR: u16 = sr(3, 3, 4, 4, 0);
+    pub const FPSR: u16 = sr(3, 3, 4, 4, 1);
+    pub const TPIDR_EL0: u16 = sr(3, 3, 13, 0, 2);
+    pub const TPIDRRO_EL0: u16 = sr(3, 3, 13, 0, 3);
+    pub const CNTFRQ_EL0: u16 = sr(3, 3, 14, 0, 0);
+    pub const CNTVCT_EL0: u16 = sr(3, 3, 14, 0, 2);
 }
 
 fn shift_of(v: u32) -> Shift {
@@ -249,6 +291,54 @@ pub fn decode(i: u32) -> Op {
     // Hints (NOP, YIELD, ...) and barriers (DMB/DSB/ISB/CLREX): no-ops for a single core.
     if matches!(i & 0xFFFF_F01F, 0xD503_201F | 0xD503_301F) {
         return Op::Nop;
+    }
+    match i & 0xFFF0_0000 {
+        0xD530_0000 => return Op::Mrs { rt: rd, reg: bits(i, 19, 5) as u16 },
+        0xD510_0000 => return Op::Msr { rt: rd, reg: bits(i, 19, 5) as u16 },
+        _ => {}
+    }
+    // SYS: cache maintenance (DC CVAU, IC IVAU, ...). Nothing to do: the
+    // decode cache is kept coherent by stores.
+    if i & 0xFFF8_0000 == 0xD508_0000 {
+        return Op::Nop;
+    }
+
+    // ---------------- Exclusives, acquire/release, CAS ----------------
+    if i & 0x3F00_0000 == 0x0800_0000 {
+        let size = bits(i, 31, 30) as u8;
+        let load = bit(i, 22);
+        let rs = rm;
+        let rt2 = bits(i, 14, 10) as u8;
+        return match (bit(i, 23), bit(i, 21)) {
+            (false, false) => Op::Excl { size, load, pair: false, rs, rt: rd, rt2, rn },
+            (false, true) if size >= 2 => Op::Excl { size, load, pair: true, rs, rt: rd, rt2, rn },
+            (true, false) => Op::Ldst {
+                size,
+                kind: if load { LdKind::Zext } else { LdKind::Store },
+                rt: rd,
+                rn,
+                off: 0,
+                idx: Index::Offset,
+            },
+            (true, true) if rt2 == 31 => Op::Cas { size, rs, rt: rd, rn },
+            _ => und,
+        };
+    }
+    // LSE atomics: LDADD/LDCLR/LDEOR/LDSET/LD{S,U}{MAX,MIN}/SWP.
+    if i & 0x3F20_0C00 == 0x3820_0000 {
+        let op = match (bit(i, 15), bits(i, 14, 12)) {
+            (false, 0) => AtomicOp::Add,
+            (false, 1) => AtomicOp::Clr,
+            (false, 2) => AtomicOp::Eor,
+            (false, 3) => AtomicOp::Set,
+            (false, 4) => AtomicOp::Smax,
+            (false, 5) => AtomicOp::Smin,
+            (false, 6) => AtomicOp::Umax,
+            (false, 7) => AtomicOp::Umin,
+            (true, 0) => AtomicOp::Swp,
+            _ => return und,
+        };
+        return Op::Atomic { size: bits(i, 31, 30) as u8, op, rs: rm, rt: rd, rn };
     }
 
     // ---------------- Loads and stores (integer registers only) ----------------

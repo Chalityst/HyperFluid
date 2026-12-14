@@ -4,12 +4,14 @@
 //! - [`decode`]: instruction bits -> compact [`decode::Op`]
 //! - [`machine`]: CPU state, per-page decoded-instruction cache, interpreter loop
 //! - [`memory`]: guest RAM
+//! - [`elf`]: ELF64 executable loader
 //! - [`linux`]: Linux user-mode syscall ABI (the path to running Android binaries)
 //! - [`asm`]: small encoder used by tests and benchmarks
 
 pub mod asm;
 pub mod bits;
 pub mod decode;
+pub mod elf;
 pub mod linux;
 pub mod machine;
 pub mod memory;

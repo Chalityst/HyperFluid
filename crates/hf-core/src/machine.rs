@@ -1,7 +1,7 @@
 //! CPU state, decoded-instruction cache and the interpreter loop.
 
 use crate::bits::wr;
-use crate::decode::{decode, BfmKind, Extend, Index, LdKind, LogicOp, MovKind, Op, Shift};
+use crate::decode::{decode, sysreg, AtomicOp, BfmKind, Extend, Index, LdKind, LogicOp, MovKind, Op, Shift};
 use crate::memory::Memory;
 
 /// Architectural state of one AArch64 core (EL0 view).
@@ -14,6 +14,12 @@ pub struct Cpu {
     pub z: bool,
     pub c: bool,
     pub v: bool,
+    /// Thread pointer (bionic/musl/glibc TLS base).
+    pub tpidr_el0: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    /// Exclusive monitor: address reserved by the last load-exclusive.
+    pub excl: Option<u64>,
 }
 
 impl Cpu {
@@ -132,6 +138,15 @@ fn extend(v: u64, ext: Extend, amt: u8) -> u64 {
         Extend::Sxtw => v as i32 as i64 as u64,
     };
     e << amt
+}
+
+#[inline(always)]
+fn size_mask(v: u64, size: u8) -> u64 {
+    if size >= 3 {
+        v
+    } else {
+        v & ((1u64 << (8 << size)) - 1)
+    }
 }
 
 #[inline(always)]
@@ -553,6 +568,93 @@ impl Machine {
                     _ => v.swap_bytes(),
                 };
                 self.set_x(rd, wr(sf, r));
+            }
+
+            Op::Excl { size, load, pair, rs, rt, rt2, rn } => {
+                let addr = self.xsp(rn);
+                let addr2 = addr.wrapping_add(1 << size);
+                if load {
+                    let a = self.ld(pc, addr, size)?;
+                    let b = if pair { Some(self.ld(pc, addr2, size)?) } else { None };
+                    self.set_x(rt, a);
+                    if let Some(b) = b {
+                        self.set_x(rt2, b);
+                    }
+                    self.cpu.excl = Some(addr);
+                } else {
+                    // Single core: the reservation only breaks if the address differs.
+                    let ok = self.cpu.excl == Some(addr);
+                    if ok {
+                        let (a, b) = (self.x(rt), self.x(rt2));
+                        self.st(pc, addr, size, a)?;
+                        if pair {
+                            self.st(pc, addr2, size, b)?;
+                        }
+                    }
+                    self.cpu.excl = None;
+                    self.set_x(rs, !ok as u64);
+                }
+            }
+            Op::Cas { size, rs, rt, rn } => {
+                let addr = self.xsp(rn);
+                let old = self.ld(pc, addr, size)?;
+                if old == size_mask(self.x(rs), size) {
+                    let v = self.x(rt);
+                    self.st(pc, addr, size, v)?;
+                }
+                self.set_x(rs, old);
+            }
+            Op::Atomic { size, op, rs, rt, rn } => {
+                let addr = self.xsp(rn);
+                let old = self.ld(pc, addr, size)?;
+                let v = size_mask(self.x(rs), size);
+                let (so, sv) = (sign_extend_load(old, size) as i64, sign_extend_load(v, size) as i64);
+                let new = match op {
+                    AtomicOp::Add => old.wrapping_add(v),
+                    AtomicOp::Clr => old & !v,
+                    AtomicOp::Eor => old ^ v,
+                    AtomicOp::Set => old | v,
+                    AtomicOp::Smax => if so >= sv { old } else { v },
+                    AtomicOp::Smin => if so <= sv { old } else { v },
+                    AtomicOp::Umax => old.max(v),
+                    AtomicOp::Umin => old.min(v),
+                    AtomicOp::Swp => v,
+                };
+                self.st(pc, addr, size, new)?;
+                self.set_x(rt, old);
+            }
+            Op::Mrs { rt, reg } => {
+                let c = &self.cpu;
+                let v = match reg {
+                    sysreg::TPIDR_EL0 => c.tpidr_el0,
+                    sysreg::TPIDRRO_EL0 => 0,
+                    sysreg::NZCV => {
+                        (c.n as u64) << 31 | (c.z as u64) << 30 | (c.c as u64) << 29 | (c.v as u64) << 28
+                    }
+                    sysreg::FPCR => c.fpcr,
+                    sysreg::FPSR => c.fpsr,
+                    // Deterministic virtual counter: one tick per retired instruction at "1 GHz".
+                    sysreg::CNTFRQ_EL0 => 1_000_000_000,
+                    sysreg::CNTVCT_EL0 => self.retired,
+                    // DZP=1: DC ZVA prohibited, so libc falls back to plain stores.
+                    sysreg::DCZID_EL0 => 0x10,
+                    // 64-byte I/D cache lines.
+                    sysreg::CTR_EL0 => 0x8444_c004,
+                    // Arm Ltd. "Cortex-A76"-like ID, as the Linux kernel would emulate it.
+                    sysreg::MIDR_EL1 => 0x414f_d0b1,
+                    _ => return Err(Fault::Undefined { pc, insn: 0xD530_0000 | (reg as u32) << 5 | rt as u32 }),
+                };
+                self.set_x(rt, v);
+            }
+            Op::Msr { rt, reg } => {
+                let v = self.x(rt);
+                match reg {
+                    sysreg::TPIDR_EL0 => self.cpu.tpidr_el0 = v,
+                    sysreg::NZCV => self.set_nzcv((v >> 28) as u8 & 15),
+                    sysreg::FPCR => self.cpu.fpcr = v,
+                    sysreg::FPSR => self.cpu.fpsr = v,
+                    _ => return Err(Fault::Undefined { pc, insn: 0xD510_0000 | (reg as u32) << 5 | rt as u32 }),
+                }
             }
 
             Op::Svc { imm } => {
