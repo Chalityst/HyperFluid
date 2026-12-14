@@ -89,6 +89,8 @@ mod auxv {
     pub const AT_SECURE: u64 = 23;
     pub const AT_RANDOM: u64 = 25;
     pub const AT_EXECFN: u64 = 31;
+    pub const HWCAP_FP: u64 = 1 << 0;
+    pub const HWCAP_ASIMD: u64 = 1 << 1;
 }
 
 const PID: u64 = 1000;
@@ -186,8 +188,7 @@ impl Process {
             (AT_GID, 0),
             (AT_EGID, 0),
             (AT_PLATFORM, platform),
-            // No optional features advertised yet (FP/ASIMD come with the SIMD milestone).
-            (AT_HWCAP, 0),
+            (AT_HWCAP, HWCAP_FP | HWCAP_ASIMD),
             (AT_CLKTCK, 100),
             (AT_SECURE, 0),
             (AT_RANDOM, random_at),

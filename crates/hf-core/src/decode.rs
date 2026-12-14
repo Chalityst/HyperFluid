@@ -79,6 +79,8 @@ pub enum Op {
     AddSubImm { sf: bool, sub: bool, s: bool, rd: u8, rn: u8, imm: u32 },
     AddSubShift { sf: bool, sub: bool, s: bool, rd: u8, rn: u8, rm: u8, shift: Shift, amt: u8 },
     AddSubExt { sf: bool, sub: bool, s: bool, rd: u8, rn: u8, rm: u8, ext: Extend, amt: u8 },
+    /// ADC/ADCS/SBC/SBCS.
+    AddSubCarry { sf: bool, sub: bool, s: bool, rd: u8, rn: u8, rm: u8 },
     LogicImm { sf: bool, op: LogicOp, rd: u8, rn: u8, imm: u64 },
     LogicShift { sf: bool, op: LogicOp, inv: bool, rd: u8, rn: u8, rm: u8, shift: Shift, amt: u8 },
     Bfm { sf: bool, kind: BfmKind, rd: u8, rn: u8, immr: u8, imms: u8, wmask: u64, tmask: u64 },
@@ -118,6 +120,9 @@ pub enum Op {
     /// MRS/MSR: `reg` is the 15-bit system register encoding (see [`sysreg`]).
     Mrs { rt: u8, reg: u16 },
     Msr { rt: u8, reg: u16 },
+
+    /// Floating point and Advanced SIMD (see [`crate::simd`]).
+    Simd(crate::simd::SimdOp),
 
     Svc { imm: u16 },
     Brk { imm: u16 },
@@ -163,7 +168,7 @@ fn shift_of(v: u32) -> Shift {
     }
 }
 
-fn extend_of(v: u32) -> Extend {
+pub(crate) fn extend_of(v: u32) -> Extend {
     match v & 7 {
         0 => Extend::Uxtb,
         1 => Extend::Uxth,
@@ -427,6 +432,9 @@ pub fn decode(i: u32) -> Op {
         }
         return Op::AddSubShift { sf, sub: bit(i, 30), s: bit(i, 29), rd, rn, rm, shift: shift_of(sh), amt: imm6 as u8 };
     }
+    if i & 0x1FE0_FC00 == 0x1A00_0000 {
+        return Op::AddSubCarry { sf, sub: bit(i, 30), s: bit(i, 29), rd, rn, rm };
+    }
     if i & 0x1F20_0000 == 0x0B20_0000 {
         let amt = bits(i, 12, 10);
         if bits(i, 23, 22) != 0 || amt > 4 {
@@ -495,5 +503,8 @@ pub fn decode(i: u32) -> Op {
         };
     }
 
-    und
+    match crate::simd::decode(i) {
+        Some(s) => Op::Simd(s),
+        None => und,
+    }
 }

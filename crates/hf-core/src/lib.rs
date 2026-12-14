@@ -15,6 +15,7 @@ pub mod elf;
 pub mod linux;
 pub mod machine;
 pub mod memory;
+pub mod simd;
 
 pub use machine::{Cpu, Exit, Fault, Machine};
 pub use memory::Memory;

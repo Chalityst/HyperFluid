@@ -20,6 +20,8 @@ pub struct Cpu {
     pub fpsr: u64,
     /// Exclusive monitor: address reserved by the last load-exclusive.
     pub excl: Option<u64>,
+    /// SIMD&FP registers V0..V31 (Q/D/S/H/B views are the low bits).
+    pub vr: [u128; 32],
 }
 
 impl Cpu {
@@ -127,7 +129,7 @@ fn shift(sf: bool, v: u64, sh: Shift, amt: u32) -> u64 {
 }
 
 #[inline(always)]
-fn extend(v: u64, ext: Extend, amt: u8) -> u64 {
+pub(crate) fn extend(v: u64, ext: Extend, amt: u8) -> u64 {
     let e = match ext {
         Extend::Uxtb => v as u8 as u64,
         Extend::Uxth => v as u16 as u64,
@@ -184,7 +186,7 @@ impl Machine {
 
     // ---- register helpers: r31 is XZR for `x`, SP for `xsp` ----
     #[inline(always)]
-    fn x(&self, r: u8) -> u64 {
+    pub(crate) fn x(&self, r: u8) -> u64 {
         if r == 31 {
             0
         } else {
@@ -192,30 +194,30 @@ impl Machine {
         }
     }
     #[inline(always)]
-    fn xsp(&self, r: u8) -> u64 {
+    pub(crate) fn xsp(&self, r: u8) -> u64 {
         self.cpu.x[r as usize]
     }
     #[inline(always)]
-    fn set_x(&mut self, r: u8, v: u64) {
+    pub(crate) fn set_x(&mut self, r: u8, v: u64) {
         if r != 31 {
             self.cpu.x[r as usize] = v;
         }
     }
     #[inline(always)]
-    fn set_xsp(&mut self, r: u8, v: u64) {
+    pub(crate) fn set_xsp(&mut self, r: u8, v: u64) {
         self.cpu.x[r as usize] = v;
     }
     #[inline(always)]
-    fn set_flags(&mut self, f: [bool; 4]) {
+    pub(crate) fn set_flags(&mut self, f: [bool; 4]) {
         [self.cpu.n, self.cpu.z, self.cpu.c, self.cpu.v] = f;
     }
     #[inline(always)]
-    fn set_nzcv(&mut self, nzcv: u8) {
+    pub(crate) fn set_nzcv(&mut self, nzcv: u8) {
         self.set_flags([nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0]);
     }
 
     #[inline(always)]
-    fn cond(&self, cond: u8) -> bool {
+    pub(crate) fn cond(&self, cond: u8) -> bool {
         let c = &self.cpu;
         let r = match cond >> 1 {
             0 => c.z,
@@ -235,12 +237,12 @@ impl Machine {
     }
 
     #[inline(always)]
-    fn ld(&self, pc: u64, addr: u64, size: u8) -> Result<u64, Fault> {
+    pub(crate) fn ld(&self, pc: u64, addr: u64, size: u8) -> Result<u64, Fault> {
         self.mem.read(addr, size).map_err(|addr| Fault::Unmapped { addr, pc })
     }
 
     #[inline(always)]
-    fn st(&mut self, pc: u64, addr: u64, size: u8, v: u64) -> Result<(), Fault> {
+    pub(crate) fn st(&mut self, pc: u64, addr: u64, size: u8, v: u64) -> Result<(), Fault> {
         self.mem.write(addr, size, v).map_err(|addr| Fault::Unmapped { addr, pc })?;
         self.icache.invalidate(addr - self.mem.base(), 1 << size);
         Ok(())
@@ -367,6 +369,14 @@ impl Machine {
                 } else {
                     self.set_xsp(rd, r);
                 }
+            }
+            Op::AddSubCarry { sf, sub, s, rd, rn, rm } => {
+                let (a, b) = (self.x(rn), self.x(rm));
+                let (r, f) = add_with_carry(sf, a, if sub { !b } else { b }, self.cpu.c);
+                if s {
+                    self.set_flags(f);
+                }
+                self.set_x(rd, wr(sf, r));
             }
             Op::LogicImm { sf, op, rd, rn, imm } => {
                 let a = self.x(rn);
@@ -656,6 +666,8 @@ impl Machine {
                     _ => return Err(Fault::Undefined { pc, insn: 0xD510_0000 | (reg as u32) << 5 | rt as u32 }),
                 }
             }
+
+            Op::Simd(s) => self.exec_simd(s, pc)?,
 
             Op::Svc { imm } => {
                 self.cpu.pc = next;

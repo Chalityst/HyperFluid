@@ -230,6 +230,25 @@ fn tls_and_flags_system_registers() {
 }
 
 #[test]
+fn fp_scalar_basics() {
+    let p = vec![
+        0x1E7E1001, // fmov  d1, #-1.0
+        0x1E61C020, // fsqrt d0, d1          -> default NaN
+        0x9E660000, // fmov  x0, d0
+        0x1E601002, // fmov  d2, #2.0
+        0x1E61C043, // fsqrt d3, d2
+        0x9E660061, // fmov  x1, d3
+        0x1E622844, // fadd  d4, d2, d2      -> 4.0
+        0x9E780082, // fcvtzs x2, d4         -> 4
+        brk(0),
+    ];
+    let (_, _, m) = run(&p);
+    assert_eq!(m.cpu.x[0], 0x7ff8_0000_0000_0000, "fsqrt(-1) = {:#x}", m.cpu.x[0]);
+    assert_eq!(m.cpu.x[1], 2f64.sqrt().to_bits());
+    assert_eq!(m.cpu.x[2], 4);
+}
+
+#[test]
 fn undefined_instruction_faults_with_pc() {
     let mut m = boot(&[nop(), 0x0000_0000]);
     let err = m.run(10).unwrap_err();

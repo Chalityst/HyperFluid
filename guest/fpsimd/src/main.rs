@@ -1,0 +1,91 @@
+//! HyperFluid FP/SIMD guest test (AArch64, hardware float + NEON, opt-level 3).
+//!
+//! Prints `name=0x<hash>` for each shared workload (the host test recomputes
+//! them natively and compares bit-for-bit), then runs Arm-specific checks
+//! that the host cannot reproduce. Exit status = number of failed checks.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "../../common/rt.rs"]
+mod rt;
+#[path = "../../common/workloads.rs"]
+mod workloads;
+
+use core::arch::asm;
+use core::hint::black_box;
+
+fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+    let r: f64;
+    unsafe { asm!("fmadd {0:d}, {1:d}, {2:d}, {3:d}", out(vreg) r, in(vreg) a, in(vreg) b, in(vreg) c) };
+    r
+}
+
+fn fsqrt_d(a: f64) -> f64 {
+    let r: f64;
+    unsafe { asm!("fsqrt {0:d}, {1:d}", out(vreg) r, in(vreg) a) };
+    r
+}
+
+fn fsqrt_s(a: f32) -> f32 {
+    let r: f32;
+    unsafe { asm!("fsqrt {0:s}, {1:s}", out(vreg) r, in(vreg) a) };
+    r
+}
+
+macro_rules! frint {
+    ($name:ident, $insn:literal) => {
+        fn $name(a: f64) -> f64 {
+            let r: f64;
+            unsafe { asm!(concat!($insn, " {0:d}, {1:d}"), out(vreg) r, in(vreg) a) };
+            r
+        }
+    };
+}
+frint!(frintn, "frintn");
+frint!(frinta, "frinta");
+frint!(frintm, "frintm");
+frint!(frintp, "frintp");
+frint!(frintz, "frintz");
+
+fn main(args: &[&str]) -> i32 {
+    let seed = black_box(0x1234_5678u32 ^ args.len() as u32 ^ 1);
+    let res = workloads::run_all(seed, black_box(0.03125f32), black_box(1.0f64));
+    for (name, v) in workloads::NAMES.iter().zip(res) {
+        println!("{name}={v:#018x}");
+    }
+
+    let mut failures = 0;
+    let mut check = |name: &str, ok: bool| {
+        println!("[{}] {name}", if ok { " ok " } else { "FAIL" });
+        if !ok {
+            failures += 1;
+        }
+    };
+    let zero = black_box(0.0f64);
+    check("0/0 gives the Arm default NaN (+0x7ff8...)", (zero / zero).to_bits() == 0x7ff8_0000_0000_0000);
+    check("inf-inf gives the Arm default NaN (f32)", {
+        let i = black_box(f32::INFINITY);
+        (i - i).to_bits() == 0x7fc0_0000
+    });
+    check("NaN payload propagates through add", {
+        let n = f64::from_bits(black_box(0x7ff8_0000_0000_1234));
+        (n + 1.0).to_bits() == 0x7ff8_0000_0000_1234
+    });
+    let e = black_box(f64::from_bits(993u64 << 52)); // 2^-30
+    check("fmadd is fused (single rounding)", fmadd(1.0 + e, 1.0 - e, -1.0) == -(e * e));
+    check("fsqrt(2) double is correctly rounded", fsqrt_d(black_box(2.0)).to_bits() == 0x3ff6_a09e_667f_3bcd);
+    check("fsqrt(2) single is correctly rounded", fsqrt_s(black_box(2.0)).to_bits() == 0x3fb5_04f3);
+    let s = fsqrt_d(black_box(-1.0)).to_bits();
+    check("fsqrt(-1) is the default NaN", s == 0x7ff8_0000_0000_0000);
+    println!("    fsqrt(-1) bits = {s:#x}");
+    let h = black_box(2.5);
+    check("frintn/frinta/frintm/frintp/frintz on 2.5", [frintn(h), frinta(h), frintm(h), frintp(h), frintz(h)] == [2.0, 3.0, 2.0, 3.0, 2.0]);
+    let nh = black_box(-2.5);
+    check("frintn/frinta/frintm/frintp/frintz on -2.5", [frintn(nh), frinta(nh), frintm(nh), frintp(nh), frintz(nh)] == [-2.0, -3.0, -3.0, -2.0, -2.0]);
+    check("fmaxnm(-0, +0) is +0", black_box(-0.0f64).max(black_box(0.0)).to_bits() == 0);
+    println!("{failures} checks failed");
+    failures
+}

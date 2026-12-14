@@ -1,7 +1,11 @@
 #!/bin/sh
-# Rebuild the guest test fixtures. Needs: rustup target add aarch64-unknown-none-softfloat
+# Rebuild the guest test fixtures. Needs:
+#   rustup target add aarch64-unknown-none-softfloat aarch64-unknown-none
 set -e
-cd "$(dirname "$0")/selftest"
-cargo build --release
-cp target/aarch64-unknown-none-softfloat/release/selftest ../../crates/hf-core/tests/fixtures/selftest.elf
-echo "updated crates/hf-core/tests/fixtures/selftest.elf"
+here="$(cd "$(dirname "$0")" && pwd)"
+fixtures="$here/../crates/hf-core/tests/fixtures"
+(cd "$here/selftest" && cargo build --release)
+cp "$here/selftest/target/aarch64-unknown-none-softfloat/release/selftest" "$fixtures/selftest.elf"
+(cd "$here/fpsimd" && cargo build --release)
+cp "$here/fpsimd/target/aarch64-unknown-none/release/fpsimd" "$fixtures/fpsimd.elf"
+echo "updated fixtures: selftest.elf fpsimd.elf"
