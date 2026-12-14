@@ -14,7 +14,12 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
-5. **Full system** (optional): MMU, exception levels, GIC, timers, virtio devices, Android kernel
+5. **Google services**: run apps that depend on Google Play Services (sign-in,
+   push notifications via FCM, Maps, location, in-app billing, Play Integrity).
+   Google's own GMS apps can't be bundled without a license from Google, so
+   HyperFluid will support two routes: [microG](https://microg.org/) (open-source
+   GMS replacement, shipped by default) and user-installed Google Play packages.
+6. **Full system** (optional): MMU, exception levels, GIC, timers, virtio devices, Android kernel
 
 ## Layout
 
