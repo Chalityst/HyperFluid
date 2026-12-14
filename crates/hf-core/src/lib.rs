@@ -1,0 +1,28 @@
+//! Hyperfluid core: an AArch64 CPU emulator built for speed.
+//!
+//! Layout:
+//! - [`decode`]: instruction bits -> compact [`decode::Op`]
+//! - [`machine`]: CPU state, per-page decoded-instruction cache, interpreter loop
+//! - [`memory`]: guest RAM
+//! - [`linux`]: Linux user-mode syscall ABI (the path to running Android binaries)
+//! - [`asm`]: small encoder used by tests and benchmarks
+
+pub mod asm;
+pub mod bits;
+pub mod decode;
+pub mod linux;
+pub mod machine;
+pub mod memory;
+
+pub use machine::{Cpu, Exit, Fault, Machine};
+pub use memory::Memory;
+
+/// Build a machine with `mem_size` bytes of RAM at `base`, load `code` there,
+/// point PC at it and put SP at the top of RAM.
+pub fn boot_raw(base: u64, mem_size: usize, code: &[u8]) -> Result<Machine, u64> {
+    let mut m = Machine::new(Memory::new(base, mem_size));
+    m.load(base, code)?;
+    m.cpu.pc = base;
+    m.cpu.set_sp((base + mem_size as u64) & !0xf);
+    Ok(m)
+}

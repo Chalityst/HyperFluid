@@ -1,0 +1,13 @@
+[package]
+name = "hf-cli"
+description = "Hyperfluid command-line runner and benchmark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hf"
+path = "src/main.rs"
+
+[dependencies]
+hf-core = { path = "../hf-core" }

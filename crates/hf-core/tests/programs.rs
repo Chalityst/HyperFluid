@@ -1,0 +1,199 @@
+use hf_core::asm::*;
+use hf_core::linux::{self, Outcome};
+use hf_core::{boot_raw, Fault, Machine};
+
+const BASE: u64 = 0x40_0000;
+
+fn boot(prog: &[u32]) -> Machine {
+    boot_raw(BASE, 1 << 20, &to_bytes(prog)).unwrap()
+}
+
+fn run(prog: &[u32]) -> (Outcome, Vec<u8>, Machine) {
+    let mut m = boot(prog);
+    let mut out = Vec::new();
+    let r = linux::run(&mut m, &mut out, 10_000_000).expect("guest faulted");
+    (r, out, m)
+}
+
+fn exit_code(prog: &[u32]) -> i32 {
+    match run(prog).0 {
+        Outcome::Exited(c) => c,
+        other => panic!("guest did not exit: {other:?}"),
+    }
+}
+
+#[test]
+fn sum_1_to_100() {
+    let mut p = vec![movz(0, 100, 0), movz(1, 0, 0)];
+    p.push(add(true, 1, 1, 0)); // loop: x1 += x0
+    p.push(subs_imm(true, 0, 0, 1));
+    p.push(b_cond(cond::NE, -8));
+    p.push(mov(0, 1));
+    p.extend(exit_seq());
+    assert_eq!(exit_code(&p), 5050);
+}
+
+#[test]
+fn hello_world_write_syscall() {
+    let msg = b"Hello from Hyperfluid!\n";
+    let mut p = vec![
+        movz(0, 1, 0),                 // fd = stdout
+        adr(1, 7 * 4 - 4),             // x1 = &msg (instruction 1 -> word 7)
+        movz(2, msg.len() as u32, 0),  // len
+        movz(8, 64, 0),                // write
+        svc(0),
+        movz(0, 0, 0),
+        b(8),                          // skip over the exit pair placement below
+    ];
+    // word 7: message bytes, padded to words
+    let mut bytes = msg.to_vec();
+    bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+    let msg_words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let after = p.len() + msg_words.len();
+    // fix the branch to jump past the message
+    *p.last_mut().unwrap() = b(((after - (p.len() - 1)) * 4) as i64);
+    p.extend(msg_words);
+    p.extend(exit_seq());
+    let (r, out, _) = run(&p);
+    assert_eq!(r, Outcome::Exited(0));
+    assert_eq!(out, msg);
+}
+
+#[test]
+fn function_call_with_stack_frame() {
+    // main: x0 = 6; bl square; exit(x0)
+    // square: stp x29, x30, [sp, #-16]!; mul x0, x0, x0; ldp x29, x30, [sp], #16; ret
+    let p = vec![
+        movz(0, 6, 0),
+        bl(12),
+        movz(8, 93, 0),
+        svc(0),
+        stp_pre(29, 30, SP, -16),
+        mul(true, 0, 0, 0),
+        ldp_post(29, 30, SP, 16),
+        ret(),
+    ];
+    let (r, _, m) = run(&p);
+    assert_eq!(r, Outcome::Exited(36));
+    assert_eq!(m.cpu.sp(), BASE + (1 << 20), "stack must be balanced");
+}
+
+#[test]
+fn iterative_fibonacci() {
+    // fib(20) = 6765
+    let p = vec![
+        movz(0, 20, 0), // n
+        movz(1, 0, 0),  // a
+        movz(2, 1, 0),  // b
+        add(true, 3, 1, 2), // loop: t = a + b
+        mov(1, 2),
+        mov(2, 3),
+        subs_imm(true, 0, 0, 1),
+        b_cond(cond::NE, -16),
+        mov(0, 1),
+        movz(8, 93, 0),
+        svc(0),
+    ];
+    assert_eq!(exit_code(&p), 6765);
+}
+
+#[test]
+fn arithmetic_and_bitfield_ops() {
+    let mut p = mov_imm(1, 0x1234_5678_9abc_def0);
+    p.extend([
+        0x92401C20,                // and  x0, x1, #0xff         -> 0xf0
+        0xD37CEC23,                // lsl  x3, x1, #4
+        0xD344FC24,                // lsr  x4, x1, #4
+        movn(5, 0, 0),             // x5 = -1
+        0x9344FCA6,                // asr  x6, x5, #4            -> -1
+        0x93407CA7,                // sxtw x7, w5                -> -1
+        movz(9, 100, 0),
+        movz(10, 7, 0),
+        udiv(true, 11, 9, 10),     // 14
+        msub(true, 12, 11, 10, 9), // 100 - 14*7 = 2
+        sdiv(true, 13, 5, 10),     // -1 / 7 = 0
+        udiv(true, 14, 9, XZR),    // div by zero -> 0
+        cmp(true, 9, 10),
+        cset(true, 15, cond::GT),  // 1
+        csel(true, 16, 10, 9, cond::LT), // 100
+        brk(0),
+    ]);
+    let (r, _, m) = run(&p);
+    assert!(matches!(r, Outcome::Stopped(_)));
+    let x = &m.cpu.x;
+    let v: u64 = 0x1234_5678_9abc_def0;
+    assert_eq!(x[0], 0xf0);
+    assert_eq!(x[3], v << 4);
+    assert_eq!(x[4], v >> 4);
+    assert_eq!(x[6], u64::MAX);
+    assert_eq!(x[7], u64::MAX);
+    assert_eq!(x[11], 14);
+    assert_eq!(x[12], 2);
+    assert_eq!(x[13], 0);
+    assert_eq!(x[14], 0);
+    assert_eq!(x[15], 1);
+    assert_eq!(x[16], 100);
+}
+
+#[test]
+fn byte_loads_and_stores() {
+    let p = vec![
+        sub_imm(true, SP, SP, 16),
+        movz(1, 0xABCD, 0),
+        str(1, SP, 0),
+        ldrb(2, SP, 0), // 0xCD
+        ldrb(3, SP, 1), // 0xAB
+        add_imm(true, SP, SP, 16),
+        add(true, 0, 2, 3),
+        movz(8, 93, 0),
+        svc(0),
+    ];
+    assert_eq!(exit_code(&p), 0xCD + 0xAB);
+}
+
+#[test]
+fn w_register_writes_zero_upper_half() {
+    let mut p = mov_imm(0, u64::MAX);
+    p.push(add_imm(false, 0, 0, 1)); // w0 = 0xffffffff + 1 = 0, upper cleared
+    p.push(brk(0));
+    let (_, _, m) = run(&p);
+    assert_eq!(m.cpu.x[0], 0);
+}
+
+#[test]
+fn self_modifying_code_is_seen() {
+    // Executes the patch site once (exit 1 path), then overwrites it with
+    // "movz x0, #42" and jumps back: the decode cache must be invalidated.
+    let patch = movz(0, 42, 0);
+    let mut p = mov_imm(5, patch as u64);       // 2 words (movz + movk)
+    p.extend([
+        movz(6, 0, 0),                           // 2: first-pass flag
+        movz(0, 1, 0),                           // 3: patch site
+        cbnz(true, 6, 16),                       // 4: second pass -> exit
+        movz(6, 1, 0),                           // 5
+        adr(7, -12),                             // 6: x7 = &word3
+        str_w(5, 7, 0),                          // 7: patch it
+        // 8: jump back to the patch site
+        b(-20),
+        movz(8, 93, 0),                          // 9 (target of cbnz at 4: 4+4=8? see below)
+        svc(0),
+    ]);
+    // cbnz at index 4 must land on index 9: offset 5 words.
+    p[4] = cbnz(true, 6, 5 * 4);
+    assert_eq!(exit_code(&p), 42);
+}
+
+#[test]
+fn undefined_instruction_faults_with_pc() {
+    let mut m = boot(&[nop(), 0x0000_0000]);
+    let err = m.run(10).unwrap_err();
+    assert_eq!(err, Fault::Undefined { pc: BASE + 4, insn: 0 });
+}
+
+#[test]
+fn unmapped_access_faults() {
+    let mut p = mov_imm(1, 0xdead_0000);
+    p.push(ldr(0, 1, 0));
+    let mut m = boot(&p);
+    assert!(matches!(m.run(10), Err(Fault::Unmapped { addr: 0xdead_0000, .. })));
+}
