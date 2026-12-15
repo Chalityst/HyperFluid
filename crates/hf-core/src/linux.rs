@@ -1212,6 +1212,7 @@ impl Process {
                 4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
                 _ => Err(EINVAL),
             }),
+            nr::IOCTL if self.vfs.is_binder(fd) => self.binder_ioctl(fd, a[1], a[2]),
             nr::IOCTL => r(match a[1] {
                 0x541b => self.vfs.pending(fd).and_then(|n| self.write_bytes(a[2], &(n as i32).to_le_bytes())).map(|_| 0), // FIONREAD
                 0x5421 => (|| {
@@ -1663,6 +1664,14 @@ impl Process {
         } else {
             self.alloc_mmap(len).ok_or(ENOMEM)?
         };
+        if flags & MAP_ANONYMOUS == 0 && self.vfs.is_binder(fd) {
+            // The binder receive area: the driver copies transactions in.
+            let b = self.vfs.binder(fd)?;
+            b.ctx.set_buffer(b.proc, at, len)?;
+            self.m.mem.unmap_shared(at, len);
+            self.zero(at, len).map_err(|_| ENOMEM)?;
+            return Ok(at as i64);
+        }
         let shared = matches!(flags & 0xf, 1 | 3); // MAP_SHARED, MAP_SHARED_VALIDATE
         self.m.mem.unmap_shared(at, len);
         self.zero(at, len).map_err(|_| ENOMEM)?;
@@ -1708,6 +1717,96 @@ impl Process {
             self.write_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
         }
         Ok(at as i64)
+    }
+
+    // ---------------------------------------------------------- binder
+
+    fn binder_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Flow {
+        use crate::binder::*;
+        let b = match self.vfs.binder(fd) {
+            Ok(b) => b,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let (ctx, me, tid) = (b.ctx.clone(), b.proc, self.tid());
+        ctx.set_pid(me, self.pid);
+        let r = |res: Result<(), i64>| Flow::Ret(res.map_or_else(|e| -e, |_| 0));
+        match cmd {
+            BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
+            BINDER_VERSION => r(self.write_bytes(arg, &PROTOCOL_VERSION.to_le_bytes())),
+            BINDER_SET_MAX_THREADS | BINDER_ENABLE_ONEWAY_SPAM_DETECTION => Flow::Ret(0),
+            BINDER_SET_CONTEXT_MGR => r(ctx.set_context_mgr(me, 0, 0, 0)),
+            BINDER_SET_CONTEXT_MGR_EXT => r((|| {
+                // struct flat_binder_object: type, flags, binder, cookie
+                let o = self.read_bytes(arg, 24)?;
+                let w = |i: usize| u64::from_le_bytes(o[i..i + 8].try_into().unwrap());
+                ctx.set_context_mgr(me, w(8), w(16), u32::from_le_bytes(o[4..8].try_into().unwrap()))
+            })()),
+            BINDER_THREAD_EXIT => {
+                ctx.thread_exit(me, tid);
+                Flow::Ret(0)
+            }
+            _ => Flow::Ret(-EINVAL),
+        }
+    }
+
+    /// `BINDER_WRITE_READ`: run the commands in the write buffer, then fill
+    /// the read buffer, blocking while there is nothing to read. The
+    /// consumed counts go back to the guest as they advance, so a call that
+    /// blocks (and is rerun) never repeats a command.
+    fn binder_write_read(&mut self, ctx: &std::rc::Rc<crate::binder::Ctx>, me: u64, tid: u64, fd: i64, arg: u64) -> Flow {
+        let res = (|| -> Result<Option<Flow>, i64> {
+            let b = self.read_bytes(arg, 48)?;
+            let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+            let (w_size, mut w_done, w_buf, r_size, r_done, r_buf) = (w(0), w(1), w(2), w(3), w(4), w(5));
+            while w_done < w_size {
+                let cmd = self.read_u32(w_buf + w_done)?;
+                let len = ((cmd >> 16) & 0x3fff) as u64;
+                if w_done + 4 + len > w_size {
+                    return Err(EINVAL);
+                }
+                let payload = self.read_bytes(w_buf + w_done + 4, len)?;
+                w_done += 4 + len;
+                let r = ctx.write(me, tid, cmd, &payload, self);
+                self.write_bytes(arg + 8, &w_done.to_le_bytes())?;
+                r?;
+            }
+            if r_size == 0 {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            if r_done == 0 {
+                out.extend(crate::binder::br::NOOP.to_le_bytes());
+            }
+            let empty = out.len();
+            while let Some(item) = ctx.read(me, tid, (r_size - r_done) as usize - out.len()) {
+                if let Some((addr, mut bytes, fds)) = item.mem {
+                    for (pos, f) in fds {
+                        let n = self.vfs.adopt(f, true)? as u32; // received descriptors are close-on-exec
+                        bytes[pos..pos + 4].copy_from_slice(&n.to_le_bytes());
+                    }
+                    self.write_bytes(addr, &bytes)?;
+                }
+                out.extend(&item.head);
+                if item.txn {
+                    break;
+                }
+            }
+            if out.len() == empty {
+                if self.vfs.fd(fd)?.flags & crate::vfs::O_NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                let wait = Wait { ready: crate::ipc::Ready::Binder(ctx.clone(), me, Some(tid)), events: crate::vfs::POLLIN };
+                return Ok(Some(self.block(Block::Io(wait))));
+            }
+            self.write_bytes(r_buf + r_done, &out)?;
+            self.write_bytes(arg + 32, &(r_done + out.len() as u64).to_le_bytes())?;
+            Ok(None)
+        })();
+        match res {
+            Ok(Some(flow)) => flow,
+            Ok(None) => Flow::Ret(0),
+            Err(e) => Flow::Ret(-e),
+        }
     }
 
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
@@ -2565,4 +2664,13 @@ fn name(n: u64) -> String {
         _ => return format!("syscall_{n}"),
     };
     s.to_string()
+}
+
+impl crate::binder::Mem for Process {
+    fn read(&self, addr: u64, len: u64) -> Result<Vec<u8>, i64> {
+        self.read_bytes(addr, len)
+    }
+    fn share(&self, fd: i64) -> Result<crate::vfs::Fd, i64> {
+        self.vfs.share(fd)
+    }
 }

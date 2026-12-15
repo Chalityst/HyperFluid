@@ -15,9 +15,9 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED) work; binder, internet sockets and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED) and the Binder driver work; internet sockets and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver is done)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -35,7 +35,7 @@ guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
-  posix/     files, threads, processes, signals, time, epoll, sockets and shared memory test program (raw syscalls)
+  posix/     files, threads, processes, signals, time, epoll, sockets, shared memory and Binder test program (raw syscalls)
 ```
 
 Key design choices in `hf-core`:
@@ -187,6 +187,18 @@ saturating shifts by register; MMU and exception levels.
   and `MSG_CTRUNC`), as Android services do to share pipes and memory;
   `MSG_PEEK` and `FIONREAD`/`FIONBIO` work. Not yet: `SCM_CREDENTIALS`,
   internet sockets.
+- **Binder** (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`, each with its
+  own context manager): `BINDER_WRITE_READ` with transactions, one-way calls,
+  replies and nested calls (a call back into a waiting process goes to the
+  thread that waits), object translation (a local object becomes a handle in
+  the receiver and turns back into the object at its owner), descriptors
+  (`BINDER_TYPE_FD`, fd arrays), scatter-gather buffers (`BINDER_TYPE_PTR`,
+  with parent fix-ups), strong/weak refcounts with `BR_INCREFS`/`BR_ACQUIRE`/
+  `BR_RELEASE`/`BR_DECREFS` to the owner, death notifications, `BR_DEAD_REPLY`
+  when a process dies mid-call, looper threads, `BINDER_SET_CONTEXT_MGR(_EXT)`
+  with a security context, and `poll`/`epoll` on the device. Transactions
+  are copied straight into the receiver's `mmap` of the device. Not yet:
+  `BR_SPAWN_LOOPER`, freezing, priority inheritance.
 - **Other:** `uname`, `getrandom`, `sysinfo`, `prlimit64`,
   ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
   syscalls return `ENOSYS`; run with `--strace` to see them.

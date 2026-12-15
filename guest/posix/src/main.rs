@@ -1,6 +1,6 @@
 //! HyperFluid POSIX guest test: files, threads, processes, signals, poll,
-//! time, eventfd/timerfd/epoll, Unix sockets (incl. passing descriptors) and
-//! shared memory, through raw Linux syscalls.
+//! time, eventfd/timerfd/epoll, Unix sockets (incl. passing descriptors),
+//! shared memory and Binder IPC, through raw Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
 //! the host test) and a copy of itself as `/posix` (for `execve`). Writes
@@ -17,6 +17,7 @@ mod rt;
 
 use alloc::string::String;
 use alloc::vec;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::black_box;
@@ -284,6 +285,198 @@ fn memfd(name: &str, flags: u64) -> i64 {
 }
 fn pread(fd: i64, buf: &mut [u8], off: u64) -> i64 {
     sys(67, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, off, 0, 0])
+}
+
+// ---------------------------------------------------------------- binder
+// A minimal libbinder: just enough protocol to make and serve calls.
+
+const BINDER_WRITE_READ: u64 = 0xc030_6201;
+const BC_TRANSACTION: u32 = 0x4040_6300;
+const BC_REPLY: u32 = 0x4040_6301;
+const BC_FREE_BUFFER: u32 = 0x4008_6303;
+const BC_ACQUIRE: u32 = 0x4004_6305;
+const BC_ENTER_LOOPER: u32 = 0x630c;
+const BC_REQUEST_DEATH: u32 = 0x400c_630e;
+const BR_TRANSACTION: u32 = 0x8040_7202;
+const BR_REPLY: u32 = 0x8040_7203;
+const BR_DEAD_REPLY: u32 = 0x7205;
+const BR_FAILED_REPLY: u32 = 0x7211;
+const BR_DEAD_BINDER: u32 = 0x8008_720f;
+const T_BINDER: u32 = 0x7362_2a85;
+const T_HANDLE: u32 = 0x7368_2a85;
+const T_FD: u32 = 0x6664_2a85;
+
+/// An incoming call or reply.
+struct Txn {
+    code: u32,
+    ptr: u64,
+    cookie: u64,
+    pid: u32,
+    data: Vec<u8>,
+    offs: Vec<u64>,
+    buf: u64,
+}
+enum Got {
+    Call(Txn),
+    Reply(Txn),
+    Dead,
+    Failed,
+    Death(u64),
+}
+struct Binder {
+    fd: i64,
+    pending: VecDeque<Got>,
+}
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+fn bc(cmd: u32, payload: &[u8]) -> Vec<u8> {
+    let mut v = cmd.to_le_bytes().to_vec();
+    v.extend_from_slice(payload);
+    v
+}
+fn tr(handle: u32, code: u32, data: &[u8], offs: &[u64]) -> Vec<u8> {
+    let mut t = Vec::new();
+    t.extend((handle as u64).to_le_bytes());
+    t.extend(0u64.to_le_bytes());
+    t.extend(code.to_le_bytes());
+    t.extend(0u32.to_le_bytes()); // flags
+    t.extend(0u64.to_le_bytes()); // sender pid, euid (filled in by the driver)
+    t.extend((data.len() as u64).to_le_bytes());
+    t.extend((offs.len() as u64 * 8).to_le_bytes());
+    t.extend((data.as_ptr() as u64).to_le_bytes());
+    t.extend((offs.as_ptr() as u64).to_le_bytes());
+    t
+}
+
+impl Binder {
+    fn open() -> Binder {
+        let fd = open("/dev/binder", O_RDWR);
+        assert!(fd >= 0);
+        mmap(128 * 1024, 1, MAP_PRIVATE, fd); // PROT_READ: the driver writes calls in
+        Binder { fd, pending: VecDeque::new() }
+    }
+    fn ioctl(&self, cmd: u64, arg: u64) -> i64 {
+        sys(29, [self.fd as u64, cmd, arg, 0, 0, 0])
+    }
+    /// BINDER_WRITE_READ: write `w`, then read what is there (blocking).
+    fn talk(&mut self, w: &[u8], read: bool) {
+        let mut rb = [0u8; 512];
+        let mut bwr = [w.len() as u64, 0, w.as_ptr() as u64, if read { 512 } else { 0 }, 0, rb.as_mut_ptr() as u64];
+        let r = self.ioctl(BINDER_WRITE_READ, bwr.as_mut_ptr() as u64);
+        assert!(r == 0);
+        let n = bwr[4] as usize;
+        let mut p = 0;
+        while p < n {
+            let cmd = u32_at(&rb, p);
+            let a = p + 4;
+            match cmd {
+                BR_TRANSACTION | BR_REPLY => {
+                    let (dsz, osz, buf, offp) = (u64_at(&rb, a + 32), u64_at(&rb, a + 40), u64_at(&rb, a + 48), u64_at(&rb, a + 56));
+                    let data = unsafe { core::slice::from_raw_parts(buf as *const u8, dsz as usize) }.to_vec();
+                    let offs = unsafe { core::slice::from_raw_parts(offp as *const u64, osz as usize / 8) }.to_vec();
+                    let t = Txn { ptr: u64_at(&rb, a), cookie: u64_at(&rb, a + 8), code: u32_at(&rb, a + 16), pid: u32_at(&rb, a + 24), data, offs, buf };
+                    self.pending.push_back(if cmd == BR_TRANSACTION { Got::Call(t) } else { Got::Reply(t) });
+                }
+                BR_DEAD_REPLY => self.pending.push_back(Got::Dead),
+                BR_FAILED_REPLY => self.pending.push_back(Got::Failed),
+                BR_DEAD_BINDER => self.pending.push_back(Got::Death(u64_at(&rb, a))),
+                _ => {} // NOOP, TRANSACTION_COMPLETE, refcount requests
+            }
+            p = a + ((cmd >> 16) & 0x3fff) as usize;
+        }
+    }
+    fn send(&mut self, w: &[u8]) {
+        self.talk(w, false);
+    }
+    fn next(&mut self) -> Got {
+        loop {
+            if let Some(g) = self.pending.pop_front() {
+                return g;
+            }
+            self.talk(&[], true);
+        }
+    }
+    fn reply(&mut self, to: &Txn, data: &[u8]) {
+        let mut w = bc(BC_FREE_BUFFER, &to.buf.to_le_bytes());
+        w.extend(bc(BC_REPLY, &tr(0, 0, data, &[])));
+        self.send(&w);
+    }
+    /// Call `handle`, serving nested calls with `serve`; returns the outcome
+    /// (a reply's buffer is freed).
+    fn call(&mut self, handle: u32, code: u32, data: &[u8], offs: &[u64], serve: &mut dyn FnMut(&Txn) -> Vec<u8>) -> Got {
+        self.send(&bc(BC_TRANSACTION, &tr(handle, code, data, offs)));
+        loop {
+            match self.next() {
+                Got::Call(t) => {
+                    let r = serve(&t);
+                    self.reply(&t, &r);
+                }
+                Got::Reply(t) => {
+                    self.send(&bc(BC_FREE_BUFFER, &t.buf.to_le_bytes()));
+                    return Got::Reply(t);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+fn reply_u32(g: Got) -> Option<u32> {
+    match g {
+        Got::Reply(t) if t.data.len() >= 4 => Some(u32_at(&t.data, 0)),
+        _ => None,
+    }
+}
+fn no_calls(_: &Txn) -> Vec<u8> {
+    Vec::new()
+}
+
+/// The service: context manager, answering a few calls, until code 99.
+fn binder_service(ready: i64) -> ! {
+    let mut b = Binder::open();
+    if b.ioctl(0x4004_6207, 0) != 0 {
+        exit_now(3); // BINDER_SET_CONTEXT_MGR
+    }
+    b.send(&bc(BC_ENTER_LOOPER, &[]));
+    write(ready, b"r");
+    let mut client = 0u32;
+    loop {
+        let Got::Call(t) = b.next() else { continue };
+        let out: Vec<u8> = match t.code {
+            1 => (u32_at(&t.data, 0) + 1).to_le_bytes().to_vec(),
+            2 => {
+                // An object of the caller's, which arrives as a handle.
+                let o = t.offs[0] as usize;
+                let ok = u32_at(&t.data, o) == T_HANDLE;
+                client = u32_at(&t.data, o + 8);
+                b.send(&bc(BC_ACQUIRE, &client.to_le_bytes()));
+                vec![ok as u8, 0, 0, 0]
+            }
+            3 => {
+                // Call the caller's object while its call is in progress.
+                let r = reply_u32(b.call(client, 10, &5u32.to_le_bytes(), &[], &mut no_calls)).unwrap_or(0);
+                (r + 1).to_le_bytes().to_vec()
+            }
+            4 => {
+                // A descriptor: read from it.
+                let fd = u32_at(&t.data, t.offs[0] as usize + 8) as i64;
+                let mut buf = [0u8; 32];
+                let n = read(fd, &mut buf).max(0) as usize;
+                close(fd);
+                buf[..n].to_vec()
+            }
+            5 => t.pid.to_le_bytes().to_vec(),
+            99 => {
+                b.reply(&t, &[]);
+                exit_now(0);
+            }
+            _ => Vec::new(),
+        };
+        b.reply(&t, &out);
+    }
 }
 
 fn exit_now(code: i32) -> ! {
@@ -971,6 +1164,57 @@ fn main(args: &[&str]) -> i32 {
     check("ashmem region shared with a child", at32(reg).load(Relaxed) == 0xA5A5);
     check("mapping more than the ashmem size fails", mmap(8192, PROT_RW, MAP_SHARED, ash) < 0);
     close(ash);
+
+    // ---------------- binder
+    let (ready_r, ready_w) = pipe(0);
+    let service = fork();
+    if service == 0 {
+        binder_service(ready_w);
+    }
+    read(ready_r, &mut buf[..1]); // the context manager is registered
+    let mut b = Binder::open();
+    let mut ver = 0i32;
+    check("BINDER_VERSION is 8", b.ioctl(0xc004_6209, &mut ver as *mut i32 as u64) == 0 && ver == 8);
+    check("a call to handle 0 (the context manager) gets its reply", reply_u32(b.call(0, 1, &41u32.to_le_bytes(), &[], &mut no_calls)) == Some(42));
+    check("the service sees the caller's pid", reply_u32(b.call(0, 5, &[], &[], &mut no_calls)) == Some(sys(172, [0; 6]) as u32));
+    // flat_binder_object: type, flags, binder (our object's address), cookie
+    let mut obj = T_BINDER.to_le_bytes().to_vec();
+    obj.extend([0; 4]);
+    obj.extend(0x1234u64.to_le_bytes());
+    obj.extend(0x5678u64.to_le_bytes());
+    check("an object passed to another process arrives as a handle", reply_u32(b.call(0, 2, &obj, &[0], &mut no_calls)) == Some(1));
+    let mut nested = (0u64, 0u64, 0u32);
+    let r = b.call(0, 3, &[], &[], &mut |t: &Txn| {
+        nested = (t.ptr, t.cookie, t.code);
+        (u32_at(&t.data, 0) + 772).to_le_bytes().to_vec()
+    });
+    check("the service calls back into our object mid-call (nested)", nested == (0x1234, 0x5678, 10));
+    check("... and its reply carries our answer through (5 + 772 + 1)", reply_u32(r) == Some(778));
+    let (pr, pw) = pipe(0);
+    write(pw, b"through binder");
+    close(pw);
+    let mut fdo = T_FD.to_le_bytes().to_vec();
+    fdo.extend([0; 4]);
+    fdo.extend((pr as u64).to_le_bytes());
+    fdo.extend(0u64.to_le_bytes());
+    let got = match b.call(0, 4, &fdo, &[0], &mut no_calls) {
+        Got::Reply(t) => t.data,
+        _ => Vec::new(),
+    };
+    check("a descriptor passed in a transaction works in the service", got == b"through binder");
+    close(pr);
+    // Watch for the service's death, then stop it.
+    let mut d = 0u32.to_le_bytes().to_vec();
+    d.extend(0xdeadu64.to_le_bytes());
+    let mut w = bc(BC_ACQUIRE, &0u32.to_le_bytes());
+    w.extend(bc(BC_REQUEST_DEATH, &d));
+    b.send(&w);
+    check("the service acknowledges stopping", matches!(b.call(0, 99, &[], &[], &mut no_calls), Got::Reply(_)));
+    b.send(&bc(BC_ENTER_LOOPER, &[]));
+    check("a death notification arrives when the service exits", matches!(b.next(), Got::Death(0xdead)));
+    check("the service exited cleanly", wait(service, 0) == (service, 0));
+    check("calls to the dead context manager fail (BR_DEAD_REPLY)", matches!(b.call(0, 1, &[0; 4], &[], &mut no_calls), Got::Dead));
+    close(b.fd);
 
     // ---------------- setitimer / SIGALRM
     static ALRM: AtomicU64 = AtomicU64::new(0);

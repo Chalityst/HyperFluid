@@ -29,6 +29,7 @@ pub mod errno {
     pub const E2BIG: i64 = 7;
     pub const EACCES: i64 = 13;
     pub const EFAULT: i64 = 14;
+    pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
     pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
@@ -36,6 +37,7 @@ pub mod errno {
     pub const EINVAL: i64 = 22;
     pub const EMFILE: i64 = 24;
     pub const ENOTTY: i64 = 25;
+    pub const ENOSPC: i64 = 28;
     pub const ESPIPE: i64 = 29;
     pub const EPIPE: i64 = 32;
     pub const ENOSYS: i64 = 38;
@@ -135,6 +137,8 @@ pub enum Node {
     Epoll(Rc<RefCell<Epoll>>),
     /// Shared memory (memfd or `/dev/ashmem`), with its file position.
     Shm(ShmRef, Rc<Cell<u64>>),
+    /// An open binder device.
+    Binder(Rc<crate::binder::BinderFile>),
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -190,6 +194,8 @@ pub struct Vfs {
     pub clock: Clock,
     /// Listening Unix-socket names (shared by the whole guest).
     pub sockets: Registry,
+    /// Binder devices (shared by the whole guest).
+    pub binder: crate::binder::Hub,
 }
 
 /// Normalize a guest path: absolute, no `.`/`..`/empty components.
@@ -243,6 +249,7 @@ impl Vfs {
             rng: 0x2545_f491_4f6c_dd1d,
             clock,
             sockets: Rc::new(RefCell::new(HashMap::new())),
+            binder: Default::default(),
         }
     }
 
@@ -372,6 +379,9 @@ impl Vfs {
         let nofollow = flags & O_NOFOLLOW != 0;
         // The path the file really has: symlinks resolved inside the guest.
         let gpath = self.walk(&gpath, !nofollow)?;
+        if let Some(b) = crate::binder::open(&self.binder, &gpath) {
+            return self.install(Fd { node: Node::Binder(b), path: gpath, flags, cloexec }, 0);
+        }
         if gpath == "/dev/ashmem" {
             // Android shared memory: a fresh region, sized by ioctl.
             let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
@@ -430,6 +440,7 @@ impl Vfs {
             Node::Timer(t) => Node::Timer(t.clone()),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
+            Node::Binder(b) => Node::Binder(b.clone()),
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
         };
@@ -446,6 +457,7 @@ impl Vfs {
             rng: self.rng ^ 0x9e37_79b9,
             clock: self.clock.clone(),
             sockets: self.sockets.clone(),
+            binder: self.binder.clone(),
         })
     }
 
@@ -466,6 +478,7 @@ impl Vfs {
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
+            Node::Binder(b) => Ready::Binder(b.ctx.clone(), b.proc, None),
             Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::Shm(..) | Node::File(_) | Node::Dir(..) => Ready::Always,
         })
     }
@@ -560,7 +573,7 @@ impl Vfs {
             Node::Sock(s) => s.read(buf, nb),
             Node::Event(e) => e.borrow_mut().read(buf, nb),
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
-            Node::Epoll(_) => Err(EINVAL),
+            Node::Epoll(_) | Node::Binder(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -608,6 +621,7 @@ impl Vfs {
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) => Err(EBADF),
+            Node::Binder(_) => Err(EINVAL),
             Node::Dev(_) => Ok(WriteTo::Done(data.len() as i64)),
             Node::Pipe(e) if !e.write => Err(EBADF),
             Node::Pipe(e) => done(e.write(data, nb)),
@@ -750,6 +764,7 @@ impl Vfs {
             Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Sock(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
             // Anonymous inodes: no file type bits, as on Linux.
+            Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00 }),
             Node::Event(_) | Node::Timer(_) | Node::Epoll(_) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
@@ -975,6 +990,18 @@ impl Vfs {
             Node::Shm(s, _) => Ok(s.clone()),
             _ => Err(EINVAL),
         }
+    }
+
+    /// The binder process behind `fd`.
+    pub fn binder(&self, fd: i64) -> Result<Rc<crate::binder::BinderFile>, i64> {
+        match &self.fd(fd)?.node {
+            Node::Binder(b) => Ok(b.clone()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn is_binder(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Binder(_)))
     }
 
     pub fn is_shm(&self, fd: i64) -> bool {

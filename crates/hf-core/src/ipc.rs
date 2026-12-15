@@ -253,6 +253,8 @@ pub enum Ready {
     Event(Rc<RefCell<EventFd>>),
     Timer(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    /// A binder process (and the thread asking, for a blocking read).
+    Binder(Rc<crate::binder::Ctx>, u64, Option<u64>),
 }
 
 impl Ready {
@@ -302,6 +304,13 @@ impl Ready {
                     0
                 }
             }
+            Ready::Binder(c, p, t) => {
+                if c.has_work(*p, *t) {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
             Ready::Epoll(e) => {
                 if depth < 4 && e.borrow().any_ready(depth + 1) {
                     POLLIN
@@ -322,6 +331,7 @@ impl Ready {
             Ready::Listen(l) => l.borrow().gen,
             Ready::Event(e) => e.borrow().gen,
             Ready::Timer(t) => t.borrow().gen.wrapping_add(t.borrow().expirations()),
+            Ready::Binder(c, ..) => c.gen(),
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
         }
     }
@@ -342,6 +352,7 @@ impl Ready {
             (Ready::Event(a), Ready::Event(b)) => Rc::ptr_eq(a, b),
             (Ready::Timer(a), Ready::Timer(b)) => Rc::ptr_eq(a, b),
             (Ready::Epoll(a), Ready::Epoll(b)) => Rc::ptr_eq(a, b),
+            (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
             (Ready::Always, Ready::Always) | (Ready::Unconnected, Ready::Unconnected) => true,
             _ => false,
         }
