@@ -15,7 +15,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, pipes, threads, futexes, fork/exec/wait work; signal handlers, sockets, poll and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait and signal handlers work; sockets, epoll and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -35,7 +35,7 @@ guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
-  posix/     files, threads and processes test program (raw syscalls: clone, futex, fork, pipe, execve)
+  posix/     files, threads, processes, signals and poll test program (raw syscalls)
 ```
 
 Key design choices in `hf-core`:
@@ -68,8 +68,9 @@ inside the guest.
 `crates/hf-core/tests/alpine.rs` runs Alpine's BusyBox (a dynamically linked
 musl program) through musl's real dynamic linker: `echo`, `uname`, shell
 loops, `awk` with floating point, `expr`, `cat`, `ls`, `sha256sum`, and shell
-pipelines, command substitution and `xargs` (fork, exec, pipes, SIGPIPE). The
-Alpine files are not checked in (BusyBox is GPL), so the test is opt-in:
+pipelines, command substitution, `xargs`, `trap`, `kill` and background jobs
+(fork, exec, pipes, signals). The Alpine files are not checked in (BusyBox
+is GPL), so the test is opt-in:
 
 ```sh
 ./guest/fetch-alpine.sh /path/to/alpine-root     # ~4 MB, SHA-256 verified
@@ -77,7 +78,8 @@ HF_ALPINE_ROOT=/path/to/alpine-root cargo test --test alpine
 ```
 
 The script turns the tarball's symlinks (`/bin/sh` -> `/bin/busybox`, ...) into
-hard links inside the root, since the guest filesystem has no symlinks yet.
+hard links inside the root, so the root also works on Windows, where creating
+symlinks needs Developer Mode.
 
 ## Supported AArch64 subset
 
@@ -117,13 +119,18 @@ saturating shifts by register; MMU and exception levels.
 
 ## Linux process layer
 
-- **Filesystem:** `--root DIR` makes a host folder the guest's `/`. Paths are
-  normalized so `..` cannot climb out of it. `/dev/null`, `/dev/zero` and
+- **Filesystem:** `--root DIR` makes a host folder the guest's `/`. Guest paths
+  can never reach outside it: `..` stops at the root, symlinks are resolved
+  by HyperFluid inside the guest (an absolute target means the guest's `/`;
+  Windows junctions count as links), and a name that is a path to the host
+  (`C:`, `a\b`, `a:stream`) does not exist. `/dev/null`, `/dev/zero` and
   `/dev/urandom` are virtual. Supported: `openat`, `close`, `read(v)`,
   `write(v)`, `pread64`/`pwrite64`, `lseek`, `fstat`/`newfstatat`,
   `getdents64`, `mkdirat`, `unlinkat`, `renameat(2)`, `ftruncate`, `fsync`,
   `faccessat`, `chdir`/`getcwd`, `dup`/`dup3`/`fcntl`, `readlinkat`
-  (`/proc/self/exe`), `pipe2`. Symlinks and permissions are not modeled yet.
+  (`/proc/self/exe` and real symlinks), `symlinkat`, `linkat`, `pipe2`,
+  `ppoll`/`pselect6` (pipes block; files are always ready). Permissions are
+  not modeled yet.
 - **Memory:** `brk`, anonymous and file-backed `mmap` (copied in; `MAP_SHARED`
   writes are not written back yet), `munmap`, `mprotect`/`madvise` (no-ops:
   there is no MMU yet).
@@ -143,11 +150,19 @@ saturating shifts by register; MMU and exception levels.
   gets its interpreter loaded from the guest root, with `AT_BASE`/`AT_ENTRY`
   set as Linux does; the dynamic linker then maps the libraries itself.
   Verified with musl's `ld-musl-aarch64.so.1` (Alpine Linux).
+- **Signals:** handlers run with a real arm64 `rt_sigframe` (siginfo,
+  ucontext with all registers and FP/SIMD state), `rt_sigreturn`, per-thread
+  masks, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `sigaltstack`
+  with `SA_ONSTACK`, `SA_RESTART`/`SA_NODEFER`/`SA_RESETHAND`. A signal
+  interrupts a blocking call (EINTR, or a rerun with `SA_RESTART`). CPU
+  faults go to SIGSEGV/SIGILL/SIGBUS handlers with the fault address, and a
+  handler can resume (Android's runtime relies on this). SIGCHLD reaches
+  parents; SIGPIPE, `kill`, `tgkill` and default actions behave as on Linux.
+- **Timeouts** use virtual time: a timed wait expires only once nothing else
+  can run, so runs stay deterministic.
 - **Other:** `clock_gettime`, `uname`, `getrandom`, `sysinfo`, `prlimit64`,
-  ids, `set_robust_list`, `umask`, process groups (stubbed), signal setup
-  (dispositions tracked, no handler delivery yet; `kill` and `abort()`
-  terminate the target process). Unknown syscalls return `ENOSYS`;
-  run with `--strace` to see them.
+  ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
+  syscalls return `ENOSYS`; run with `--strace` to see them.
 
 ## Usage
 

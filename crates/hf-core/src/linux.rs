@@ -28,6 +28,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::elf::{self, LoadedElf};
 use crate::machine::{Cpu, Exit, Fault, Machine};
 use crate::memory::Memory;
+use crate::signal::*;
 use crate::vfs::{errno::*, PipeWait, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
@@ -46,9 +47,13 @@ mod nr {
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const PIPE2: u64 = 59;
+    pub const PSELECT6: u64 = 72;
+    pub const PPOLL: u64 = 73;
     pub const IOCTL: u64 = 29;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
+    pub const SYMLINKAT: u64 = 36;
+    pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
     pub const FTRUNCATE: u64 = 46;
     pub const FACCESSAT: u64 = 48;
@@ -82,7 +87,10 @@ mod nr {
     pub const TGKILL: u64 = 131;
     pub const SIGALTSTACK: u64 = 132;
     pub const RT_SIGACTION: u64 = 134;
+    pub const RT_SIGSUSPEND: u64 = 133;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGPENDING: u64 = 136;
+    pub const RT_SIGRETURN: u64 = 139;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
     pub const GETSID: u64 = 156;
@@ -148,9 +156,7 @@ mod clone_flags {
 }
 
 const PID: u64 = 1000;
-const SIGPIPE: usize = 13;
-const SIG_DFL: u64 = 0;
-const SIG_IGN: u64 = 1;
+const EINTR: i64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -187,6 +193,10 @@ enum Block {
     Pipe(PipeWait),
     /// `wait4` for a child: pid, or -1 for any.
     Child(i64),
+    /// `rt_sigsuspend`: any caught signal.
+    Signal,
+    /// `ppoll`/`pselect6`: any of these pipes; `timed` = finite timeout.
+    Poll { waits: Vec<PipeWait>, timed: bool },
 }
 
 #[derive(Clone)]
@@ -209,6 +219,34 @@ struct Thread {
     cpu: Cpu,
     clear_tid: u64,
     state: TState,
+    /// Blocked signals.
+    mask: u64,
+    /// Signals sent to this thread, waiting for delivery.
+    pending: u64,
+    alt: AltStack,
+    /// The mask `rt_sigsuspend` replaced, reinstated by the handler's return.
+    saved_mask: Option<u64>,
+    /// A timed poll ran out of time: its rerun returns 0.
+    timed_out: bool,
+}
+
+impl Thread {
+    fn new(tid: u64, cpu: Cpu, clear_tid: u64, mask: u64) -> Self {
+        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false }
+    }
+}
+
+/// The first unblocked signal with a handler that is waiting for `th`.
+fn deliverable(th: &Thread, sigpend: u64, sigact: &[SigAct; 65]) -> Option<usize> {
+    let mut pend = (th.pending | sigpend) & !th.mask;
+    while pend != 0 {
+        let sig = pend.trailing_zeros() as usize + 1;
+        if sigact[sig].caught() {
+            return Some(sig);
+        }
+        pend &= pend - 1;
+    }
+    None
 }
 
 /// What a syscall asks the scheduler to do.
@@ -239,7 +277,8 @@ struct Parked {
     mmap_floor: u64,
     exe: String,
     last_exit: i32,
-    sigact: [u64; 65],
+    sigact: [SigAct; 65],
+    sigpend: u64,
     ended: Option<Term>,
 }
 
@@ -260,9 +299,10 @@ pub struct Process {
     mmap_floor: u64,
     exe: String,
     last_exit: i32,
-    /// Signal handlers as set by `rt_sigaction` (only SIG_DFL/SIG_IGN matter
-    /// until signal delivery exists).
-    sigact: [u64; 65],
+    /// Signal actions, as set by `rt_sigaction`.
+    sigact: [SigAct; 65],
+    /// Signals sent to the process (any thread may take them).
+    sigpend: u64,
     ended: Option<Term>,
     // ---- shared
     procs: Vec<Parked>,
@@ -287,7 +327,7 @@ impl Process {
         Self {
             m,
             vfs: Vfs::new(root),
-            threads: vec![Thread { tid: PID, cpu, clear_tid: 0, state: TState::Runnable }],
+            threads: vec![Thread::new(PID, cpu, 0, 0)],
             cur: 0,
             pid: PID,
             ppid: 1,
@@ -297,7 +337,8 @@ impl Process {
             mmap_floor: brk_start + BRK_MAX,
             exe: String::new(),
             last_exit: 0,
-            sigact: [SIG_DFL; 65],
+            sigact: [SigAct::default(); 65],
+            sigpend: 0,
             ended: None,
             procs: Vec::new(),
             next_tid: PID + 1,
@@ -329,6 +370,7 @@ impl Process {
         std::mem::swap(&mut self.exe, &mut p.exe);
         std::mem::swap(&mut self.last_exit, &mut p.last_exit);
         std::mem::swap(&mut self.sigact, &mut p.sigact);
+        std::mem::swap(&mut self.sigpend, &mut p.sigpend);
         std::mem::swap(&mut self.ended, &mut p.ended);
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
@@ -509,6 +551,8 @@ impl Process {
     fn block_ready(&self, waiter: u64, b: &Block) -> bool {
         match b {
             Block::Pipe(w) => w.ready(),
+            Block::Signal => false,
+            Block::Poll { waits, .. } => waits.iter().any(PipeWait::ready),
             Block::Child(want) => {
                 let all = std::iter::once((self.pid, self.ppid, self.ended.is_some()))
                     .chain(self.procs.iter().map(|p| (p.pid, p.ppid, p.ended.is_some())));
@@ -530,24 +574,27 @@ impl Process {
     /// stepping its PC back so the `svc` runs again.
     fn wake_ready(&mut self) {
         // None = the running process, Some(k) = parked process k.
+        // `true` = rerun the syscall, `false` = it fails with EINTR.
         let mut ready = Vec::new();
-        for (t, th) in self.threads.iter().enumerate() {
-            if let TState::Blocked(b) = &th.state {
-                if self.block_ready(self.pid, b) {
-                    ready.push((None, t));
+        let all = std::iter::once((None, self.pid, &self.threads, self.sigpend, &self.sigact))
+            .chain(self.procs.iter().enumerate().map(|(k, p)| (Some(k), p.pid, &p.threads, p.sigpend, &p.sigact)));
+        for (k, pid, threads, sigpend, sigact) in all {
+            for (t, th) in threads.iter().enumerate() {
+                // A caught, unblocked signal interrupts any wait (SA_RESTART
+                // reruns pipe/wait4 calls after the handler, as on Linux).
+                let sig = deliverable(th, sigpend, sigact);
+                let wake = match (&th.state, sig) {
+                    (TState::Blocked(Block::Signal), Some(_)) | (TState::Futex { .. }, Some(_)) => Some(false),
+                    (TState::Blocked(_), Some(s)) => Some(sigact[s].flags & SA_RESTART != 0),
+                    (TState::Blocked(b), None) if self.block_ready(pid, b) => Some(true),
+                    _ => None,
+                };
+                if let Some(rerun) = wake {
+                    ready.push((k, t, rerun));
                 }
             }
         }
-        for (k, p) in self.procs.iter().enumerate() {
-            for (t, th) in p.threads.iter().enumerate() {
-                if let TState::Blocked(b) = &th.state {
-                    if self.block_ready(p.pid, b) {
-                        ready.push((Some(k), t));
-                    }
-                }
-            }
-        }
-        for (k, t) in ready {
+        for (k, t, rerun) in ready {
             let (m, threads, cur) = match k {
                 None => (&mut self.m, &mut self.threads, self.cur),
                 Some(k) => {
@@ -557,7 +604,11 @@ impl Process {
             };
             threads[t].state = TState::Runnable;
             let cpu = if t == cur { &mut m.cpu } else { &mut threads[t].cpu };
-            cpu.pc -= 4;
+            if rerun {
+                cpu.pc -= 4;
+            } else {
+                cpu.x[0] = -EINTR as u64;
+            }
         }
     }
 
@@ -584,8 +635,11 @@ impl Process {
             pick = here(self, 0..(self.cur + 1).min(n)).map(|t| (None, t));
         }
         if pick.is_none() {
-            // Nothing runnable: time out the first timed futex wait, if any.
-            let timed = |th: &Thread| matches!(th.state, TState::Futex { timed: true, .. });
+            // Nothing runnable: time out the first timed wait, if any.
+            // (Time is virtual: a timeout expires when nothing else can run.)
+            let timed = |th: &Thread| {
+                matches!(th.state, TState::Futex { timed: true, .. } | TState::Blocked(Block::Poll { timed: true, .. }))
+            };
             pick = (0..n).find(|&t| timed(&self.threads[t])).map(|t| (None, t)).or_else(|| {
                 self.procs.iter().enumerate().find_map(|(k, p)| p.threads.iter().position(timed).map(|t| (Some(k), t)))
             });
@@ -593,8 +647,14 @@ impl Process {
                 if let Some(k) = k {
                     self.swap_proc(k);
                 }
+                if matches!(self.threads[t].state, TState::Futex { .. }) {
+                    self.set_ret(t, -ETIMEDOUT);
+                } else {
+                    self.threads[t].timed_out = true;
+                    let cpu = if t == self.cur { &mut self.m.cpu } else { &mut self.threads[t].cpu };
+                    cpu.pc -= 4; // rerun the poll, which now reports the timeout
+                }
                 self.threads[t].state = TState::Runnable;
-                self.set_ret(t, -ETIMEDOUT);
                 self.switch_to(t);
                 return true;
             }
@@ -638,6 +698,12 @@ impl Process {
             eprintln!("[strace] process {} {what}", self.pid);
         }
         self.ended = Some(how);
+        let parent = self.ppid;
+        if let Some(p) = self.procs.iter_mut().find(|p| p.pid == parent && p.ended.is_none()) {
+            if p.sigact[SIGCHLD].caught() {
+                p.sigpend |= bit(SIGCHLD);
+            }
+        }
         for t in &mut self.threads {
             t.state = TState::Dead;
         }
@@ -701,26 +767,30 @@ impl Process {
             if budget == 0 {
                 return Ok(Outcome::Stopped(Exit::Limit));
             }
-            let shared = self.live_threads() > 1 || !self.procs.is_empty();
-            let slice = if shared { budget.min(SLICE) } else { budget };
-            let start = self.m.retired;
-            let res = self.m.run(slice);
-            budget = budget.saturating_sub(self.m.retired - start);
-            let flow = match res {
-                Ok(Exit::Limit) => {
-                    self.schedule();
-                    continue;
+            // Pending signals are delivered before the thread runs on.
+            let flow = match self.take_signal() {
+                Some(flow) => flow,
+                None => {
+                    let shared = self.live_threads() > 1 || !self.procs.is_empty();
+                    let slice = if shared { budget.min(SLICE) } else { budget };
+                    let start = self.m.retired;
+                    let res = self.m.run(slice);
+                    budget = budget.saturating_sub(self.m.retired - start);
+                    match res {
+                        Ok(Exit::Limit) => {
+                            self.schedule();
+                            continue;
+                        }
+                        Ok(Exit::Svc(_)) => self.syscall(out),
+                        Err(f) => match self.fault(f) {
+                            Some(flow) => flow,
+                            None => return Err(f),
+                        },
+                        // A trap in a child process kills just that process.
+                        Ok(_) if self.pid != PID => self.exit_process(Term::Sig(SIGTRAP as i32)),
+                        Ok(other) => return Ok(Outcome::Stopped(other)),
+                    }
                 }
-                Ok(Exit::Svc(_)) => self.syscall(out),
-                // A crash or trap in a child process kills just that process.
-                Err(f) if self.pid != PID => {
-                    eprintln!("[hf] process {}: {f}", self.pid);
-                    let sig = if matches!(f, Fault::Undefined { .. }) { 4 } else { 11 }; // SIGILL, SIGSEGV
-                    self.exit_process(Term::Sig(sig))
-                }
-                Ok(_) if self.pid != PID => self.exit_process(Term::Sig(5)), // SIGTRAP
-                Err(f) => return Err(f),
-                Ok(other) => return Ok(Outcome::Stopped(other)),
             };
             match flow {
                 Flow::Ret(r) => self.m.cpu.x[0] = r as u64,
@@ -745,6 +815,83 @@ impl Process {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------- signals
+
+    fn cur_mask(&self) -> u64 {
+        self.threads[self.cur].mask
+    }
+
+    /// Take one pending, unblocked signal for the running thread and act on
+    /// it: run its handler, terminate the process, or drop it.
+    fn take_signal(&mut self) -> Option<Flow> {
+        let th = &self.threads[self.cur];
+        let pend = (th.pending | self.sigpend) & !th.mask;
+        if pend == 0 || !th.state.runnable() {
+            return None;
+        }
+        let sig = pend.trailing_zeros() as usize + 1;
+        let b = bit(sig);
+        if th.pending & b != 0 {
+            self.threads[self.cur].pending &= !b;
+        } else {
+            self.sigpend &= !b;
+        }
+        let act = self.sigact[sig];
+        Some(if act.caught() {
+            self.deliver(sig, Origin::User { pid: 0, tkill: false })
+        } else if act.handler == SIG_DFL && default_terminates(sig) {
+            self.exit_process(Term::Sig(sig as i32))
+        } else {
+            Flow::Keep
+        })
+    }
+
+    /// Enter the handler for `sig` on the running thread.
+    fn deliver(&mut self, sig: usize, origin: Origin) -> Flow {
+        let act = self.sigact[sig];
+        let th = &mut self.threads[self.cur];
+        let restore = th.saved_mask.take().unwrap_or(th.mask);
+        let alt = th.alt;
+        let sp = self.m.cpu.sp();
+        let use_alt = act.flags & SA_ONSTACK != 0 && alt.size > 0 && alt.flags & SS_DISABLE == 0 && !alt.contains(sp);
+        let top = if use_alt { alt.sp + alt.size } else { sp };
+        if self.trace {
+            eprintln!("[strace {}] --- signal {sig} -> handler {:#x}", th.tid, act.handler);
+        }
+        if push_frame(&mut self.m, top, sig, origin, &act, restore, alt).is_err() {
+            // No room for the frame: the kernel kills the process.
+            return self.exit_process(Term::Sig(SIGSEGV as i32));
+        }
+        let th = &mut self.threads[self.cur];
+        let own = if act.flags & SA_NODEFER == 0 { bit(sig) } else { 0 };
+        th.mask = (th.mask | act.mask | own) & !UNBLOCKABLE;
+        if act.flags & SA_RESETHAND != 0 {
+            self.sigact[sig] = SigAct::default();
+        }
+        Flow::Keep
+    }
+
+    /// A CPU fault: run the guest's SIGSEGV/SIGILL/SIGBUS handler if it has
+    /// one (Android's runtime relies on this), else kill the process. `None`
+    /// means the first process crashed: the run ends with the fault.
+    fn fault(&mut self, f: Fault) -> Option<Flow> {
+        let (sig, pc, addr) = match f {
+            Fault::Unmapped { addr, pc } => (SIGSEGV, pc, addr),
+            Fault::Undefined { pc, .. } => (SIGILL, pc, pc),
+            Fault::MisalignedPc { pc } => (SIGBUS, pc, pc),
+        };
+        if self.sigact[sig].caught() && self.cur_mask() & bit(sig) == 0 {
+            self.m.cpu.pc = pc;
+            // si_code: SEGV_MAPERR / ILL_ILLOPC / BUS_ADRALN are all 1.
+            return Some(self.deliver(sig, Origin::Fault { addr, code: 1 }));
+        }
+        if self.pid == PID {
+            return None;
+        }
+        eprintln!("[hf] process {}: {f}", self.pid);
+        Some(self.exit_process(Term::Sig(sig as i32)))
     }
 
     fn syscall(&mut self, out: &mut dyn Write) -> Flow {
@@ -916,8 +1063,13 @@ impl Process {
                 let st = if path.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
                     self.vfs.fstat(fd)?
                 } else {
+                    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
                     let g = self.vfs.resolve(fd, &path)?;
-                    self.vfs.stat_path(&g)?
+                    if a[3] & AT_SYMLINK_NOFOLLOW != 0 {
+                        self.vfs.lstat_path(&g)?
+                    } else {
+                        self.vfs.stat_path(&g)?
+                    }
                 };
                 self.write_bytes(a[2], &st.to_bytes()).map(|_| 0)
             })()),
@@ -928,13 +1080,27 @@ impl Process {
             })()),
             nr::READLINKAT => r((|| {
                 let path = self.read_cstr(a[1])?;
-                if path != "/proc/self/exe" {
-                    return Err(EINVAL); // no symlinks in the guest filesystem yet
+                let target = if path == "/proc/self/exe" {
+                    self.exe.clone()
+                } else {
+                    let g = self.vfs.resolve(fd, &path)?;
+                    self.vfs.readlink(&g)?
                 }
-                let target = self.exe.clone().into_bytes();
+                .into_bytes();
                 let k = target.len().min(a[3] as usize);
                 self.write_bytes(a[2], &target[..k])?;
                 Ok(k as i64)
+            })()),
+            nr::SYMLINKAT => r((|| {
+                let target = self.read_cstr(a[0])?;
+                let g = self.vfs.resolve(a[1] as i64, &self.read_cstr(a[2])?)?;
+                self.vfs.symlink(&target, &g).map(|_| 0)
+            })()),
+            nr::LINKAT => r((|| {
+                const AT_SYMLINK_FOLLOW: u64 = 0x400;
+                let from = self.vfs.resolve(fd, &self.read_cstr(a[1])?)?;
+                let to = self.vfs.resolve(a[2] as i64, &self.read_cstr(a[3])?)?;
+                self.vfs.link(&from, &to, a[4] & AT_SYMLINK_FOLLOW != 0).map(|_| 0)
             })()),
             nr::MKDIRAT => r((|| {
                 let g = self.vfs.resolve(fd, &self.read_cstr(a[1])?)?;
@@ -978,31 +1144,105 @@ impl Process {
             nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => Flow::Ret(0),
             nr::RT_SIGACTION => r((|| {
                 let sig = a[0] as usize;
-                if !(1..=64).contains(&sig) {
+                if !(1..=64).contains(&sig) || (a[1] != 0 && UNBLOCKABLE & bit(sig) != 0) {
                     return Err(EINVAL);
                 }
                 let old = self.sigact[sig];
                 if a[1] != 0 {
-                    self.sigact[sig] = self.m.mem.read(a[1], 3).map_err(|_| EFAULT)?;
+                    let mut act = SigAct::from_bytes(&self.read_bytes(a[1], 32)?);
+                    act.mask &= !UNBLOCKABLE;
+                    self.sigact[sig] = act;
+                    if !act.caught() {
+                        // Signals that would now be dropped are discarded.
+                        self.sigpend &= !bit(sig);
+                        for t in &mut self.threads {
+                            t.pending &= !bit(sig);
+                        }
+                    }
                 }
                 if a[2] != 0 {
-                    let mut b = old.to_le_bytes().to_vec();
-                    b.resize(32, 0);
-                    self.write_bytes(a[2], &b)?;
+                    self.write_bytes(a[2], &old.to_bytes())?;
                 }
                 Ok(0)
             })()),
-            nr::SET_ROBUST_LIST | nr::RT_SIGPROCMASK | nr::SIGALTSTACK | nr::PRCTL => Flow::Ret(0),
+            nr::RT_SIGPROCMASK => r((|| {
+                let t = self.cur;
+                let old = self.threads[t].mask;
+                if a[1] != 0 {
+                    let set = self.m.mem.read(a[1], 3).map_err(|_| EFAULT)?;
+                    let new = match a[0] {
+                        0 => old | set,  // SIG_BLOCK
+                        1 => old & !set, // SIG_UNBLOCK
+                        2 => set,        // SIG_SETMASK
+                        _ => return Err(EINVAL),
+                    };
+                    self.threads[t].mask = new & !UNBLOCKABLE;
+                }
+                if a[2] != 0 {
+                    self.write_bytes(a[2], &old.to_le_bytes())?;
+                }
+                Ok(0)
+            })()),
+            nr::RT_SIGPENDING => {
+                let p = (self.threads[self.cur].pending | self.sigpend) & self.cur_mask();
+                r(self.write_bytes(a[0], &p.to_le_bytes()).map(|_| 0))
+            }
+            nr::RT_SIGSUSPEND => match self.m.mem.read(a[0], 3) {
+                Ok(set) => {
+                    let th = &mut self.threads[self.cur];
+                    th.saved_mask = Some(th.mask);
+                    th.mask = set & !UNBLOCKABLE;
+                    self.block(Block::Signal)
+                }
+                Err(_) => Flow::Ret(-EFAULT),
+            },
+            nr::RT_SIGRETURN => match pop_frame(&mut self.m) {
+                Ok(mask) => {
+                    self.threads[self.cur].mask = mask;
+                    Flow::Keep
+                }
+                Err(_) => self.exit_process(Term::Sig(SIGSEGV as i32)),
+            },
+            nr::SIGALTSTACK => r((|| {
+                const MINSIGSTKSZ: u64 = 5120;
+                let t = self.cur;
+                let old = self.threads[t].alt;
+                let sp = self.m.cpu.sp();
+                if a[0] != 0 {
+                    if old.contains(sp) {
+                        return Err(EPERM); // can't change it while running on it
+                    }
+                    let b = self.read_bytes(a[0], 24)?;
+                    let ss_sp = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let flags = i32::from_le_bytes(b[8..12].try_into().unwrap());
+                    let size = u64::from_le_bytes(b[16..24].try_into().unwrap());
+                    self.threads[t].alt = if flags & SS_DISABLE != 0 {
+                        AltStack::default()
+                    } else if size < MINSIGSTKSZ {
+                        return Err(ENOMEM);
+                    } else {
+                        AltStack { sp: ss_sp, flags: 0, size }
+                    };
+                }
+                if a[1] != 0 {
+                    let flags = if old.size == 0 { SS_DISABLE } else if old.contains(sp) { SS_ONSTACK } else { 0 };
+                    self.write_bytes(a[1], &AltStack { flags, ..old }.to_bytes())?;
+                }
+                Ok(0)
+            })()),
+            nr::SET_ROBUST_LIST | nr::PRCTL => Flow::Ret(0),
             nr::MPROTECT | nr::MADVISE => Flow::Ret(0),
             nr::SCHED_YIELD | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => Flow::Yield(0),
             nr::SCHED_GETAFFINITY => r(self.write_bytes(a[2], &1u64.to_le_bytes()).map(|_| 8)),
             nr::WAIT4 => self.wait4(a),
+            nr::PPOLL => self.ppoll(a),
+            nr::PSELECT6 => self.pselect6(a),
             nr::EXECVE => self.execve(a),
             nr::KILL => {
                 let (pid, sig) = (a[0] as i32 as i64, a[1] as usize);
                 // 0 / negative = process group: every process is its own group here.
                 let pid = if pid <= 0 { if pid < -1 { -pid as u64 } else { self.pid } } else { pid as u64 };
-                self.signal(pid, sig)
+                self.signal(pid, None, sig)
             }
             nr::TKILL | nr::TGKILL => {
                 let (tid, sig) = if n == nr::TGKILL { (a[1], a[2] as usize) } else { (a[0], a[1] as usize) };
@@ -1012,7 +1252,7 @@ impl Process {
                     self.procs.iter().find(|p| p.threads.iter().any(|t| t.tid == tid)).map(|p| p.pid)
                 };
                 match owner {
-                    Some(pid) => self.signal(pid, sig),
+                    Some(pid) => self.signal(pid, Some(tid), sig),
                     None => Flow::Ret(-ESRCH),
                 }
             }
@@ -1196,7 +1436,8 @@ impl Process {
             return Flow::Ret(-EFAULT);
         }
         let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
-        self.threads.push(Thread { tid, cpu, clear_tid, state: TState::Runnable });
+        let mask = self.cur_mask();
+        self.threads.push(Thread::new(tid, cpu, clear_tid, mask));
         Flow::Ret(tid as i64)
     }
 
@@ -1217,29 +1458,57 @@ impl Process {
                 None => Flow::Ret(-EAGAIN),
             };
         }
-        if r == -EPIPE && self.sigact[SIGPIPE] == SIG_DFL {
-            return self.exit_process(Term::Sig(SIGPIPE as i32));
+        if r == -EPIPE {
+            let act = self.sigact[SIGPIPE];
+            if act.caught() {
+                self.threads[self.cur].pending |= bit(SIGPIPE); // handler runs, then write fails with EPIPE
+            } else if act.handler == SIG_DFL && self.cur_mask() & bit(SIGPIPE) == 0 {
+                return self.exit_process(Term::Sig(SIGPIPE as i32));
+            }
         }
         Flow::Ret(r)
     }
 
-    /// Send `sig` to process `pid`. There is no handler delivery yet, so a
-    /// caught or ignored signal does nothing; otherwise the default action
-    /// (terminate, or nothing for SIGCHLD and friends) applies.
-    fn signal(&mut self, pid: u64, sig: usize) -> Flow {
-        let sigact = if pid == self.pid {
-            Some(self.sigact)
-        } else {
-            self.procs.iter().find(|p| p.pid == pid && p.ended.is_none()).map(|p| p.sigact)
-        };
-        let Some(sigact) = sigact else {
-            return Flow::Ret(-ESRCH);
-        };
-        const IGNORED_BY_DEFAULT: [usize; 4] = [17, 18, 23, 28]; // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
-        if sig == 0 || sig > 64 || sigact[sig] != SIG_DFL || IGNORED_BY_DEFAULT.contains(&sig) {
-            return Flow::Ret(if sig > 64 { -EINVAL } else { 0 });
+    /// Send `sig` to process `pid` (to thread `tid` for tgkill). A caught
+    /// signal is queued for delivery; otherwise the default action
+    /// (terminate, or nothing for SIGCHLD and friends) or SIG_IGN applies.
+    fn signal(&mut self, pid: u64, tid: Option<u64>, sig: usize) -> Flow {
+        if sig > 64 {
+            return Flow::Ret(-EINVAL);
         }
-        self.kill_pid(pid, sig as i32)
+        let target = if pid == self.pid {
+            None
+        } else {
+            match self.procs.iter().position(|p| p.pid == pid && p.ended.is_none()) {
+                Some(k) => Some(k),
+                None => return Flow::Ret(-ESRCH),
+            }
+        };
+        if sig == 0 {
+            return Flow::Ret(0);
+        }
+        let act = match target {
+            None => self.sigact[sig],
+            Some(k) => self.procs[k].sigact[sig],
+        };
+        if sig == SIGKILL || (act.handler == SIG_DFL && default_terminates(sig)) {
+            return self.kill_pid(pid, sig as i32);
+        }
+        if !act.caught() {
+            return Flow::Ret(0);
+        }
+        let (threads, sigpend) = match target {
+            None => (&mut self.threads, &mut self.sigpend),
+            Some(k) => {
+                let p = &mut self.procs[k];
+                (&mut p.threads, &mut p.sigpend)
+            }
+        };
+        match tid.and_then(|t| threads.iter_mut().find(|th| th.tid == t)) {
+            Some(th) => th.pending |= bit(sig),
+            None => *sigpend |= bit(sig),
+        }
+        Flow::Ret(0)
     }
 
     fn fork(&mut self, a: [u64; 6]) -> Flow {
@@ -1269,12 +1538,14 @@ impl Process {
         }
         let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
         let cpu = m.cpu.clone();
+        let mut thread = Thread::new(pid, cpu, clear_tid, self.cur_mask());
+        thread.alt = self.threads[self.cur].alt;
         self.procs.push(Parked {
             pid,
             ppid: self.pid,
             m,
             vfs,
-            threads: vec![Thread { tid: pid, cpu, clear_tid, state: TState::Runnable }],
+            threads: vec![thread],
             cur: 0,
             brk_start: self.brk_start,
             brk: self.brk,
@@ -1283,9 +1554,119 @@ impl Process {
             exe: self.exe.clone(),
             last_exit: 0,
             sigact: self.sigact,
+            sigpend: 0,
             ended: None,
         });
         Flow::Ret(pid as i64)
+    }
+
+    /// A `struct timespec` timeout: None = wait forever, Some(true) = zero.
+    fn timeout_is_zero(&self, ptr: u64) -> Result<Option<bool>, i64> {
+        if ptr == 0 {
+            return Ok(None);
+        }
+        let b = self.read_bytes(ptr, 16)?;
+        Ok(Some(b.iter().all(|&x| x == 0)))
+    }
+
+    fn ppoll(&mut self, a: [u64; 6]) -> Flow {
+        let (ptr, n) = (a[0], a[1]);
+        if n > 1024 {
+            return Flow::Ret(-EINVAL);
+        }
+        let mut fds = match self.read_bytes(ptr, n * 8) {
+            Ok(b) => b,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let zero = match self.timeout_is_zero(a[2]) {
+            Ok(z) => z,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
+        let (mut ready, mut waits) = (0, Vec::new());
+        for i in 0..n as usize {
+            let fd = i32::from_le_bytes(fds[i * 8..i * 8 + 4].try_into().unwrap()) as i64;
+            let events = i16::from_le_bytes(fds[i * 8 + 4..i * 8 + 6].try_into().unwrap());
+            let rev = if fd < 0 { 0 } else { self.vfs.poll(fd, events) };
+            fds[i * 8 + 6..i * 8 + 8].copy_from_slice(&rev.to_le_bytes());
+            if rev != 0 {
+                ready += 1;
+            } else if let Some(w) = self.vfs.wait_on(fd) {
+                waits.push(w);
+            }
+        }
+        if let Err(e) = self.write_bytes(ptr, &fds) {
+            return Flow::Ret(-e);
+        }
+        if ready > 0 || zero == Some(true) || timed_out {
+            return Flow::Ret(ready);
+        }
+        self.block(Block::Poll { waits, timed: zero.is_some() })
+    }
+
+    fn pselect6(&mut self, a: [u64; 6]) -> Flow {
+        use crate::vfs::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+        let n = a[0] as usize;
+        if n > 1024 {
+            return Flow::Ret(-EINVAL);
+        }
+        let words = n.div_ceil(64);
+        let read_set = |s: &Self, p: u64| -> Result<Vec<u64>, i64> {
+            if p == 0 {
+                return Ok(vec![0; words]);
+            }
+            let b = s.read_bytes(p, words as u64 * 8)?;
+            Ok(b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+        };
+        let sets = (read_set(self, a[1]), read_set(self, a[2]), read_set(self, a[3]));
+        let (Ok(rd), Ok(wr), Ok(ex)) = sets else { return Flow::Ret(-EFAULT) };
+        let zero = match self.timeout_is_zero(a[4]) {
+            Ok(z) => z,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
+        let (mut rd_out, mut wr_out) = (vec![0u64; words], vec![0u64; words]);
+        let (mut ready, mut waits) = (0, Vec::new());
+        for fd in 0..n {
+            let (w, b) = (fd / 64, 1u64 << (fd % 64));
+            let (want_r, want_w) = (rd[w] & b != 0, wr[w] & b != 0);
+            if !want_r && !want_w && ex[w] & b == 0 {
+                continue;
+            }
+            if self.vfs.fd(fd as i64).is_err() {
+                return Flow::Ret(-EBADF);
+            }
+            let rev = self.vfs.poll(fd as i64, POLLIN | POLLOUT);
+            let mut hit = false;
+            if want_r && rev & (POLLIN | POLLHUP | POLLERR) != 0 {
+                rd_out[w] |= b;
+                ready += 1;
+                hit = true;
+            }
+            if want_w && rev & (POLLOUT | POLLERR) != 0 {
+                wr_out[w] |= b;
+                ready += 1;
+                hit = true;
+            }
+            if !hit {
+                if let Some(pw) = self.vfs.wait_on(fd as i64) {
+                    waits.push(pw);
+                }
+            }
+        }
+        if ready > 0 || zero == Some(true) || timed_out {
+            // Only now overwrite the sets: a blocked call reruns from them.
+            let words_out = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            for (p, v) in [(a[1], &rd_out), (a[2], &wr_out), (a[3], &vec![0; words])] {
+                if p != 0 {
+                    if let Err(e) = self.write_bytes(p, &words_out(v)) {
+                        return Flow::Ret(-e);
+                    }
+                }
+            }
+            return Flow::Ret(ready);
+        }
+        self.block(Block::Poll { waits, timed: zero.is_some() })
     }
 
     fn wait4(&mut self, a: [u64; 6]) -> Flow {
@@ -1383,7 +1764,9 @@ impl Process {
         // Point of no return: replace the address space and all threads.
         self.retired_other += self.m.retired;
         self.m = new.m;
-        self.threads = vec![Thread { tid: self.pid, cpu: self.m.cpu.clone(), clear_tid: 0, state: TState::Runnable }];
+        let mut thread = Thread::new(self.pid, self.m.cpu.clone(), 0, self.cur_mask());
+        thread.pending = self.threads[self.cur].pending;
+        self.threads = vec![thread];
         self.cur = 0;
         self.brk_start = new.brk_start;
         self.brk = new.brk;
@@ -1391,9 +1774,9 @@ impl Process {
         self.mmap_floor = new.mmap_floor;
         self.exe = gpath;
         self.vfs.close_on_exec();
-        for h in &mut self.sigact {
-            if *h != SIG_IGN {
-                *h = SIG_DFL; // caught signals reset; ignored ones stay ignored
+        for act in &mut self.sigact {
+            if act.caught() {
+                *act = SigAct::default(); // caught signals reset; ignored ones stay ignored
             }
         }
         Ok(())
@@ -1408,9 +1791,13 @@ fn name(n: u64) -> String {
         DUP3 => "dup3",
         FCNTL => "fcntl",
         PIPE2 => "pipe2",
+        PSELECT6 => "pselect6",
+        PPOLL => "ppoll",
         IOCTL => "ioctl",
         MKDIRAT => "mkdirat",
         UNLINKAT => "unlinkat",
+        SYMLINKAT => "symlinkat",
+        LINKAT => "linkat",
         RENAMEAT => "renameat",
         FTRUNCATE => "ftruncate",
         FACCESSAT => "faccessat",
@@ -1444,7 +1831,10 @@ fn name(n: u64) -> String {
         TGKILL => "tgkill",
         SIGALTSTACK => "sigaltstack",
         RT_SIGACTION => "rt_sigaction",
+        RT_SIGSUSPEND => "rt_sigsuspend",
         RT_SIGPROCMASK => "rt_sigprocmask",
+        RT_SIGPENDING => "rt_sigpending",
+        RT_SIGRETURN => "rt_sigreturn",
         SETPGID => "setpgid",
         GETPGID => "getpgid",
         GETSID => "getsid",

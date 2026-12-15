@@ -16,6 +16,7 @@ pub mod elf;
 pub mod linux;
 pub mod machine;
 pub mod memory;
+pub mod signal;
 pub mod simd;
 pub mod vfs;
 

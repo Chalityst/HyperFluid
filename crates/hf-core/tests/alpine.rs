@@ -62,7 +62,7 @@ fn busybox_through_musl_dynamic_linker() {
 }
 
 #[test]
-fn shell_pipelines_fork_and_exec() {
+fn shell_pipelines_signals_fork_and_exec() {
     let Some(root) = root() else {
         eprintln!("skipped: set HF_ALPINE_ROOT (see guest/fetch-alpine.sh)");
         return;
@@ -78,6 +78,10 @@ fn shell_pipelines_fork_and_exec() {
         ("nosuchcmd 2>/dev/null; echo $?", "127\n"),
         ("(echo sub; echo shell) | wc -l", "2\n"),
         ("seq 1 2000 | sort -rn | head -1", "2000\n"),
+        ("trap 'echo caught' USR1; kill -USR1 $$; echo after", "caught\nafter\n"),
+        ("trap 'echo bye' EXIT; echo working", "working\nbye\n"),
+        ("sh -c 'kill -TERM $$'; echo $?", "Terminated\n143\n"), // ash reports the signal
+        ("sleep 1 & wait; echo waited $?", "waited 0\n"),
     ];
     for (script, want) in cases {
         let (r, out) = busybox(&root, &["sh", "-c", script]);

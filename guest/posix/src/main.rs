@@ -1,5 +1,5 @@
-//! HyperFluid POSIX guest test: files, threads and processes through raw
-//! Linux syscalls.
+//! HyperFluid POSIX guest test: files, threads, processes, signals and poll
+//! through raw Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
 //! the host test) and a copy of itself as `/posix` (for `execve`). Writes
@@ -91,6 +91,77 @@ fn wait(pid: i64, options: u64) -> (i64, u32) {
     let r = sys(260, [pid as u64, &mut status as *mut u32 as u64, options, 0, 0, 0]);
     (r, status)
 }
+// ---------------------------------------------------------------- signals
+
+const SIGUSR1: u64 = 10;
+const SIGSEGV: u64 = 11;
+const SIGCHLD: u64 = 17;
+const SA_SIGINFO: u64 = 4;
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const EINTR: i64 = 4;
+
+// What libc's sa_restorer does: return from the handler via rt_sigreturn.
+core::arch::global_asm!(".global hf_restorer", "hf_restorer:", "mov x8, #139", "svc #0");
+extern "C" {
+    fn hf_restorer();
+}
+
+fn sigaction(sig: u64, handler: usize, flags: u64) -> i64 {
+    let act = [handler as u64, flags | SA_SIGINFO | SA_RESTORER, hf_restorer as *const () as usize as u64, 0];
+    sys(134, [sig, act.as_ptr() as u64, 0, 8, 0, 0])
+}
+fn sigprocmask(how: u64, set: u64) -> u64 {
+    let mut old = 0u64;
+    let set_ptr = if how == 99 { 0 } else { &set as *const u64 as u64 };
+    sys(135, [how % 99, set_ptr, &mut old as *mut u64 as u64, 8, 0, 0]);
+    old
+}
+fn current_mask() -> u64 {
+    sigprocmask(99, 0)
+}
+fn kill(pid: i64, sig: u64) -> i64 {
+    sys(129, [pid as u64, sig, 0, 0, 0, 0])
+}
+fn bit(sig: u64) -> u64 {
+    1 << (sig - 1)
+}
+
+static USR1_COUNT: AtomicU64 = AtomicU64::new(0);
+static USR1_SP: AtomicU64 = AtomicU64::new(0);
+static CHLD_COUNT: AtomicU64 = AtomicU64::new(0);
+static SEGV_ADDR: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_usr1(sig: i32, _info: *const u8, _uc: *mut u8) {
+    let sp: u64;
+    unsafe { asm!("mov {}, sp", out(reg) sp) };
+    USR1_SP.store(sp, Relaxed);
+    if sig == 10 {
+        USR1_COUNT.fetch_add(1, Relaxed);
+    }
+}
+extern "C" fn on_chld(_sig: i32, _info: *const u8, _uc: *mut u8) {
+    CHLD_COUNT.fetch_add(1, Relaxed);
+}
+/// Records the fault address and resumes after the faulting instruction,
+/// the way Android's runtime turns null dereferences into exceptions.
+extern "C" fn on_segv(_sig: i32, info: *const u8, uc: *mut u8) {
+    unsafe {
+        SEGV_ADDR.store(*(info.add(16) as *const u64), Relaxed); // si_addr
+        *(uc.add(176 + 264) as *mut u64) += 4; // uc_mcontext.pc
+    }
+}
+
+fn ppoll(fds: &mut [[i16; 4]], timeout_ns: Option<u64>) -> i64 {
+    let ts = timeout_ns.map(|ns| [ns / 1_000_000_000, ns % 1_000_000_000]);
+    let tp = ts.as_ref().map_or(0, |t| t.as_ptr() as u64);
+    sys(73, [fds.as_mut_ptr() as u64, fds.len() as u64, tp, 0, 8, 0])
+}
+fn pollfd(fd: i64, events: i16) -> [i16; 4] {
+    [fd as i16, (fd >> 16) as i16, events, 0] // {int fd; short events; short revents}
+}
+
 fn exit_now(code: i32) -> ! {
     sys(94, [code as u64, 0, 0, 0, 0, 0]);
     unreachable!()
@@ -406,6 +477,101 @@ fn main(args: &[&str]) -> i32 {
     let p = c("/no/such/program");
     let argv = [p.as_ptr() as u64, 0];
     check("execve of a missing file gives ENOENT", sys(221, [p.as_ptr() as u64, argv.as_ptr() as u64, 0, 0, 0, 0]) == -ENOENT);
+
+    // ---------------- signals
+    check("install a SIGUSR1 handler", sigaction(SIGUSR1, on_usr1 as *const () as usize, 0) == 0);
+    kill(me, SIGUSR1);
+    check("kill(self) runs the handler before kill returns", USR1_COUNT.load(Relaxed) == 1);
+    sigprocmask(0, bit(SIGUSR1)); // SIG_BLOCK
+    kill(me, SIGUSR1);
+    let mut pending = 0u64;
+    sys(136, [&mut pending as *mut u64 as u64, 8, 0, 0, 0, 0]);
+    check("a blocked signal stays pending", USR1_COUNT.load(Relaxed) == 1 && pending & bit(SIGUSR1) != 0);
+    sigprocmask(1, bit(SIGUSR1)); // SIG_UNBLOCK
+    check("unblocking delivers it", USR1_COUNT.load(Relaxed) == 2);
+    check("the mask is restored after the handler", current_mask() & bit(SIGUSR1) == 0);
+
+    let v: u64;
+    check("install a SIGSEGV handler", sigaction(SIGSEGV, on_segv as *const () as usize, 0) == 0);
+    unsafe { asm!("ldr x0, [{p}]", p = in(reg) 0x8u64, inout("x0") 7u64 => v) };
+    check("SIGSEGV handler sees the fault address and resumes", SEGV_ADDR.load(Relaxed) == 0x8 && v == 7);
+
+    // A signal interrupts a blocked read: EINTR without SA_RESTART.
+    let (r, w) = pipe(0);
+    let child = fork();
+    if child == 0 {
+        close(r);
+        kill(sys(173, [0; 6]), SIGUSR1); // to the parent, blocked in read
+        exit_now(0);
+    }
+    close(w);
+    let mut buf = [0u8; 8];
+    let n = read(r, &mut buf);
+    check("a signal interrupts a blocked read with EINTR", n == -EINTR && USR1_COUNT.load(Relaxed) == 3);
+    check("then the read sees EOF", read(r, &mut buf) == 0);
+    close(r);
+    wait(child, 0);
+
+    // SIGCHLD with SA_RESTART: the handler runs and wait4 resumes by itself.
+    sigaction(SIGCHLD, on_chld as *const () as usize, SA_RESTART);
+    let child = fork();
+    if child == 0 {
+        exit_now(5);
+    }
+    let (pid, status) = wait(child, 0);
+    check("SIGCHLD handler runs; SA_RESTART resumes wait4", pid == child && status == 5 << 8 && CHLD_COUNT.load(Relaxed) == 1);
+
+    // sigsuspend: wait with USR1 unblocked, then the old mask comes back.
+    sigprocmask(0, bit(SIGUSR1));
+    let child = fork();
+    if child == 0 {
+        kill(sys(173, [0; 6]), SIGUSR1);
+        exit_now(0);
+    }
+    let empty = 0u64;
+    let r = sys(133, [&empty as *const u64 as u64, 8, 0, 0, 0, 0]);
+    check("sigsuspend returns EINTR after the handler", r == -EINTR && USR1_COUNT.load(Relaxed) == 4);
+    check("sigsuspend restores the blocked mask", current_mask() & bit(SIGUSR1) != 0);
+    sigprocmask(1, bit(SIGUSR1));
+    wait(child, 0);
+
+    // An alternate signal stack.
+    let alt = mmap(64 * 1024, 3, 0x22, -1) as u64;
+    let ss = [alt, 0, 64 * 1024];
+    check("sigaltstack", sys(132, [ss.as_ptr() as u64, 0, 0, 0, 0, 0]) == 0);
+    sigaction(SIGUSR1, on_usr1 as *const () as usize, SA_ONSTACK);
+    kill(me, SIGUSR1);
+    let sp = USR1_SP.load(Relaxed);
+    check("SA_ONSTACK handler runs on the alternate stack", sp > alt && sp < alt + 64 * 1024);
+
+    // ---------------- poll and select
+    let (r, w) = pipe(0);
+    let mut fds = [pollfd(r, 1)]; // POLLIN
+    check("ppoll on an empty pipe with zero timeout returns 0", ppoll(&mut fds, Some(0)) == 0 && fds[0][3] == 0);
+    write(w, b"x");
+    check("ppoll sees data (POLLIN)", ppoll(&mut fds, None) == 1 && fds[0][3] == 1);
+    let mut buf = [0u8; 1];
+    read(r, &mut buf);
+    check("a timed ppoll with nothing to wake it times out", ppoll(&mut fds, Some(10_000_000)) == 0);
+    let child = fork();
+    if child == 0 {
+        write(w, b"late");
+        exit_now(0);
+    }
+    check("ppoll blocks until another process writes", ppoll(&mut fds, None) == 1 && fds[0][3] == 1);
+    wait(child, 0);
+    let mut set = [1u64 << r];
+    let ts = [1u64, 0];
+    let n = sys(72, [r as u64 + 1, set.as_mut_ptr() as u64, 0, 0, ts.as_ptr() as u64, 0]);
+    check("pselect6 reports the readable pipe", n == 1 && set[0] == 1 << r);
+    close(w);
+    let mut buf = [0u8; 8];
+    read(r, &mut buf);
+    let mut fds = [pollfd(r, 1)];
+    check("ppoll reports POLLHUP once writers are gone", ppoll(&mut fds, None) == 1 && fds[0][3] & 16 != 0);
+    close(r);
+    let mut bad = [pollfd(77, 1)];
+    check("ppoll flags a bad fd with POLLNVAL", ppoll(&mut bad, Some(0)) == 1 && bad[0][3] == 32);
 
     let _ = vec![0u8; 1]; // keep alloc linked
     println!("{failures} checks failed");

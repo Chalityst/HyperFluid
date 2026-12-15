@@ -70,7 +70,12 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mem = flag(args, "--mem")?.map_or(DEFAULT_RAM, |m| m as usize * 1024 * 1024);
     let limit = flag(args, "--limit")?.unwrap_or(u64::MAX);
     // With --root, an absolute guest path like /bin/sh is looked up inside the root.
-    let in_root = root.as_ref().filter(|_| path.starts_with('/')).map(|r| r.join(path.trim_start_matches('/'))).filter(|p| p.is_file());
+    // Symlinks are resolved inside the root, as the guest would see them.
+    let in_root = root
+        .as_ref()
+        .filter(|_| path.starts_with('/'))
+        .and_then(|r| hf_core::vfs::Vfs::new(Some(r.clone())).host_path(path))
+        .filter(|p| p.is_file());
     let host_path = in_root.unwrap_or_else(|| std::path::PathBuf::from(path));
     let data = std::fs::read(&host_path).map_err(|e| format!("{}: {e}", host_path.display()))?;
     let mut p = if elf::is_elf(&data) {

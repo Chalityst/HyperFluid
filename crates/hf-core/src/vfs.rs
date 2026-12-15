@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub mod errno {
+    pub const EPERM: i64 = 1;
     pub const ENOENT: i64 = 2;
     pub const ESRCH: i64 = 3;
     pub const ENOEXEC: i64 = 8;
@@ -37,6 +38,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECHILD: i64 = 10;
+    pub const ELOOP: i64 = 40;
     /// Internal, never returned to the guest: the call must wait (the
     /// process layer blocks the thread and retries the syscall later).
     pub const EBLOCK: i64 = 1 << 20;
@@ -51,14 +53,42 @@ pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o40000;
+pub const O_NOFOLLOW: u64 = 0o100000;
 pub const O_CLOEXEC: u64 = 0o2000000;
+
+pub const POLLIN: i16 = 1;
+pub const POLLOUT: i16 = 4;
+pub const POLLERR: i16 = 8;
+pub const POLLHUP: i16 = 16;
+pub const POLLNVAL: i16 = 32;
 
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+/// Symlinks followed in one lookup before ELOOP, as on Linux.
+const MAX_HOPS: u32 = 40;
+
+/// Is this (unfollowed) metadata a link the host would follow? On Windows
+/// that is any reparse point: symlinks *and* directory junctions, which any
+/// user can create and `FileType::is_symlink` does not report.
+fn is_link(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        md.file_type().is_symlink() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    md.file_type().is_symlink()
+}
 
 fn io_errno(e: &std::io::Error) -> i64 {
+    // Windows: "a required privilege is not held" (e.g. creating a symlink).
+    if cfg!(windows) && e.raw_os_error() == Some(1314) {
+        return EPERM;
+    }
     match e.kind() {
         ErrorKind::NotFound => ENOENT,
         ErrorKind::PermissionDenied => EACCES,
@@ -253,13 +283,78 @@ impl Vfs {
         self.root.as_deref()
     }
 
-    /// Host path for a normalized guest path.
-    pub fn host_path(&self, gpath: &str) -> Option<PathBuf> {
-        let mut p = self.root.clone()?;
-        for c in gpath.split('/').filter(|c| !c.is_empty()) {
+    /// Host path for a guest path with no symlinks left in it (see [`Vfs::walk`]).
+    ///
+    /// Each guest component must be one plain file name to the host too.
+    /// Otherwise pushing it could leave the root: on Windows `C:` or `\\x`
+    /// replaces the whole path, `a\..\..` climbs, and `a:b` names a data
+    /// stream. Such names simply don't exist in the guest (ENOENT).
+    fn map(&self, real: &str) -> Result<PathBuf, i64> {
+        use std::path::Component;
+        let mut p = self.root.clone().ok_or(ENOENT)?;
+        for c in real.split('/').filter(|c| !c.is_empty()) {
+            let mut comps = Path::new(c).components();
+            let plain = matches!(comps.next(), Some(Component::Normal(n)) if n == c) && comps.next().is_none();
+            if !plain || (cfg!(windows) && c.contains([':', '\\'])) {
+                return Err(ENOENT);
+            }
             p.push(c);
         }
-        Some(p)
+        Ok(p)
+    }
+
+    /// Resolve symlinks in a guest path *inside the guest*: the host never
+    /// follows a link, so a link (absolute or full of `..`) cannot point
+    /// outside the root. An absolute target is relative to the guest `/`.
+    /// With `follow_last` false, a symlink as the last component is kept
+    /// (for lstat, readlink, unlink, rename).
+    pub fn walk(&self, gpath: &str, follow_last: bool) -> Result<String, i64> {
+        let mut todo: VecDeque<String> = gpath.split('/').map(String::from).collect();
+        let mut done: Vec<String> = Vec::new();
+        let mut hops = 0;
+        while let Some(c) = todo.pop_front() {
+            match c.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    done.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            done.push(c);
+            if todo.iter().all(|c| c.is_empty() || c == ".") && !follow_last {
+                break;
+            }
+            let host = self.map(&done.join("/"))?;
+            let Ok(md) = fs::symlink_metadata(&host) else { continue };
+            if !is_link(&md) {
+                continue;
+            }
+            hops += 1;
+            if hops > MAX_HOPS {
+                return Err(ELOOP);
+            }
+            let target = fs::read_link(&host).map_err(|e| io_errno(&e))?;
+            let target = target.to_string_lossy().replace('\\', "/");
+            done.pop();
+            if target.starts_with('/') {
+                done.clear();
+            }
+            for (i, t) in target.split('/').enumerate() {
+                todo.insert(i, t.to_string());
+            }
+        }
+        Ok(format!("/{}", done.join("/")))
+    }
+
+    /// Host path for a guest path, symlinks resolved inside the guest.
+    fn host(&self, gpath: &str, follow_last: bool) -> Result<PathBuf, i64> {
+        self.map(&self.walk(gpath, follow_last)?)
+    }
+
+    /// Host path for a guest path (symlinks resolved inside the guest root).
+    pub fn host_path(&self, gpath: &str) -> Option<PathBuf> {
+        self.host(gpath, true).ok()
     }
 
     pub fn fd(&self, fd: i64) -> Result<&Fd, i64> {
@@ -307,10 +402,16 @@ impl Vfs {
     pub fn open(&mut self, dirfd: i64, path: &str, flags: u64) -> Result<i64, i64> {
         let gpath = self.resolve(dirfd, path)?;
         let cloexec = flags & O_CLOEXEC != 0;
+        let nofollow = flags & O_NOFOLLOW != 0;
+        // The path the file really has: symlinks resolved inside the guest.
+        let gpath = self.walk(&gpath, !nofollow)?;
         if let Some(dev) = device(&gpath) {
             return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
         }
-        let host = self.host_path(&gpath).ok_or(ENOENT)?;
+        let host = self.map(&gpath)?;
+        if nofollow && fs::symlink_metadata(&host).is_ok_and(|m| is_link(&m)) {
+            return Err(ELOOP);
+        }
         let node = if host.is_dir() {
             if flags & O_ACCMODE != 0 {
                 return Err(EISDIR);
@@ -371,6 +472,32 @@ impl Vfs {
                 *f = None;
             }
         }
+    }
+
+    /// `poll` readiness of `fd` for `events` (POLLERR/POLLHUP/POLLNVAL are
+    /// always reported). Files and devices are always ready.
+    pub fn poll(&self, fd: i64, events: i16) -> i16 {
+        let Ok(f) = self.fd(fd) else { return POLLNVAL };
+        let r = match &f.node {
+            Node::Pipe(e) => {
+                let p = e.pipe.borrow();
+                if e.write {
+                    if p.readers == 0 {
+                        POLLERR
+                    } else if p.buf.len() < PIPE_CAP {
+                        POLLOUT
+                    } else {
+                        0
+                    }
+                } else {
+                    (if p.buf.is_empty() { 0 } else { POLLIN }) | (if p.writers == 0 { POLLHUP } else { 0 })
+                }
+            }
+            Node::Stdin => POLLIN, // at EOF
+            Node::Stdout | Node::Stderr => POLLOUT,
+            _ => POLLIN | POLLOUT,
+        };
+        r & (events | POLLERR | POLLHUP | POLLNVAL)
     }
 
     /// The pipe a blocking call on `fd` waits for.
@@ -563,10 +690,55 @@ impl Vfs {
     }
 
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
-        if device(gpath).is_some() {
-            return Ok(Stat { ino: ino(gpath), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
+        let real = self.walk(gpath, true)?;
+        if device(&real).is_some() {
+            return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
         }
-        Self::stat_host(gpath, &self.host_path(gpath).ok_or(ENOENT)?)
+        Self::stat_host(&real, &self.map(&real)?)
+    }
+
+    /// `lstat`: like [`Vfs::stat_path`], but a final symlink is reported itself.
+    pub fn lstat_path(&self, gpath: &str) -> Result<Stat, i64> {
+        let real = self.walk(gpath, false)?;
+        let host = self.map(&real)?;
+        match fs::symlink_metadata(&host) {
+            Ok(md) if is_link(&md) => {
+                let len = self.readlink(&real)?.len() as u64;
+                Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: len, mtime: 0, rdev: 0 })
+            }
+            _ => self.stat_path(&real),
+        }
+    }
+
+    /// The target of the symlink at `gpath`, as stored (guest syntax).
+    pub fn readlink(&self, gpath: &str) -> Result<String, i64> {
+        let host = self.host(gpath, false)?;
+        let md = fs::symlink_metadata(&host).map_err(|e| io_errno(&e))?;
+        if !is_link(&md) {
+            return Err(EINVAL);
+        }
+        let t = fs::read_link(&host).map_err(|e| io_errno(&e))?;
+        Ok(t.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Create a symlink at `gpath` pointing to `target` (interpreted in the guest).
+    pub fn symlink(&self, target: &str, gpath: &str) -> Result<(), i64> {
+        let host = self.host(gpath, false)?;
+        if fs::symlink_metadata(&host).is_ok() {
+            return Err(EEXIST);
+        }
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(target, &host);
+        // Windows needs Developer Mode (or admin) for symlinks: EPERM otherwise.
+        #[cfg(windows)]
+        let r = std::os::windows::fs::symlink_file(target.replace('/', "\\"), &host);
+        r.map_err(|e| if e.kind() == ErrorKind::PermissionDenied { EPERM } else { io_errno(&e) })
+    }
+
+    /// Hard link `to` -> the file at `from`.
+    pub fn link(&self, from: &str, to: &str, follow: bool) -> Result<(), i64> {
+        let (a, b) = (self.host(from, follow)?, self.host(to, false)?);
+        fs::hard_link(a, b).map_err(|e| io_errno(&e))
     }
 
     pub fn fstat(&self, fd: i64) -> Result<Stat, i64> {
@@ -592,7 +764,7 @@ impl Vfs {
             if !matches!(f.node, Node::Dir(..)) {
                 return Err(ENOTDIR);
             }
-            (f.path.clone(), self.host_path(&f.path))
+            (f.path.clone(), self.host(&f.path, true).ok())
         };
         let f = self.fd_mut(fd)?;
         let Node::Dir(entries, pos) = &mut f.node else { unreachable!() };
@@ -606,7 +778,11 @@ impl Vfs {
                     .filter_map(|e| e.ok())
                     .map(|e| {
                         let name = e.file_name().to_string_lossy().into_owned();
-                        let dt = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { 4 } else { 8 };
+                        let dt = match e.metadata() {
+                            Ok(m) if is_link(&m) => 10, // DT_LNK
+                            Ok(m) if m.is_dir() => 4,
+                            _ => 8,
+                        };
                         (ino(&normalize(gpath, &name)), dt, name)
                     })
                     .collect();
@@ -639,15 +815,19 @@ impl Vfs {
     }
 
     pub fn mkdir(&self, gpath: &str) -> Result<(), i64> {
-        fs::create_dir(self.host_path(gpath).ok_or(ENOENT)?).map_err(|e| io_errno(&e))
+        fs::create_dir(self.host(gpath, false)?).map_err(|e| io_errno(&e))
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
-        let h = self.host_path(gpath).ok_or(ENOENT)?;
+        let h = self.host(gpath, false)?;
+        let md = fs::symlink_metadata(&h).map_err(|e| io_errno(&e))?;
         if dir {
+            if !md.is_dir() {
+                return Err(ENOTDIR);
+            }
             fs::remove_dir(h)
         } else {
-            if h.is_dir() {
+            if md.is_dir() {
                 return Err(EISDIR);
             }
             fs::remove_file(h)
@@ -656,21 +836,22 @@ impl Vfs {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), i64> {
-        let (a, b) = (self.host_path(from).ok_or(ENOENT)?, self.host_path(to).ok_or(ENOENT)?);
+        let (a, b) = (self.host(from, false)?, self.host(to, false)?);
         fs::rename(a, b).map_err(|e| io_errno(&e))
     }
 
     pub fn chdir(&mut self, gpath: &str) -> Result<(), i64> {
-        let st = self.stat_path(gpath)?;
+        let real = self.walk(gpath, true)?;
+        let st = self.stat_path(&real)?;
         if st.mode & S_IFDIR == 0 {
             return Err(ENOTDIR);
         }
-        self.cwd = gpath.to_string();
+        self.cwd = real;
         Ok(())
     }
 
     /// Read a whole guest file (used to load the dynamic linker).
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
-        fs::read(self.host_path(gpath).ok_or(ENOENT)?).map_err(|e| io_errno(&e))
+        fs::read(self.host(gpath, true)?).map_err(|e| io_errno(&e))
     }
 }
