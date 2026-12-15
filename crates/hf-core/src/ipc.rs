@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 
 use crate::vfs::errno::*;
+use crate::vfs::Fd;
 
 pub const POLLIN: i16 = 1;
 pub const POLLOUT: i16 = 4;
@@ -41,12 +42,17 @@ pub const PIPE_CAP: usize = 64 * 1024;
 
 /// A byte queue with reader/writer counts: a pipe, or one direction of a
 /// socket. In packet mode (datagram and seqpacket sockets) message
-/// boundaries are kept.
+/// boundaries are kept. Descriptors in flight (`SCM_RIGHTS`) ride along,
+/// attached to the byte where the message that carried them starts.
 #[derive(Default)]
 pub struct Pipe {
     buf: VecDeque<u8>,
     /// Message lengths, in packet mode.
     msgs: Option<VecDeque<usize>>,
+    /// Bytes ever consumed: the stream position of `buf[0]`.
+    head: u64,
+    /// Descriptors in flight, by the stream position they are attached to.
+    rights: VecDeque<(u64, Vec<Fd>)>,
     readers: usize,
     writers: usize,
     /// Bumped on every change, for edge-triggered epoll.
@@ -67,6 +73,14 @@ impl Pipe {
 
     fn space(&self) -> usize {
         PIPE_CAP - self.buf.len()
+    }
+
+    /// `FIONREAD`: bytes queued (in packet mode, the next message's size).
+    pub fn pending(&self) -> usize {
+        match &self.msgs {
+            Some(m) => m.front().copied().unwrap_or(0),
+            None => self.buf.len(),
+        }
     }
 
     /// Read-side readiness: data, or EOF once every writer is gone.
@@ -106,40 +120,70 @@ impl PipeEnd {
     }
 
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, i64> {
-        let mut p = self.pipe.borrow_mut();
-        if !p.readable() {
-            return if p.writers == 0 || (buf.is_empty() && p.msgs.is_none()) { Ok(0) } else { Err(would_block(nonblock)) };
-        }
-        let p = &mut *p;
-        p.gen += 1;
-        match &mut p.msgs {
-            // One message per read; what doesn't fit is discarded.
-            Some(msgs) => {
-                let len = msgs.pop_front().unwrap();
-                let n = len.min(buf.len());
-                for (d, s) in buf.iter_mut().zip(p.buf.drain(..len)) {
-                    *d = s;
-                }
-                Ok(n)
-            }
-            None => {
-                let n = buf.len().min(p.buf.len());
-                for (d, s) in buf.iter_mut().zip(p.buf.drain(..n)) {
-                    *d = s;
-                }
-                Ok(n)
-            }
-        }
+        // A plain read discards descriptors in flight, as on Linux.
+        self.recv(buf, nonblock, false).map(|r| r.0)
     }
 
     pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+        self.send(data, Vec::new(), nonblock)
+    }
+
+    /// Read bytes plus any descriptors attached to them. A stream read
+    /// never crosses into the next message that carried descriptors.
+    /// With `peek` the data stays queued (and descriptors aren't taken).
+    pub fn recv(&self, buf: &mut [u8], nonblock: bool, peek: bool) -> Result<(usize, Vec<Fd>), i64> {
+        let mut p = self.pipe.borrow_mut();
+        if !p.readable() {
+            return if p.writers == 0 || (buf.is_empty() && p.msgs.is_none()) { Ok((0, Vec::new())) } else { Err(would_block(nonblock)) };
+        }
+        let p = &mut *p;
+        let head = p.head;
+        let here = p.rights.front().is_some_and(|r| r.0 == head);
+        // (bytes to hand out, bytes to consume)
+        let (n, used) = match &p.msgs {
+            // One message per read; what doesn't fit is discarded.
+            Some(msgs) => {
+                let len = msgs[0];
+                (len.min(buf.len()), len)
+            }
+            None => {
+                let next = p.rights.iter().map(|r| r.0).find(|&at| at > head);
+                let room = next.map_or(usize::MAX, |at| (at - head) as usize);
+                let n = buf.len().min(p.buf.len()).min(room);
+                (n, n)
+            }
+        };
+        for (d, s) in buf.iter_mut().zip(p.buf.iter()).take(n) {
+            *d = *s;
+        }
+        if peek {
+            return Ok((n, Vec::new()));
+        }
+        p.buf.drain(..used);
+        if let Some(m) = &mut p.msgs {
+            m.pop_front();
+        }
+        p.head += used as u64;
+        p.gen += 1;
+        let fds = if here && (used > 0 || p.msgs.is_some()) { p.rights.pop_front().unwrap().1 } else { Vec::new() };
+        // Descriptors attached to bytes that are gone now (never happens
+        // unless a message was empty) are dropped.
+        while p.rights.front().is_some_and(|r| r.0 < p.head) {
+            p.rights.pop_front();
+        }
+        Ok((n, fds))
+    }
+
+    /// Write bytes, attaching `fds` to the first one. Stream writes may be
+    /// partial; packet writes go in whole or not at all.
+    pub fn send(&self, data: &[u8], fds: Vec<Fd>, nonblock: bool) -> Result<usize, i64> {
         let mut p = self.pipe.borrow_mut();
         if p.readers == 0 {
             return Err(EPIPE);
         }
         let p = &mut *p;
-        if let Some(msgs) = &mut p.msgs {
-            // A message goes in whole or not at all.
+        let at = p.head + p.buf.len() as u64;
+        let n = if let Some(msgs) = &mut p.msgs {
             if data.len() > PIPE_CAP {
                 return Err(EMSGSIZE);
             }
@@ -148,17 +192,26 @@ impl PipeEnd {
             }
             p.buf.extend(data);
             msgs.push_back(data.len());
-            p.gen += 1;
-            return Ok(data.len());
+            data.len()
+        } else {
+            let space = p.space();
+            if space == 0 {
+                return Err(would_block(nonblock));
+            }
+            let n = space.min(data.len());
+            p.buf.extend(&data[..n]);
+            n
+        };
+        // (A stream needs at least one byte to carry descriptors.)
+        if !fds.is_empty() && (n > 0 || p.msgs.is_some()) {
+            p.rights.push_back((at, fds));
         }
-        let space = p.space();
-        if space == 0 {
-            return Err(would_block(nonblock));
-        }
-        let n = space.min(data.len());
-        p.buf.extend(&data[..n]);
         p.gen += 1;
         Ok(n)
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pipe.borrow().pending()
     }
 
     pub fn ready(&self) -> Ready {
@@ -651,18 +704,34 @@ impl Sock {
     }
 
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+        self.recv(buf, nonblock, false).map(|r| r.0)
+    }
+
+    pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+        self.send(data, Vec::new(), nonblock)
+    }
+
+    pub fn recv(&self, buf: &mut [u8], nonblock: bool, peek: bool) -> Result<(usize, Vec<Fd>), i64> {
         match self {
-            Sock::Connected { rx: Some(rx), .. } => rx.read(buf, nonblock),
-            Sock::Connected { rx: None, .. } => Ok(0),
+            Sock::Connected { rx: Some(rx), .. } => rx.recv(buf, nonblock, peek),
+            Sock::Connected { rx: None, .. } => Ok((0, Vec::new())),
             _ => Err(ENOTCONN),
         }
     }
 
-    pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+    pub fn send(&self, data: &[u8], fds: Vec<Fd>, nonblock: bool) -> Result<usize, i64> {
         match self {
-            Sock::Connected { tx: Some(tx), .. } => tx.write(data, nonblock),
+            Sock::Connected { tx: Some(tx), .. } => tx.send(data, fds, nonblock),
             Sock::Connected { tx: None, .. } => Err(EPIPE),
             _ => Err(ENOTCONN),
+        }
+    }
+
+    /// `FIONREAD`.
+    pub fn pending(&self) -> usize {
+        match self {
+            Sock::Connected { rx: Some(rx), .. } => rx.pending(),
+            _ => 0,
         }
     }
 }

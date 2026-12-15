@@ -15,7 +15,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets work; internet sockets, fd passing and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing work; shared memory, internet sockets and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -175,7 +175,10 @@ saturating shifts by register; MMU and exception levels.
   datagram pairs (message boundaries kept), `send`/`recv` and their
   `to`/`from`/`msg` forms (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `shutdown`,
   `getsockname`/`getpeername`, common socket options and `SO_PEERCRED`.
-  Not yet: passing descriptors (`SCM_RIGHTS`), `MSG_PEEK`, internet sockets.
+  Descriptors pass between processes (`SCM_RIGHTS`, incl. `MSG_CMSG_CLOEXEC`
+  and `MSG_CTRUNC`), as Android services do to share pipes and memory;
+  `MSG_PEEK` and `FIONREAD`/`FIONBIO` work. Not yet: `SCM_CREDENTIALS`,
+  internet sockets.
 - **Other:** `uname`, `getrandom`, `sysinfo`, `prlimit64`,
   ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
   syscalls return `ENOSYS`; run with `--strace` to see them.

@@ -894,6 +894,54 @@ impl Vfs {
         Ok((self.install_node(Node::Sock(s), "socket:", flags)?, peer))
     }
 
+    /// A copy of `fd` to send to another process (`SCM_RIGHTS`).
+    pub fn share(&self, fd: i64) -> Result<Fd, i64> {
+        Self::copy_fd(self.fd(fd)?, false)
+    }
+
+    /// Install a received descriptor.
+    pub fn adopt(&mut self, mut f: Fd, cloexec: bool) -> Result<i64, i64> {
+        f.cloexec = cloexec;
+        self.install(f, 0)
+    }
+
+    /// `sendmsg` with descriptors attached.
+    pub fn send_fds(&mut self, fd: i64, data: &[u8], fds: Vec<Fd>, dontwait: bool) -> Result<usize, i64> {
+        let f = self.fd(fd)?;
+        let nb = dontwait || f.flags & O_NONBLOCK != 0;
+        match &f.node {
+            Node::Sock(s) => s.send(data, fds, nb),
+            _ => Err(ENOTSOCK),
+        }
+    }
+
+    /// `recv`/`recvmsg`: bytes plus any descriptors that came with them.
+    /// Other descriptors are read normally (peeking needs a socket).
+    pub fn recv(&mut self, fd: i64, buf: &mut [u8], dontwait: bool, peek: bool) -> Result<(usize, Vec<Fd>), i64> {
+        let f = self.fd(fd)?;
+        let nb = dontwait || f.flags & O_NONBLOCK != 0;
+        match &f.node {
+            Node::Sock(s) => s.recv(buf, nb, peek),
+            _ if peek => Err(ENOTSOCK),
+            _ => self.read_ext(fd, buf, dontwait).map(|n| (n, Vec::new())),
+        }
+    }
+
+    /// `FIONREAD`: bytes ready to read.
+    pub fn pending(&mut self, fd: i64) -> Result<usize, i64> {
+        match &mut self.fd_mut(fd)?.node {
+            Node::Pipe(e) => Ok(e.pending()),
+            Node::Sock(s) => Ok(s.pending()),
+            Node::File(h) => {
+                let pos = h.stream_position().map_err(|e| io_errno(&e))?;
+                let len = h.metadata().map_err(|e| io_errno(&e))?.len();
+                Ok(len.saturating_sub(pos) as usize)
+            }
+            Node::Dev(_) | Node::Stdin => Ok(0),
+            _ => Err(ENOTTY),
+        }
+    }
+
     /// Read a whole guest file (used to load the dynamic linker).
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
         fs::read(self.host(gpath, true)?).map_err(|e| io_errno(&e))

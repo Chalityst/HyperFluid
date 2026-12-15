@@ -1,5 +1,6 @@
 //! HyperFluid POSIX guest test: files, threads, processes, signals, poll,
-//! time, eventfd/timerfd/epoll and Unix sockets, through raw Linux syscalls.
+//! time, eventfd/timerfd/epoll and Unix sockets (incl. passing descriptors),
+//! through raw Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
 //! the host test) and a copy of itself as `/posix` (for `execve`). Writes
@@ -230,6 +231,34 @@ fn connect_to(name: &str) -> i64 {
         return r;
     }
     s
+}
+
+/// sendmsg with descriptors attached (SCM_RIGHTS).
+fn send_fds(sock: i64, data: &[u8], fds: &[i32]) -> i64 {
+    let iov = [data.as_ptr() as u64, data.len() as u64];
+    let mut ctl = [0u64; 8];
+    ctl[0] = 16 + 4 * fds.len() as u64;
+    ctl[1] = 1 | (1 << 32); // SOL_SOCKET, SCM_RIGHTS
+    for (i, &fd) in fds.iter().enumerate() {
+        let w = &mut ctl[2 + i / 2];
+        *w |= (fd as u32 as u64) << (32 * (i % 2));
+    }
+    let msg = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_ptr() as u64, (16 + 4 * fds.len() as u64 + 7) & !7, 0];
+    sys(211, [sock as u64, msg.as_ptr() as u64, 0, 0, 0, 0])
+}
+/// recvmsg with room for `room` descriptors: (bytes, descriptors, msg_flags).
+fn recv_fds(sock: i64, buf: &mut [u8], room: usize, flags: u64) -> (i64, Vec<i32>, u32) {
+    let iov = [buf.as_mut_ptr() as u64, buf.len() as u64];
+    let mut ctl = [0u64; 8];
+    let mut msg = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_mut_ptr() as u64, 16 + 4 * room as u64, 0];
+    let n = sys(212, [sock as u64, msg.as_mut_ptr() as u64, flags, 0, 0, 0]);
+    let mut fds = Vec::new();
+    if msg[5] >= 16 && ctl[1] == 1 | (1 << 32) {
+        for i in 0..(ctl[0] as usize - 16) / 4 {
+            fds.push((ctl[2 + i / 2] >> (32 * (i % 2))) as u32 as i32);
+        }
+    }
+    (n, fds, msg[6] as u32)
 }
 
 fn exit_now(code: i32) -> ! {
@@ -760,6 +789,62 @@ fn main(args: &[&str]) -> i32 {
     check("getsockname returns the abstract name", nlen == 10 && &name[2..10] == b"\0hf-test");
     close(c);
     close(srv);
+
+    // ---------------- passing descriptors (SCM_RIGHTS)
+    let (sa, sb) = socketpair(1);
+    let child = fork();
+    if child == 0 {
+        // Make a pipe, hand its read end to the parent, then write into it.
+        let (r, w) = pipe(0);
+        if send_fds(sb, b"p", &[r as i32]) != 1 {
+            exit_now(1);
+        }
+        close(r);
+        write(w, b"through a passed pipe");
+        exit_now(0); // closes the write end: the parent sees EOF
+    }
+    let mut buf = [0u8; 64];
+    let (n, fds, _) = recv_fds(sa, &mut buf, 1, 0x4000_0000); // MSG_CMSG_CLOEXEC
+    check("recvmsg receives a descriptor from another process", n == 1 && buf[0] == b'p' && fds.len() == 1);
+    let got = fds[0] as i64;
+    check("MSG_CMSG_CLOEXEC marks it close-on-exec", sys(25, [got as u64, 1, 0, 0, 0, 0]) == 1); // F_GETFD
+    wait(child, 0);
+    let n = read(got, &mut buf);
+    check("reading the passed pipe gets the child's data", n == 21 && &buf[..21] == b"through a passed pipe");
+    check("... then EOF (the child's write end is gone)", read(got, &mut buf) == 0);
+    close(got);
+
+    let file = open("/input.txt", O_RDONLY);
+    send_fds(sb, b"f", &[file as i32]);
+    close(file);
+    let (_, fds, _) = recv_fds(sa, &mut buf, 1, 0);
+    let n = read(fds[0] as i64, &mut buf);
+    check("a passed file stays open after the sender closes it", n > 0 && buf[..n as usize].starts_with(b"seed file"));
+    close(fds[0] as i64);
+
+    write(sb, b"aa");
+    send_fds(sb, b"bb", &[0]);
+    let (n1, f1, _) = recv_fds(sa, &mut buf, 1, 0);
+    let (n2, f2, _) = recv_fds(sa, &mut buf, 1, 0);
+    check("a stream read stops where descriptors were attached", n1 == 2 && f1.is_empty() && n2 == 2 && f2.len() == 1);
+    close(f2[0] as i64);
+
+    send_fds(sb, b"2", &[0, 1]);
+    let (n, fds, flags) = recv_fds(sa, &mut buf, 1, 0);
+    check("too little control room: one fd kept, MSG_CTRUNC set", n == 1 && fds.len() == 1 && flags & 8 != 0);
+    close(fds[0] as i64);
+
+    send_fds(sb, b"z", &[0]);
+    check("a plain read() takes the data and drops the descriptors", read(sa, &mut buf) == 1);
+
+    write(sb, b"peek");
+    let p = sys(207, [sa as u64, buf.as_mut_ptr() as u64, 64, 2, 0, 0]); // recvfrom MSG_PEEK
+    let mut avail = 0i32;
+    sys(29, [sa as u64, 0x541b, &mut avail as *mut i32 as u64, 0, 0, 0]); // ioctl FIONREAD
+    check("MSG_PEEK leaves the data queued (FIONREAD = 4)", p == 4 && &buf[..4] == b"peek" && avail == 4);
+    check("... and the next read still gets it", read(sa, &mut buf) == 4 && &buf[..4] == b"peek");
+    close(sa);
+    close(sb);
 
     // ---------------- setitimer / SIGALRM
     static ALRM: AtomicU64 = AtomicU64::new(0);

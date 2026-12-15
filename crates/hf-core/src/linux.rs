@@ -1175,7 +1175,17 @@ impl Process {
                 4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
                 _ => Err(EINVAL),
             }),
-            nr::IOCTL => r(self.vfs.fd(fd).and(Err(ENOTTY))),
+            nr::IOCTL => r(match a[1] {
+                0x541b => self.vfs.pending(fd).and_then(|n| self.write_bytes(a[2], &(n as i32).to_le_bytes())).map(|_| 0), // FIONREAD
+                0x5421 => (|| {
+                    // FIONBIO
+                    let on = self.read_u32(a[2])? != 0;
+                    let fl = self.vfs.fd(fd)?.flags;
+                    self.vfs.set_status_flags(fd, if on { fl | crate::vfs::O_NONBLOCK } else { fl & !crate::vfs::O_NONBLOCK })?;
+                    Ok(0)
+                })(),
+                _ => self.vfs.fd(fd).and(Err(ENOTTY)),
+            }),
             nr::GETDENTS64 => r((|| {
                 let recs = self.vfs.getdents(fd, a[2] as usize)?;
                 self.write_bytes(a[1], &recs)?;
@@ -1461,20 +1471,17 @@ impl Process {
                 self.write_sockaddr(a[1], a[2], name.as_deref()).map(|_| 0)
             })()),
             nr::SENDTO => match self.read_bytes(a[1], a[2]) {
-                Ok(buf) => self.send(fd, &buf, a[3], out),
+                Ok(buf) => self.send(fd, &buf, Vec::new(), a[3], out),
                 Err(e) => Flow::Ret(-e),
             },
-            nr::SENDMSG => match self.read_msghdr(a[1]).and_then(|(iov, ctl)| self.gather(&iov).map(|b| (b, ctl))) {
-                // Passing descriptors (SCM_RIGHTS) is not supported yet.
-                // struct cmsghdr: u64 len, i32 level, i32 type (SOL_SOCKET = 1, SCM_RIGHTS = 1).
-                Ok((_, ctl)) if ctl.len() >= 16 && ctl[8..12] == [1, 0, 0, 0] && ctl[12..16] == [1, 0, 0, 0] => Flow::Ret(-EOPNOTSUPP),
-                Ok((buf, _)) => self.send(fd, &buf, a[2], out),
+            nr::SENDMSG => match self.read_msghdr(a[1]).and_then(|(iov, ctl)| Ok((self.gather(&iov)?, self.rights(&ctl)?))) {
+                Ok((buf, fds)) => self.send(fd, &buf, fds, a[2], out),
                 Err(e) => Flow::Ret(-e),
             },
             nr::RECVFROM => {
                 let flow = self.recv(fd, a[2], a[3]);
                 match flow {
-                    Ok(data) => {
+                    Ok((data, _)) => {
                         let res = self.write_bytes(a[1], &data).and_then(|_| {
                             if a[4] != 0 {
                                 let peer = self.peer_name(fd);
@@ -1488,14 +1495,15 @@ impl Process {
                 }
             }
             nr::RECVMSG => match self.read_msghdr(a[1]) {
-                Ok((iov, _)) => {
+                Ok((iov, ctl)) => {
                     let total: u64 = iov.iter().map(|v| v.1).sum();
                     match self.recv(fd, total, a[2]) {
-                        Ok(data) => r(self.scatter(&iov, &data).and_then(|_| {
-                            // No name, no control data, no flags.
+                        Ok((data, fds)) => r(self.scatter(&iov, &data).and_then(|_| {
+                            let (ctl_len, ctrunc) = self.put_rights(a[1], ctl.len(), fds, a[2] & 0x4000_0000 != 0)?; // MSG_CMSG_CLOEXEC
+                            // No name (connected sockets).
                             self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?;
-                            self.write_bytes(a[1] + 40, &0u64.to_le_bytes())?;
-                            self.write_bytes(a[1] + 48, &0u32.to_le_bytes())?;
+                            self.write_bytes(a[1] + 40, &(ctl_len as u64).to_le_bytes())?;
+                            self.write_bytes(a[1] + 48, &(if ctrunc { 8u32 } else { 0 }).to_le_bytes())?; // MSG_CTRUNC
                             Ok(data.len() as i64)
                         })),
                         Err(e) => self.io_result(fd, -e, 0, false),
@@ -2125,9 +2133,61 @@ impl Process {
     const MSG_DONTWAIT: u64 = 0x40;
     const MSG_NOSIGNAL: u64 = 0x4000;
 
+    /// The descriptors in a `sendmsg` control buffer (`SCM_RIGHTS`),
+    /// copied so they stay open in flight. Other messages are ignored.
+    fn rights(&self, ctl: &[u8]) -> Result<Vec<crate::vfs::Fd>, i64> {
+        let mut fds = Vec::new();
+        let mut off = 0;
+        // struct cmsghdr: u64 len, i32 level, i32 type, data (8-aligned).
+        while off + 16 <= ctl.len() {
+            let len = u64::from_le_bytes(ctl[off..off + 8].try_into().unwrap()) as usize;
+            if len < 16 || len > ctl.len() - off {
+                return Err(EINVAL);
+            }
+            if ctl[off + 8..off + 16] == [1, 0, 0, 0, 1, 0, 0, 0] {
+                // SOL_SOCKET, SCM_RIGHTS
+                for c in ctl[off + 16..off + len].as_chunks::<4>().0 {
+                    fds.push(self.vfs.share(i32::from_le_bytes(*c) as i64)?);
+                }
+            }
+            off += (len + 7) & !7;
+        }
+        if fds.len() > 253 {
+            return Err(EINVAL); // SCM_MAX_FD
+        }
+        Ok(fds)
+    }
+
+    /// Install received descriptors and describe them in the `recvmsg`
+    /// control buffer (room for `cap` bytes). Those that don't fit are
+    /// closed. Returns (control length, truncated).
+    fn put_rights(&mut self, msg: u64, cap: usize, fds: Vec<crate::vfs::Fd>, cloexec: bool) -> Result<(usize, bool), i64> {
+        if fds.is_empty() {
+            return Ok((0, false));
+        }
+        let fit = if cap >= 20 { ((cap - 16) / 4).min(fds.len()) } else { 0 };
+        let truncated = fit < fds.len();
+        let mut b = Vec::new();
+        for f in fds.into_iter().take(fit) {
+            b.extend((self.vfs.adopt(f, cloexec)? as i32).to_le_bytes());
+        }
+        if fit == 0 {
+            return Ok((0, truncated));
+        }
+        let len = 16 + b.len();
+        let mut c = (len as u64).to_le_bytes().to_vec();
+        c.extend([1, 0, 0, 0, 1, 0, 0, 0]);
+        c.extend(b);
+        let ctl = u64::from_le_bytes(self.read_bytes(msg + 32, 8)?.try_into().unwrap());
+        self.write_bytes(ctl, &c)?;
+        Ok((((len + 7) & !7).min(cap), truncated))
+    }
+
     /// send/sendto/sendmsg on a connected socket (or any writable fd).
-    fn send(&mut self, fd: i64, data: &[u8], flags: u64, out: &mut dyn Write) -> Flow {
-        let r = match self.vfs.write_ext(fd, data, flags & Self::MSG_DONTWAIT != 0) {
+    fn send(&mut self, fd: i64, data: &[u8], fds: Vec<crate::vfs::Fd>, flags: u64, out: &mut dyn Write) -> Flow {
+        let dontwait = flags & Self::MSG_DONTWAIT != 0;
+        let sent = if fds.is_empty() { self.vfs.write_ext(fd, data, dontwait) } else { self.vfs.send_fds(fd, data, fds, dontwait).map(|n| WriteTo::Done(n as i64)) };
+        let r = match sent {
             Ok(WriteTo::Out(d)) => {
                 let _ = out.write_all(d);
                 d.len() as i64
@@ -2141,16 +2201,13 @@ impl Process {
         self.io_result(fd, r, 0, true)
     }
 
-    /// recv/recvfrom/recvmsg: up to `len` bytes.
-    fn recv(&mut self, fd: i64, len: u64, flags: u64) -> Result<Vec<u8>, i64> {
+    /// recv/recvfrom/recvmsg: up to `len` bytes, and any descriptors sent with them.
+    fn recv(&mut self, fd: i64, len: u64, flags: u64) -> Result<(Vec<u8>, Vec<crate::vfs::Fd>), i64> {
         const MSG_PEEK: u64 = 2;
-        if flags & MSG_PEEK != 0 {
-            return Err(EOPNOTSUPP);
-        }
         let mut buf = vec![0; len.min(1 << 24) as usize];
-        let n = self.vfs.read_ext(fd, &mut buf, flags & Self::MSG_DONTWAIT != 0)?;
+        let (n, fds) = self.vfs.recv(fd, &mut buf, flags & Self::MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
         buf.truncate(n);
-        Ok(buf)
+        Ok((buf, fds))
     }
 
     fn getsockopt(&mut self, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
