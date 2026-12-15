@@ -620,6 +620,14 @@ pub enum Sock {
     Connected { stype: u32, rx: Option<PipeEnd>, tx: Option<PipeEnd>, name: Option<String>, peer: Option<String> },
 }
 
+impl Listener {
+    /// A listener not created by a guest `listen` (services HyperFluid
+    /// itself provides); publish it in a [`Registry`] to make it reachable.
+    pub fn new(stype: u32, name: &str) -> Rc<RefCell<Listener>> {
+        Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.into(), gen: 0 }))
+    }
+}
+
 impl Sock {
     /// Two connected sockets (`socketpair`, or both sides of a `connect`).
     pub fn pair(stype: u32, a_name: Option<String>, b_name: Option<String>) -> (Sock, Sock) {

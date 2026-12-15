@@ -1,0 +1,124 @@
+//! A minimal Android log daemon: liblog's writer socket.
+//!
+//! Android programs log by sending datagrams to `/dev/socket/logdw` (one
+//! packet per message: a header with the log buffer id, thread id and time,
+//! then priority, tag and text). HyperFluid accepts that socket itself and
+//! prints the messages to stderr like `logcat` would: warnings and worse
+//! always, everything when `HF_LOGCAT` is set in the host environment.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::ipc::{Listener, Registry, Sock, SOCK_DGRAM};
+
+pub const SOCKET_PATH: &str = "/dev/socket/logdw";
+
+/// Binary (event) logs: not text.
+const BINARY_BUFFERS: [u8; 3] = [2, 5, 6]; // events, stats, security
+const WARN: u8 = 5;
+
+pub struct Logd {
+    listener: Rc<RefCell<Listener>>,
+    conns: Vec<Sock>,
+    verbose: bool,
+    /// Lines printed so far (for tests).
+    pub lines: Vec<String>,
+}
+
+pub type LogdRef = Rc<RefCell<Logd>>;
+
+impl Logd {
+    pub fn start(reg: &Registry) -> LogdRef {
+        let listener = Listener::new(SOCK_DGRAM, SOCKET_PATH);
+        reg.borrow_mut().insert(SOCKET_PATH.into(), Rc::downgrade(&listener));
+        let verbose = std::env::var_os("HF_LOGCAT").is_some();
+        Rc::new(RefCell::new(Logd { listener, conns: Vec::new(), verbose, lines: Vec::new() }))
+    }
+
+    /// Take new connections and print what arrived.
+    pub fn serve(&mut self) {
+        let listening = Sock::Listening(self.listener.clone());
+        while let Ok(s) = listening.accept(true) {
+            self.conns.push(s);
+        }
+        let mut buf = vec![0u8; 5 * 1024];
+        let mut i = 0;
+        while i < self.conns.len() {
+            let mut closed = false;
+            loop {
+                match self.conns[i].read(&mut buf, true) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if let Some(line) = format(&buf[..n]) {
+                            if line.1 >= WARN || self.verbose {
+                                eprintln!("{}", line.0);
+                            }
+                            self.lines.push(line.0);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if closed {
+                self.conns.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Decode one packet: (logcat-style line, priority).
+fn format(p: &[u8]) -> Option<(String, u8)> {
+    // android_log_header_t: id (u8), tid (u16), realtime (2 x u32), packed.
+    let (id, tid) = (*p.first()?, u16::from_le_bytes([*p.get(1)?, *p.get(2)?]));
+    if BINARY_BUFFERS.contains(&id) {
+        return None;
+    }
+    let body = p.get(11..)?;
+    let prio = *body.first()?;
+    let rest = &body[1..];
+    let tag_end = rest.iter().position(|&c| c == 0)?;
+    let tag = String::from_utf8_lossy(&rest[..tag_end]);
+    let msg = String::from_utf8_lossy(&rest[tag_end + 1..]);
+    let msg = msg.trim_end_matches(['\0', '\n']);
+    let level = match prio {
+        2 => 'V',
+        3 => 'D',
+        4 => 'I',
+        5 => 'W',
+        6 => 'E',
+        7 => 'F',
+        _ => '?',
+    };
+    Some((format!("{level}/{tag}({tid}): {msg}"), prio))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn prints_liblog_packets() {
+        let reg: Registry = Rc::new(RefCell::new(HashMap::new()));
+        let logd = Logd::start(&reg);
+        let mut c = Sock::Fresh { stype: SOCK_DGRAM, name: None };
+        c.connect(&reg, SOCKET_PATH).unwrap();
+        // Header: main buffer, tid 1234, time; then priority, tag, text.
+        let mut p = vec![0u8];
+        p.extend(1234u16.to_le_bytes());
+        p.extend([0u8; 8]);
+        p.push(4);
+        p.extend(b"hf\0hello\n\0");
+        c.write(&p, true).unwrap();
+        let mut ev = vec![2u8]; // an event log: binary, not printed
+        ev.extend([0u8; 14]);
+        c.write(&ev, true).unwrap();
+        logd.borrow_mut().serve();
+        assert_eq!(logd.borrow().lines, ["I/hf(1234): hello"]);
+    }
+}

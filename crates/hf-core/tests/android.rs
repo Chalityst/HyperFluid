@@ -57,3 +57,21 @@ fn toybox_and_shell_through_bionic() {
     let (r, out) = run(&root, "/system/bin/sh", &["-c", script]);
     assert_eq!((r, out.as_str()), (Outcome::Exited(0), "1\n2000\naarch64 done\n"));
 }
+
+#[test]
+fn properties_and_service_manager() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
+        return;
+    };
+    // getprop reads the shared property area; setprop goes through the
+    // property service socket, which refuses to change ro.* properties.
+    let script = "getprop ro.build.version.sdk; getprop ro.product.cpu.abilist; getprop ro.build.fingerprint | grep -c :14/; \
+                  setprop debug.hf.test hello && getprop debug.hf.test; setprop ro.build.version.sdk 99 2>/dev/null || echo refused; getprop ro.build.version.sdk";
+    let (r, out) = run(&root, "/system/bin/sh", &["-c", script]);
+    assert_eq!((r, out.as_str()), (Outcome::Exited(0), "34\narm64-v8a\n1\nhello\nrefused\n34\n"));
+    // servicemanager over the Binder driver, queried by Android's service tool.
+    let (r, out) = run(&root, "/system/bin/sh", &["-c", "servicemanager & sleep 1; service list; service check manager"]);
+    assert_eq!(r, Outcome::Exited(0), "{out}");
+    assert_eq!(out, "Found 1 services:\n0\tmanager: [android.os.IServiceManager]\nService manager: found\n");
+}

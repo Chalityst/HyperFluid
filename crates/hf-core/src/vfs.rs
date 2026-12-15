@@ -123,6 +123,8 @@ pub enum Dev {
     Null,
     Zero,
     Random,
+    /// The kernel log: each write is printed to stderr (`dmesg`).
+    Kmsg,
 }
 
 pub enum Node {
@@ -199,6 +201,10 @@ pub struct Vfs {
     links: Links,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
+    /// Android's property service (with a guest root; shared by the whole guest).
+    pub props: Option<crate::props::ServiceRef>,
+    /// Android's log daemon socket (with a guest root; shared).
+    pub logd: Option<crate::logd::LogdRef>,
 }
 
 /// Normalize a guest path: absolute, no `.`/`..`/empty components.
@@ -221,6 +227,9 @@ fn device(path: &str) -> Option<Dev> {
     match path {
         "/dev/null" => Some(Dev::Null),
         "/dev/zero" => Some(Dev::Zero),
+        "/dev/kmsg" => Some(Dev::Kmsg),
+        // ftrace markers (atrace): accepted and dropped.
+        "/sys/kernel/tracing/trace_marker" | "/sys/kernel/debug/tracing/trace_marker" => Some(Dev::Null),
         "/dev/urandom" | "/dev/random" => Some(Dev::Random),
         _ => None,
     }
@@ -282,14 +291,19 @@ impl Vfs {
     pub fn with_clock(root: Option<PathBuf>, clock: Clock) -> Self {
         let root_dir = root.clone();
         let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false });
+        let sockets: Registry = Rc::new(RefCell::new(HashMap::new()));
+        let props = root.as_deref().map(|r| crate::props::Service::from_root(r, &sockets));
+        let logd = root.as_ref().map(|_| crate::logd::Logd::start(&sockets));
         Self {
             root,
             cwd: "/".into(),
             fds: vec![stdio(Node::Stdin, ""), stdio(Node::Stdout, ""), stdio(Node::Stderr, "")],
             rng: 0x2545_f491_4f6c_dd1d,
             clock,
-            sockets: Rc::new(RefCell::new(HashMap::new())),
+            sockets,
             binder: Default::default(),
+            props,
+            logd,
             links: Rc::new(RefCell::new(load_links(root_dir.as_deref()))),
         }
     }
@@ -428,6 +442,11 @@ impl Vfs {
         if let Some(b) = crate::binder::open(&self.binder, &gpath) {
             return self.install(Fd { node: Node::Binder(b), path: gpath, flags, cloexec }, 0);
         }
+        if let (crate::props::AREA_PATH, Some(p)) = (gpath.as_str(), &self.props) {
+            // The property area, mapped read-only by every process.
+            let node = Node::Shm(p.borrow().area(), Rc::new(Cell::new(0)));
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
         if gpath == "/dev/ashmem" {
             // Android shared memory: a fresh region, sized by ioctl.
             let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
@@ -504,6 +523,8 @@ impl Vfs {
             clock: self.clock.clone(),
             sockets: self.sockets.clone(),
             binder: self.binder.clone(),
+            props: self.props.clone(),
+            logd: self.logd.clone(),
             links: self.links.clone(),
         })
     }
@@ -602,7 +623,7 @@ impl Vfs {
         match &mut f.node {
             Node::Stdin => Ok(0), // no input attached yet: EOF
             Node::Stdout | Node::Stderr => Err(EBADF),
-            Node::Dev(Dev::Null) => Ok(0),
+            Node::Dev(Dev::Null | Dev::Kmsg) => Ok(0),
             Node::Dev(Dev::Zero) => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -669,7 +690,16 @@ impl Vfs {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) => Err(EBADF),
             Node::Binder(_) => Err(EINVAL),
-            Node::Dev(_) => Ok(WriteTo::Done(data.len() as i64)),
+            Node::Dev(d) => {
+                if *d == Dev::Kmsg {
+                    // "<priority>text": print the text.
+                    let s = String::from_utf8_lossy(data);
+                    let s = s.trim_end();
+                    let s = s.strip_prefix('<').and_then(|r| r.split_once('>')).map_or(s, |(_, t)| t);
+                    eprintln!("[kmsg] {s}");
+                }
+                Ok(WriteTo::Done(data.len() as i64))
+            }
             Node::Pipe(e) if !e.write => Err(EBADF),
             Node::Pipe(e) => done(e.write(data, nb)),
             Node::Sock(s) => done(s.write(data, nb)),
@@ -755,8 +785,11 @@ impl Vfs {
 
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
-        if device(&real).is_some() {
+        if device(&real).is_some() || matches!(real.as_str(), "/dev/binder" | "/dev/hwbinder" | "/dev/vndbinder" | "/dev/ashmem") {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
+        }
+        if real == crate::props::AREA_PATH && self.props.is_some() {
+            return Ok(Stat { ino: ino(&real), mode: S_IFREG | 0o444, size: 128 * 1024, mtime: 0, rdev: 0 });
         }
         Self::stat_host(&real, &self.map(&real)?)
     }
@@ -840,7 +873,11 @@ impl Vfs {
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }
-            Node::Shm(s, _) => Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | 0o777, size: s.borrow().len() as u64, mtime: 0, rdev: 0 }),
+            Node::Shm(s, _) => {
+                // (bionic refuses a property area others could write)
+                let perm = if f.path == crate::props::AREA_PATH { 0o444 } else { 0o777 };
+                Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0 })
+            }
             Node::File(h) => {
                 let md = h.metadata().map_err(|e| io_errno(&e))?;
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -1000,6 +1037,15 @@ impl Vfs {
         self.install_node(Node::Sock(Sock::Fresh { stype, name: None }), "socket:", ty)
     }
 
+    /// A netlink socket (`AF_NETLINK`): accepted, but nothing is ever
+    /// announced on it (no SELinux policy reloads, no uevents). It reads
+    /// from its own empty queue, so reads block or give EAGAIN.
+    pub fn netlink(&mut self, ty: u64) -> Result<i64, i64> {
+        let p = crate::ipc::Pipe::new(true);
+        let s = Sock::Connected { stype: crate::ipc::SOCK_DGRAM, rx: Some(PipeEnd::new(&p, false)), tx: Some(PipeEnd::new(&p, true)), name: None, peer: None };
+        self.install_node(Node::Sock(s), "socket:", ty)
+    }
+
     pub fn socketpair(&mut self, ty: u64) -> Result<(i64, i64), i64> {
         let stype = Self::sock_type(ty)?;
         let (a, b) = Sock::pair(stype, None, None);
@@ -1059,6 +1105,15 @@ impl Vfs {
     }
 
     /// `memfd_create(name, flags)`.
+    /// Open generated contents (a `/proc` file) as a read-only file.
+    pub fn open_bytes(&mut self, gpath: &str, data: &[u8], flags: u64) -> Result<i64, i64> {
+        let s = Shm::new(0, "");
+        s.borrow_mut().write_at(0, data);
+        s.borrow_mut().seals = F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+        let node = Node::Shm(s, Rc::new(Cell::new(0)));
+        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0 }, 0)
+    }
+
     pub fn memfd(&mut self, name: &str, flags: u64) -> Result<i64, i64> {
         const MFD_CLOEXEC: u64 = 1;
         const MFD_ALLOW_SEALING: u64 = 2;

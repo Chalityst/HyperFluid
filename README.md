@@ -9,8 +9,10 @@ A high-performance Android emulator written from scratch in Rust.
 > musl's own dynamic linker. **Real Android 14 binaries run**: `toybox` and
 > the `mksh` shell from Google's AOSP ARM64 image, through Android's own
 > dynamic linker (`linker64`), bionic and the Scudo allocator, including
-> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. It does not boot
-> Android yet.
+> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. Android's core
+> services start: system properties (`getprop`/`setprop`), and
+> `servicemanager`, which Android's `service` tool reaches over the Binder
+> driver. It does not boot Android yet.
 
 ## Why from scratch
 
@@ -21,7 +23,7 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver is done)*
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, a log daemon and servicemanager work)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -108,10 +110,40 @@ cargo build --release
 HF_ANDROID_ROOT=/path/to/android-root cargo test --release --test android
 ```
 
-The test also runs shell scripts with pipelines, command substitution and
-`getprop`. Android's allocator reserves about 8 GiB of address space at
-startup; with paged memory that costs nothing, and a program starts in about
-0.25 s.
+The test also runs shell scripts with pipelines and command substitution,
+reads and sets system properties, and starts `servicemanager`, then asks it
+for its services with Android's `service` tool:
+
+```sh
+hf run --root /path/to/android-root /system/bin/sh -- -c 'servicemanager & sleep 1; service list'
+```
+
+Android's allocator reserves about 8 GiB of address space at startup; with
+paged memory that costs nothing, and a program starts in about 0.25 s.
+
+What HyperFluid provides in place of Android's `init` and kernel services
+(with a guest root):
+
+- **System properties.** The image's `build.prop` files are loaded in
+  `init`'s order, and `init`'s derived values are added (`ro.product.*`,
+  CPU ABI lists, `ro.build.fingerprint`). The result goes in a shared area in
+  bionic's own format, which every process maps read-only from
+  `/dev/__properties__`. `setprop` goes through `/dev/socket/property_service`
+  (`PROP_MSG_SETPROP2`), answered between syscalls: values are updated in
+  place with bionic's serial protocol, `ro.*` properties can't be changed, and
+  property waiters are woken.
+- **Logging.** A log daemon on `/dev/socket/logdw` prints liblog's messages
+  logcat-style to stderr: warnings and worse, or everything with `HF_LOGCAT=1`.
+  `/dev/kmsg` (the kernel log, which `servicemanager` and `init` write to) is
+  printed as `[kmsg] ...`.
+- **SELinux, without a policy.** A permissive selinuxfs at `/sys/fs/selinux`
+  (`statfs` magic, a mappable `status` page, `enforce`, `deny_unknown`), and
+  security contexts in `/proc/<pid>/attr/current`. With no classes defined and
+  `deny_unknown` at 0, libselinux allows every access check.
+- **`/proc/<pid>/maps`** (mappings remember the file they map),
+  `/proc/self/cmdline`, and inert `AF_NETLINK` sockets.
+- With `--strace`, a program that aborts itself prints a frame-pointer
+  backtrace as `library+offset`.
 
 ## Supported AArch64 subset
 
@@ -238,7 +270,8 @@ saturating shifts by register; MMU and exception levels.
   with a security context, and `poll`/`epoll` on the device. Transactions
   are copied straight into the receiver's `mmap` of the device. Not yet:
   `BR_SPAWN_LOOPER`, freezing, priority inheritance.
-- **Android bits:** `statfs`/`fstatfs`, the scheduler-policy calls,
+- **Android bits:** see the Android section above for the services; also
+  `statfs`/`fstatfs`, the scheduler-policy calls,
   `readlink` of `/proc/self/{exe,fd/N}`, `chmod`/`chown` family (accepted; the
   host keeps no Linux modes), `capget`/`capset`, `rt_tgsigqueueinfo`,
   `prctl(PR_{SET,GET}_TAGGED_ADDR_CTRL)`, pipe-size `fcntl`s.

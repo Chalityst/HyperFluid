@@ -1075,6 +1075,11 @@ fn main(args: &[&str]) -> i32 {
     let moved = sys(216, [big as u64, 4096, 4096, 3, dest as u64, 0]); // MAYMOVE | FIXED
     check("mremap(MREMAP_FIXED) moves it to the given address", moved == dest && unsafe { *(dest as *const u8) } == 0x5a);
 
+    // ---------------- /proc/self/maps
+    let maps = read_all("/proc/self/maps").unwrap_or_default();
+    let maps = core::str::from_utf8(&maps).unwrap_or("");
+    check("/proc/self/maps lists the program and the stack", maps.lines().any(|l| l.ends_with("/posix") && l.contains(" r-xp ")) && maps.contains("[stack]"));
+
     // ---------------- memory protection and copy-on-write
     // (the SIGSEGV handler from the signals section skips faulting accesses)
     let p = mmap(8192, PROT_RW, MAP_PRIVATE | MAP_ANON, -1) as u64;

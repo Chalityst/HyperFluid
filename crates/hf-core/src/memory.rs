@@ -209,6 +209,25 @@ struct Vma {
     end: u64,
     prot: u8,
     backing: Backing,
+    /// The file it maps, and the file offset at the mapping's start
+    /// (for `/proc/self/maps` and backtraces).
+    file: Option<(Rc<str>, u64)>,
+}
+
+impl Vma {
+    /// The part of this mapping from `delta` bytes in, ending at `end`.
+    fn tail(&self, delta: u64, end: u64) -> Vma {
+        Vma { end, prot: self.prot, backing: self.backing.skip(delta), file: self.file.as_ref().map(|(n, o)| (n.clone(), o + delta)) }
+    }
+}
+
+/// One line of `/proc/self/maps`.
+pub struct MapInfo {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u8,
+    pub shared: bool,
+    pub file: Option<(Rc<str>, u64)>,
 }
 
 #[derive(Clone)]
@@ -261,7 +280,7 @@ impl Space {
         if let Some((start, v)) = self.find(at).map(|(s, v)| (s, v.clone())) {
             if start < at {
                 self.vmas.insert(start, Vma { end: at, ..v.clone() });
-                self.vmas.insert(at, Vma { end: v.end, prot: v.prot, backing: v.backing.skip(at - start) });
+                self.vmas.insert(at, v.tail(at - start, v.end));
             }
         }
     }
@@ -349,13 +368,43 @@ impl Memory {
     /// replacing whatever was there.
     pub fn map_anon(&self, addr: u64, len: u64, prot: u8) {
         self.unmap(addr, len);
-        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Anon });
+        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Anon, file: None });
     }
 
     /// Map `len` bytes of `obj` from offset `off` (page-aligned), shared.
     pub fn map_shared(&self, addr: u64, len: u64, prot: u8, obj: ShmRef, off: u64) {
         self.unmap(addr, len);
-        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Shm(obj, off) });
+        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Shm(obj, off), file: None });
+    }
+
+    /// Record that `[addr, addr + len)` maps `path` from file offset `off`.
+    pub fn name(&self, addr: u64, len: u64, path: &str, off: u64) {
+        let end = addr + len;
+        let name: Rc<str> = path.into();
+        let mut s = self.space.borrow_mut();
+        s.split(addr);
+        s.split(end);
+        for (start, _) in s.overlapping(addr, end) {
+            s.vmas.get_mut(&start).unwrap().file = Some((name.clone(), off + (start - addr)));
+        }
+    }
+
+    /// The mappings, in address order.
+    pub fn maps(&self) -> Vec<MapInfo> {
+        let s = self.space.borrow();
+        s.vmas
+            .iter()
+            .map(|(&start, v)| MapInfo { start, end: v.end, prot: v.prot, shared: matches!(v.backing, Backing::Shm(..)), file: v.file.clone() })
+            .collect()
+    }
+
+    /// `addr` as "file+offset" (or the bare address).
+    pub fn symbolize(&self, addr: u64) -> String {
+        let s = self.space.borrow();
+        match s.find(addr & TAG_MASK) {
+            Some((start, Vma { file: Some((n, off)), .. })) => format!("{n}+{:#x}", off + (addr & TAG_MASK) - start),
+            _ => format!("{addr:#x}"),
+        }
     }
 
     /// Remove mappings in `[addr, addr + len)` (page-aligned).

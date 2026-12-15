@@ -403,6 +403,9 @@ fn sigtramp_addr(m: &Machine) -> u64 {
     (m.mem.base() + m.mem.len() as u64).saturating_sub(STACK_SIZE + PAGE) & !(PAGE - 1)
 }
 
+/// Where SELinux's filesystem is "mounted" (see `proc_file`).
+const SELINUXFS: &str = "/sys/fs/selinux";
+
 fn page_up(v: u64) -> u64 {
     (v + PAGE - 1) & !(PAGE - 1)
 }
@@ -507,9 +510,12 @@ impl Process {
             let (lo, hi) = elf::span(&data)?;
             let base = p.alloc_mmap(page_up(hi - lo)).ok_or("no room for the dynamic linker")?;
             let ie = elf::load_at(&mut p.m, &data, base - lo)?;
+            p.m.mem.name(base, page_up(hi - lo), path, 0);
             interp_base = ie.bias;
             entry = ie.entry;
         }
+        p.m.mem.name(e.start & !(PAGE - 1), page_up(e.end) - (e.start & !(PAGE - 1)), &p.exe.clone(), 0);
+        p.m.mem.name(ADDR_TOP - STACK_SIZE, STACK_SIZE, "[stack]", 0);
         p.setup_stack(&e, interp_base, args, env).map_err(|a| format!("stack setup failed at {a:#x}"))?;
         p.m.cpu.pc = entry;
         Ok(p)
@@ -999,6 +1005,34 @@ impl Process {
         woken as i64
     }
 
+    /// Wake every thread waiting on a futex in shared memory (a property
+    /// changed: `__system_property_wait` waiters recheck their serials;
+    /// for anyone else it is an allowed spurious wakeup).
+    fn wake_shared_futexes(&mut self) {
+        for t in 0..self.threads.len() {
+            if let TState::Futex { addr, .. } = self.threads[t].state {
+                if self.m.mem.shared_key(addr).is_some() {
+                    self.threads[t].state = TState::Runnable;
+                    self.set_ret(t, 0);
+                }
+            }
+        }
+        for p in self.procs.iter_mut().filter(|p| p.ended.is_none()) {
+            for t in 0..p.threads.len() {
+                if let TState::Futex { addr, .. } = p.threads[t].state {
+                    if p.m.mem.shared_key(addr).is_some() {
+                        p.threads[t].state = TState::Runnable;
+                        if t == p.cur {
+                            p.m.cpu.x[0] = 0;
+                        } else {
+                            p.threads[t].cpu.x[0] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------- main loop
 
     /// Run until the guest exits, stops, faults, or `budget` instructions retire.
@@ -1154,6 +1188,15 @@ impl Process {
         let a: [u64; 6] = std::array::from_fn(|i| self.m.cpu.x[i]);
         let tid = self.tid();
         let flow = self.dispatch(n, a, out);
+        // Android's property service and log daemon answer between syscalls.
+        if let Some(l) = &self.vfs.logd {
+            l.borrow_mut().serve();
+        }
+        if let Some(p) = self.vfs.props.clone() {
+            if p.borrow_mut().serve() {
+                self.wake_shared_futexes();
+            }
+        }
         if self.trace {
             let r = match &flow {
                 Flow::Ret(r) | Flow::Yield(r) => r.to_string(),
@@ -1219,21 +1262,20 @@ impl Process {
                     Ok(v) => v,
                     Err(e) => return Flow::Ret(-e),
                 };
-                let mut total = 0;
+                // One write of everything: a datagram or packet socket must
+                // get the iovecs as a single message (liblog's packets).
+                let mut buf = Vec::new();
                 for (base, len) in iov {
-                    let w = match self.read_bytes(base, len) {
-                        Ok(buf) => self.write_out(a[0], &buf, out),
-                        Err(e) => -e,
-                    };
-                    if w < 0 {
-                        return self.io_result(fd, w, total, true);
-                    }
-                    total += w;
-                    if (w as u64) < len {
-                        break; // short write (pipe full)
+                    match self.read_bytes(base, len) {
+                        Ok(b) => buf.extend(b),
+                        Err(e) => return Flow::Ret(-e),
                     }
                 }
-                Flow::Ret(total)
+                let w = self.write_out(a[0], &buf, out);
+                if w < 0 {
+                    return self.io_result(fd, w, 0, true);
+                }
+                Flow::Ret(w)
             }
             nr::PWRITE64 => r((|| {
                 let buf = self.read_bytes(a[1], a[2])?;
@@ -1287,6 +1329,9 @@ impl Process {
             nr::OPENAT => r((|| {
                 let path = self.read_cstr(a[1])?;
                 let g = self.exe_path(self.vfs.resolve(fd, &path)?);
+                if let Some(data) = self.proc_file(&g) {
+                    return self.vfs.open_bytes(&g, &data, a[2]);
+                }
                 self.vfs.open(AT_FDCWD, &g, a[2])
             })()),
             nr::CLOSE => r(self.vfs.close(fd).map(|_| 0)),
@@ -1587,15 +1632,20 @@ impl Process {
             })()),
             nr::CAPSET => Flow::Ret(0),
             nr::STATFS | nr::FSTATFS => r((|| {
+                let mut magic = 0xef53; // ext4
                 if n == nr::STATFS {
                     let g = self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)?;
-                    self.vfs.stat_path(&g)?;
+                    if g == SELINUXFS {
+                        magic = 0xf97c_ff8c; // SELINUX_MAGIC
+                    } else {
+                        self.vfs.stat_path(&g)?;
+                    }
                 } else {
                     self.vfs.fd(fd)?;
                 }
-                // struct statfs: an ext4 filesystem with room to spare.
+                // struct statfs: a filesystem with room to spare.
                 let mut s = [0u64; 15];
-                s[0] = 0xef53; // f_type
+                s[0] = magic; // f_type
                 s[1] = 4096; // f_bsize
                 s[2] = 1 << 22; // f_blocks (16 GiB)
                 s[3] = 1 << 21; // f_bfree
@@ -1629,6 +1679,7 @@ impl Process {
             nr::TIMERFD_SETTIME | nr::TIMERFD_GETTIME => r(self.timerfd_time(n, a)),
             nr::SOCKET => r(match a[0] {
                 1 => self.vfs.socket(a[1]), // AF_UNIX (internet sockets come later)
+                16 => self.vfs.netlink(a[1]), // AF_NETLINK (inert)
                 _ => Err(EAFNOSUPPORT),
             }),
             nr::SOCKETPAIR => r((|| {
@@ -1641,6 +1692,9 @@ impl Process {
                 self.write_bytes(a[3], &b).map(|_| 0)
             })()),
             nr::BIND => r((|| {
+                if self.read_bytes(a[1], 2)? == [16, 0] {
+                    return self.vfs.fd(fd).map(|_| 0); // netlink: nothing to name
+                }
                 let name = self.read_sockaddr(a[1], a[2])?;
                 self.vfs.bind(fd, &name).map(|_| 0)
             })()),
@@ -1729,6 +1783,9 @@ impl Process {
                 } else {
                     self.procs.iter().find(|p| p.threads.iter().any(|t| t.tid == tid)).map(|p| p.pid)
                 };
+                if self.trace && sig == 6 && tid == self.tid() {
+                    self.backtrace("abort");
+                }
                 match owner {
                     Some(pid) => self.signal(pid, Some(tid), sig),
                     None => Flow::Ret(-ESRCH),
@@ -1881,6 +1938,8 @@ impl Process {
             let mut buf = vec![0; len as usize];
             let k = self.vfs.pread(fd, &mut buf, off)?;
             self.poke_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
+            let path = self.vfs.fd(fd)?.path.clone();
+            self.m.mem.name(at, len, &path, off);
         }
         Ok(at as i64)
     }
@@ -1972,6 +2031,81 @@ impl Process {
             Ok(Some(flow)) => flow,
             Ok(None) => Flow::Ret(0),
             Err(e) => Flow::Ret(-e),
+        }
+    }
+
+    /// Generated files: `/proc` of this process (`maps`, `cmdline`, the
+    /// SELinux context) and a permissive selinuxfs with no policy loaded.
+    fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
+        if let Some(f) = g.strip_prefix(SELINUXFS).and_then(|f| f.strip_prefix('/')) {
+            return match f {
+                // struct selinux_status_t: version 1, sequence, enforcing
+                // 0, policyload, deny_unknown 0; one page, mapped by libselinux.
+                "status" => {
+                    let mut b = vec![0u8; 4096];
+                    b[0] = 1;
+                    Some(b)
+                }
+                "enforce" | "deny_unknown" | "reject_unknown" | "checkreqprot" => Some(b"0".to_vec()),
+                "mls" => Some(b"1".to_vec()),
+                "policyvers" => Some(b"33".to_vec()),
+                _ => None,
+            };
+        }
+        let rest = g.strip_prefix("/proc/")?;
+        let (who, what) = rest.split_once('/')?;
+        let me = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(self.pid) || self.threads.iter().any(|t| t.tid.to_string() == who);
+        if what == "attr/current" && (me || self.procs.iter().any(|p| p.ended.is_none() && who.parse::<u64>().ok() == Some(p.pid))) {
+            return Some(b"u:r:su:s0\0".to_vec());
+        }
+        if !me {
+            return None;
+        }
+        match what {
+            "maps" => {
+                let mut s = String::new();
+                for m in self.m.mem.maps() {
+                    let p = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
+                    let (name, off) = m.file.map_or((String::new(), 0), |(n, o)| (n.to_string(), o));
+                    s += &format!(
+                        "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0 {}\n",
+                        m.start,
+                        m.end,
+                        p(1, 'r'),
+                        p(2, 'w'),
+                        p(4, 'x'),
+                        if m.shared { 's' } else { 'p' },
+                        off,
+                        if name.is_empty() { String::new() } else { format!("         {name}") }
+                    );
+                }
+                Some(s.into_bytes())
+            }
+            "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
+            // The SELinux context (there is no policy: everything is allowed).
+            "attr/current" => Some(b"u:r:su:s0\0".to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Print the current thread's call stack (frame-pointer walk) as
+    /// `file+offset` lines: `--strace` diagnostics for aborts and faults.
+    fn backtrace(&self, why: &str) {
+        let c = &self.m.cpu;
+        eprintln!("[strace {}] {why} backtrace:", self.tid());
+        eprintln!("    #00 pc {}", self.m.mem.symbolize(c.pc));
+        eprintln!("    #01 lr {}", self.m.mem.symbolize(c.x[30]));
+        let mut fp = c.x[29];
+        for i in 2..32 {
+            let (Ok(next), Ok(ret)) = (self.m.mem.read(fp, 3), self.m.mem.read(fp + 8, 3)) else { break };
+            if ret == 0 {
+                break;
+            }
+            eprintln!("    #{i:02} {}", self.m.mem.symbolize(ret));
+            if next <= fp {
+                break;
+            }
+            fp = next;
         }
     }
 
