@@ -9,6 +9,11 @@
 //! a fixed instruction slice or when it blocks (futex wait, yield, exit).
 //! Runs are therefore reproducible.
 //!
+//! Time is virtual too: the clock advances [`NS_PER_INSN`] per guest
+//! instruction, and jumps straight to the next deadline (a sleep, a
+//! timeout, a timer) when every thread is waiting. Sleeping costs no real
+//! time, and every run sees the same clock.
+//!
 //! Processes (`fork`, `execve`, `wait4`) each get their own memory and file
 //! table and are scheduled the same way. The running process's state lives in
 //! [`Process`] itself; the others are parked and swapped in when they run.
@@ -23,13 +28,14 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::elf::{self, LoadedElf};
 use crate::machine::{Cpu, Exit, Fault, Machine};
 use crate::memory::Memory;
 use crate::signal::*;
-use crate::vfs::{errno::*, PipeWait, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
+use crate::ipc::{Clock, Wait};
+use crate::vfs::{errno::*, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
 pub const RAM_BASE: u64 = 0x1_0000;
@@ -40,8 +46,14 @@ pub const BRK_MAX: u64 = 64 << 20;
 const PAGE: u64 = 4096;
 /// Instructions a thread runs before the scheduler switches to the next one.
 pub const SLICE: u64 = 20_000;
+/// Virtual nanoseconds per guest instruction (about HyperFluid's speed).
+pub const NS_PER_INSN: u64 = 10;
 
 mod nr {
+    pub const EVENTFD2: u64 = 19;
+    pub const EPOLL_CREATE1: u64 = 20;
+    pub const EPOLL_CTL: u64 = 21;
+    pub const EPOLL_PWAIT: u64 = 22;
     pub const GETCWD: u64 = 17;
     pub const DUP: u64 = 23;
     pub const DUP3: u64 = 24;
@@ -72,14 +84,21 @@ mod nr {
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
     pub const FSYNC: u64 = 82;
+    pub const TIMERFD_CREATE: u64 = 85;
+    pub const TIMERFD_SETTIME: u64 = 86;
+    pub const TIMERFD_GETTIME: u64 = 87;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
     pub const NANOSLEEP: u64 = 101;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const GETTIMEOFDAY: u64 = 169;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
     pub const KILL: u64 = 129;
@@ -107,6 +126,21 @@ mod nr {
     pub const GETEGID: u64 = 177;
     pub const GETTID: u64 = 178;
     pub const SYSINFO: u64 = 179;
+    pub const SOCKET: u64 = 198;
+    pub const SOCKETPAIR: u64 = 199;
+    pub const BIND: u64 = 200;
+    pub const LISTEN: u64 = 201;
+    pub const ACCEPT: u64 = 202;
+    pub const CONNECT: u64 = 203;
+    pub const GETSOCKNAME: u64 = 204;
+    pub const GETPEERNAME: u64 = 205;
+    pub const SENDTO: u64 = 206;
+    pub const RECVFROM: u64 = 207;
+    pub const SETSOCKOPT: u64 = 208;
+    pub const GETSOCKOPT: u64 = 209;
+    pub const SHUTDOWN: u64 = 210;
+    pub const SENDMSG: u64 = 211;
+    pub const RECVMSG: u64 = 212;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
     pub const CLONE: u64 = 220;
@@ -114,6 +148,7 @@ mod nr {
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
+    pub const ACCEPT4: u64 = 242;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
     pub const RENAMEAT2: u64 = 276;
@@ -122,6 +157,7 @@ mod nr {
     pub const STATX: u64 = 291;
     pub const RSEQ: u64 = 293;
     pub const FACCESSAT2: u64 = 439;
+    pub const EPOLL_PWAIT2: u64 = 441;
 }
 
 mod auxv {
@@ -190,19 +226,22 @@ impl Term {
 /// Why a thread waits; the syscall is re-executed once this is ready.
 #[derive(Clone)]
 enum Block {
-    Pipe(PipeWait),
+    /// A read or write on a pipe, socket, eventfd or timerfd.
+    Io(Wait),
+    /// `nanosleep` until this virtual time.
+    Sleep(u64),
     /// `wait4` for a child: pid, or -1 for any.
     Child(i64),
     /// `rt_sigsuspend`: any caught signal.
     Signal,
-    /// `ppoll`/`pselect6`: any of these pipes; `timed` = finite timeout.
-    Poll { waits: Vec<PipeWait>, timed: bool },
+    /// `ppoll`/`pselect6`/`epoll_pwait`: any of these, or the deadline.
+    Poll { waits: Vec<Wait>, deadline: Option<u64> },
 }
 
 #[derive(Clone)]
 enum TState {
     Runnable,
-    Futex { addr: u64, bitset: u32, timed: bool },
+    Futex { addr: u64, bitset: u32, deadline: Option<u64> },
     Blocked(Block),
     Dead,
 }
@@ -249,6 +288,9 @@ fn deliverable(th: &Thread, sigpend: u64, sigact: &[SigAct; 65]) -> Option<usize
     None
 }
 
+/// A `struct msghdr`'s (base, len) iovecs and control bytes.
+type Msg = (Vec<(u64, u64)>, Vec<u8>);
+
 /// What a syscall asks the scheduler to do.
 enum Flow {
     Ret(i64),
@@ -279,6 +321,7 @@ struct Parked {
     last_exit: i32,
     sigact: [SigAct; 65],
     sigpend: u64,
+    alarm: Option<(u64, u64)>,
     ended: Option<Term>,
 }
 
@@ -303,12 +346,19 @@ pub struct Process {
     sigact: [SigAct; 65],
     /// Signals sent to the process (any thread may take them).
     sigpend: u64,
+    /// `setitimer(ITIMER_REAL)`: (deadline, interval) of the next SIGALRM.
+    alarm: Option<(u64, u64)>,
     ended: Option<Term>,
     // ---- shared
     procs: Vec<Parked>,
     next_tid: u64,
     rng: u64,
-    started: Instant,
+    /// The virtual clock (shared with timers in every process's files).
+    clock: Clock,
+    /// CLOCK_REALTIME at virtual time 0.
+    wall_base: u64,
+    /// A process-ending result found while scheduling (an alarm killed the first process).
+    halt: Option<Flow>,
     /// Instructions retired by processes no longer swapped in.
     retired_other: u64,
     /// Print every syscall to stderr.
@@ -324,9 +374,11 @@ impl Process {
         let top = m.mem.base() + m.mem.len() as u64;
         let brk_start = page_up(image_end);
         let cpu = m.cpu.clone();
+        let vfs = Vfs::new(root);
+        let clock = vfs.clock.clone(); // one clock for the scheduler and every timer
         Self {
             m,
-            vfs: Vfs::new(root),
+            vfs,
             threads: vec![Thread::new(PID, cpu, 0, 0)],
             cur: 0,
             pid: PID,
@@ -339,11 +391,14 @@ impl Process {
             last_exit: 0,
             sigact: [SigAct::default(); 65],
             sigpend: 0,
+            alarm: None,
             ended: None,
             procs: Vec::new(),
             next_tid: PID + 1,
             rng: 0x9e37_79b9_7f4a_7c15,
-            started: Instant::now(),
+            clock,
+            wall_base: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
+            halt: None,
             retired_other: 0,
             trace: false,
         }
@@ -371,6 +426,7 @@ impl Process {
         std::mem::swap(&mut self.last_exit, &mut p.last_exit);
         std::mem::swap(&mut self.sigact, &mut p.sigact);
         std::mem::swap(&mut self.sigpend, &mut p.sigpend);
+        std::mem::swap(&mut self.alarm, &mut p.alarm);
         std::mem::swap(&mut self.ended, &mut p.ended);
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
@@ -550,9 +606,9 @@ impl Process {
     /// Is a blocked syscall able to make progress now?
     fn block_ready(&self, waiter: u64, b: &Block) -> bool {
         match b {
-            Block::Pipe(w) => w.ready(),
-            Block::Signal => false,
-            Block::Poll { waits, .. } => waits.iter().any(PipeWait::ready),
+            Block::Io(w) => w.is_ready(),
+            Block::Signal | Block::Sleep(_) => false,
+            Block::Poll { waits, .. } => waits.iter().any(Wait::is_ready),
             Block::Child(want) => {
                 let all = std::iter::once((self.pid, self.ppid, self.ended.is_some()))
                     .chain(self.procs.iter().map(|p| (p.pid, p.ppid, p.ended.is_some())));
@@ -570,31 +626,47 @@ impl Process {
         }
     }
 
-    /// Make every thread whose blocked syscall can now proceed runnable,
-    /// stepping its PC back so the `svc` runs again.
+    /// Make every thread whose wait is over runnable: its syscall reruns,
+    /// or returns a result (EINTR, ETIMEDOUT, 0 for a finished sleep).
     fn wake_ready(&mut self) {
+        enum Wake {
+            Rerun,
+            /// Rerun, reporting that the timeout passed.
+            RerunTimedOut,
+            Ret(i64),
+        }
+        let now = self.clock.get();
+        let due = |d: &Option<u64>| d.is_some_and(|d| now >= d);
         // None = the running process, Some(k) = parked process k.
-        // `true` = rerun the syscall, `false` = it fails with EINTR.
         let mut ready = Vec::new();
         let all = std::iter::once((None, self.pid, &self.threads, self.sigpend, &self.sigact))
             .chain(self.procs.iter().enumerate().map(|(k, p)| (Some(k), p.pid, &p.threads, p.sigpend, &p.sigact)));
         for (k, pid, threads, sigpend, sigact) in all {
             for (t, th) in threads.iter().enumerate() {
                 // A caught, unblocked signal interrupts any wait (SA_RESTART
-                // reruns pipe/wait4 calls after the handler, as on Linux).
+                // reruns I/O and wait4 after the handler, as on Linux).
+                // A wait that is already satisfied completes first (the
+                // signal is then delivered on the way out), as on Linux.
                 let sig = deliverable(th, sigpend, sigact);
                 let wake = match (&th.state, sig) {
-                    (TState::Blocked(Block::Signal), Some(_)) | (TState::Futex { .. }, Some(_)) => Some(false),
-                    (TState::Blocked(_), Some(s)) => Some(sigact[s].flags & SA_RESTART != 0),
-                    (TState::Blocked(b), None) if self.block_ready(pid, b) => Some(true),
+                    (TState::Blocked(b), _) if self.block_ready(pid, b) => Some(Wake::Rerun),
+                    (TState::Blocked(Block::Sleep(d)), _) if now >= *d => Some(Wake::Ret(0)),
+                    (TState::Blocked(Block::Poll { deadline, .. }), _) if due(deadline) => Some(Wake::RerunTimedOut),
+                    (TState::Futex { deadline, .. }, _) if due(deadline) => Some(Wake::Ret(-ETIMEDOUT)),
+                    // Sleeps, polls and futex waits are never restarted.
+                    (TState::Blocked(Block::Signal | Block::Sleep(_) | Block::Poll { .. }), Some(_)) | (TState::Futex { .. }, Some(_)) => {
+                        Some(Wake::Ret(-EINTR))
+                    }
+                    (TState::Blocked(_), Some(s)) if sigact[s].flags & SA_RESTART != 0 => Some(Wake::Rerun),
+                    (TState::Blocked(_), Some(_)) => Some(Wake::Ret(-EINTR)),
                     _ => None,
                 };
-                if let Some(rerun) = wake {
-                    ready.push((k, t, rerun));
+                if let Some(w) = wake {
+                    ready.push((k, t, w));
                 }
             }
         }
-        for (k, t, rerun) in ready {
+        for (k, t, wake) in ready {
             let (m, threads, cur) = match k {
                 None => (&mut self.m, &mut self.threads, self.cur),
                 Some(k) => {
@@ -602,12 +674,67 @@ impl Process {
                     (&mut p.m, &mut p.threads, p.cur)
                 }
             };
-            threads[t].state = TState::Runnable;
-            let cpu = if t == cur { &mut m.cpu } else { &mut threads[t].cpu };
-            if rerun {
-                cpu.pc -= 4;
-            } else {
-                cpu.x[0] = -EINTR as u64;
+            let th = &mut threads[t];
+            th.state = TState::Runnable;
+            let cpu = if t == cur { &mut m.cpu } else { &mut th.cpu };
+            match wake {
+                Wake::Rerun => cpu.pc -= 4,
+                Wake::RerunTimedOut => {
+                    cpu.pc -= 4;
+                    th.timed_out = true;
+                }
+                Wake::Ret(v) => cpu.x[0] = v as u64,
+            }
+        }
+    }
+
+    /// The earliest virtual time at which something waiting becomes ready
+    /// by itself: a sleep, a timeout, an armed timer, an alarm.
+    fn next_deadline(&self) -> Option<u64> {
+        let all = std::iter::once((&self.threads, self.alarm)).chain(self.procs.iter().filter(|p| p.ended.is_none()).map(|p| (&p.threads, p.alarm)));
+        let mut best: Option<u64> = None;
+        let mut see = |d: Option<u64>| {
+            if let Some(d) = d {
+                best = Some(best.map_or(d, |b| b.min(d)));
+            }
+        };
+        for (threads, alarm) in all {
+            see(alarm.map(|a| a.0));
+            for th in threads {
+                match &th.state {
+                    TState::Futex { deadline, .. } => see(*deadline),
+                    TState::Blocked(Block::Sleep(d)) => see(Some(*d)),
+                    TState::Blocked(Block::Poll { waits, deadline }) => {
+                        see(*deadline);
+                        waits.iter().for_each(|w| see(w.ready.deadline()));
+                    }
+                    TState::Blocked(Block::Io(w)) => see(w.ready.deadline()),
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
+    /// Send SIGALRM to every process whose `setitimer` alarm is due.
+    fn fire_alarms(&mut self) {
+        let now = self.clock.get();
+        let mut due = Vec::new();
+        let step = |alarm: &mut Option<(u64, u64)>, pid: u64, due: &mut Vec<u64>| {
+            if let Some((d, iv)) = *alarm {
+                if now >= d {
+                    due.push(pid);
+                    *alarm = if iv > 0 { Some((d + iv * (1 + (now - d) / iv), iv)) } else { None };
+                }
+            }
+        };
+        step(&mut self.alarm, self.pid, &mut due);
+        for p in self.procs.iter_mut().filter(|p| p.ended.is_none()) {
+            step(&mut p.alarm, p.pid, &mut due);
+        }
+        for pid in due {
+            if let f @ (Flow::Exit(_) | Flow::Signal(_)) = self.signal(pid, None, SIGALRM) {
+                self.halt = Some(f);
             }
         }
     }
@@ -616,7 +743,24 @@ impl Process {
     /// process's threads, then the other processes in pid order).
     /// Returns false if nothing can run.
     fn schedule(&mut self) -> bool {
-        self.wake_ready();
+        loop {
+            self.fire_alarms();
+            if self.halt.is_some() {
+                return true; // the run loop ends the run
+            }
+            self.wake_ready();
+            if self.pick_next() {
+                return true;
+            }
+            // Everything waits: jump the clock to the next deadline.
+            match self.next_deadline() {
+                Some(d) if d > self.clock.get() => self.clock.set(d),
+                _ => return false,
+            }
+        }
+    }
+
+    fn pick_next(&mut self) -> bool {
         let n = self.threads.len();
         let here = |s: &Self, mut ks: std::ops::Range<usize>| ks.find(|&t| s.threads[t].state.runnable());
         // Other threads of this process first, then other processes, then
@@ -633,31 +777,6 @@ impl Process {
         }
         if pick.is_none() {
             pick = here(self, 0..(self.cur + 1).min(n)).map(|t| (None, t));
-        }
-        if pick.is_none() {
-            // Nothing runnable: time out the first timed wait, if any.
-            // (Time is virtual: a timeout expires when nothing else can run.)
-            let timed = |th: &Thread| {
-                matches!(th.state, TState::Futex { timed: true, .. } | TState::Blocked(Block::Poll { timed: true, .. }))
-            };
-            pick = (0..n).find(|&t| timed(&self.threads[t])).map(|t| (None, t)).or_else(|| {
-                self.procs.iter().enumerate().find_map(|(k, p)| p.threads.iter().position(timed).map(|t| (Some(k), t)))
-            });
-            if let Some((k, t)) = pick {
-                if let Some(k) = k {
-                    self.swap_proc(k);
-                }
-                if matches!(self.threads[t].state, TState::Futex { .. }) {
-                    self.set_ret(t, -ETIMEDOUT);
-                } else {
-                    self.threads[t].timed_out = true;
-                    let cpu = if t == self.cur { &mut self.m.cpu } else { &mut self.threads[t].cpu };
-                    cpu.pc -= 4; // rerun the poll, which now reports the timeout
-                }
-                self.threads[t].state = TState::Runnable;
-                self.switch_to(t);
-                return true;
-            }
         }
         match pick {
             Some((k, t)) => {
@@ -710,7 +829,7 @@ impl Process {
         // Free its memory and close its files (pipe readers then see EOF).
         self.retired_other += self.m.retired;
         self.m = Machine::new(Memory::new(RAM_BASE, 0));
-        self.vfs = Vfs::new(None);
+        self.vfs = Vfs::with_clock(None, self.clock.clone());
         // Orphans: nobody will wait for them, so reap them right away.
         let me = self.pid;
         self.procs.retain(|p| !(p.ppid == me && p.ended.is_some()));
@@ -767,15 +886,24 @@ impl Process {
             if budget == 0 {
                 return Ok(Outcome::Stopped(Exit::Limit));
             }
+            if let Some(f) = self.halt.take() {
+                let _ = out.flush();
+                return Ok(match f {
+                    Flow::Exit(c) => Outcome::Exited(c),
+                    Flow::Signal(s) => Outcome::Signaled(s),
+                    _ => unreachable!(),
+                });
+            }
             // Pending signals are delivered before the thread runs on.
             let flow = match self.take_signal() {
                 Some(flow) => flow,
                 None => {
-                    let shared = self.live_threads() > 1 || !self.procs.is_empty();
-                    let slice = if shared { budget.min(SLICE) } else { budget };
+                    // Slices also let timers and alarms fire on time.
                     let start = self.m.retired;
-                    let res = self.m.run(slice);
-                    budget = budget.saturating_sub(self.m.retired - start);
+                    let res = self.m.run(budget.min(SLICE));
+                    let ran = self.m.retired - start;
+                    budget = budget.saturating_sub(ran);
+                    self.clock.set(self.clock.get() + ran * NS_PER_INSN);
                     match res {
                         Ok(Exit::Limit) => {
                             self.schedule();
@@ -800,7 +928,7 @@ impl Process {
                     self.schedule();
                 }
                 Flow::Switch => {
-                    if !self.schedule() {
+                    if !self.schedule() && self.halt.is_none() {
                         let _ = out.flush();
                         return Ok(Outcome::Deadlock);
                     }
@@ -955,7 +1083,7 @@ impl Process {
             nr::WRITE => match self.read_bytes(a[1], a[2]) {
                 Ok(buf) => {
                     let w = self.write_out(a[0], &buf, out);
-                    self.io_result(fd, w, 0)
+                    self.io_result(fd, w, 0, true)
                 }
                 Err(e) => Flow::Ret(-e),
             },
@@ -971,7 +1099,7 @@ impl Process {
                         Err(e) => -e,
                     };
                     if w < 0 {
-                        return self.io_result(fd, w, total);
+                        return self.io_result(fd, w, total, true);
                     }
                     total += w;
                     if (w as u64) < len {
@@ -991,7 +1119,7 @@ impl Process {
                     self.write_bytes(a[1], &buf[..k])?;
                     Ok(k as i64)
                 })();
-                self.io_result(fd, res.unwrap_or_else(|e| -e), 0)
+                self.io_result(fd, res.unwrap_or_else(|e| -e), 0, false)
             }
             nr::READV => {
                 let mut total = 0;
@@ -1009,7 +1137,7 @@ impl Process {
                 })();
                 match res {
                     Ok(_) => Flow::Ret(total),
-                    Err(e) => self.io_result(fd, -e, total),
+                    Err(e) => self.io_result(fd, -e, total, false),
                 }
             }
             nr::PIPE2 => r((|| {
@@ -1232,10 +1360,152 @@ impl Process {
             })()),
             nr::SET_ROBUST_LIST | nr::PRCTL => Flow::Ret(0),
             nr::MPROTECT | nr::MADVISE => Flow::Ret(0),
-            nr::SCHED_YIELD | nr::NANOSLEEP | nr::CLOCK_NANOSLEEP => Flow::Yield(0),
+            nr::SCHED_YIELD => Flow::Yield(0),
+            nr::NANOSLEEP => self.sleep(1, false, a[0]),
+            nr::CLOCK_NANOSLEEP => self.sleep(a[0], a[1] & 1 != 0, a[2]), // TIMER_ABSTIME
+            nr::GETTIMEOFDAY => r((|| {
+                if a[0] != 0 {
+                    let ns = self.clock_ns(0);
+                    let mut b = (ns / 1_000_000_000).to_le_bytes().to_vec();
+                    b.extend((ns % 1_000_000_000 / 1000).to_le_bytes());
+                    self.write_bytes(a[0], &b)?;
+                }
+                Ok(0)
+            })()),
+            nr::CLOCK_GETRES => r(if a[1] != 0 { self.write_timespec(a[1], 1).map(|_| 0) } else { Ok(0) }),
+            nr::GETITIMER | nr::SETITIMER => r((|| {
+                // Only ITIMER_REAL (SIGALRM). struct itimerval: interval, value (timevals).
+                let (which, new, old) = if n == nr::GETITIMER { (a[0], 0, a[1]) } else { (a[0], a[1], a[2]) };
+                if which != 0 {
+                    return Err(EINVAL);
+                }
+                let now = self.clock.get();
+                let tv = |b: &[u8]| u64::from_le_bytes(b[0..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..16].try_into().unwrap()) * 1000;
+                let prev = self.alarm;
+                if new != 0 {
+                    let b = self.read_bytes(new, 32)?;
+                    let (interval, value) = (tv(&b[0..16]), tv(&b[16..32]));
+                    self.alarm = (value > 0).then_some((now + value, interval));
+                }
+                if old != 0 {
+                    let (iv, left) = prev.map_or((0, 0), |(d, iv)| (iv, d.saturating_sub(now)));
+                    let mut b = Vec::new();
+                    for ns in [iv, left] {
+                        b.extend((ns / 1_000_000_000).to_le_bytes());
+                        b.extend((ns % 1_000_000_000 / 1000).to_le_bytes());
+                    }
+                    self.write_bytes(old, &b)?;
+                }
+                Ok(0)
+            })()),
             nr::SCHED_GETAFFINITY => r(self.write_bytes(a[2], &1u64.to_le_bytes()).map(|_| 8)),
             nr::WAIT4 => self.wait4(a),
             nr::PPOLL => self.ppoll(a),
+            nr::EVENTFD2 => r(self.vfs.eventfd(a[0] & 0xffff_ffff, a[1])),
+            nr::EPOLL_CREATE1 => r(self.vfs.epoll_create(a[0])),
+            nr::EPOLL_CTL => r(self.epoll_ctl(a)),
+            nr::EPOLL_PWAIT => {
+                let ms = a[3] as i32;
+                self.epoll_wait(a, (ms >= 0).then(|| ms as u64 * 1_000_000))
+            }
+            nr::EPOLL_PWAIT2 => match self.read_timespec(a[3]) {
+                Ok(t) => self.epoll_wait(a, t),
+                Err(e) => Flow::Ret(-e),
+            },
+            nr::TIMERFD_CREATE => r(match a[0] {
+                0 | 8 => self.vfs.timerfd(Some(self.wall_base), a[1]), // REALTIME(_ALARM)
+                1 | 7 | 9 => self.vfs.timerfd(None, a[1]),             // MONOTONIC, BOOTTIME(_ALARM)
+                _ => Err(EINVAL),
+            }),
+            nr::TIMERFD_SETTIME | nr::TIMERFD_GETTIME => r(self.timerfd_time(n, a)),
+            nr::SOCKET => r(match a[0] {
+                1 => self.vfs.socket(a[1]), // AF_UNIX (internet sockets come later)
+                _ => Err(EAFNOSUPPORT),
+            }),
+            nr::SOCKETPAIR => r((|| {
+                if a[0] != 1 {
+                    return Err(EAFNOSUPPORT);
+                }
+                let (x, y) = self.vfs.socketpair(a[1])?;
+                let mut b = (x as u32).to_le_bytes().to_vec();
+                b.extend((y as u32).to_le_bytes());
+                self.write_bytes(a[3], &b).map(|_| 0)
+            })()),
+            nr::BIND => r((|| {
+                let name = self.read_sockaddr(a[1], a[2])?;
+                self.vfs.bind(fd, &name).map(|_| 0)
+            })()),
+            nr::LISTEN => r((|| {
+                let reg = self.vfs.sockets.clone();
+                self.vfs.sock(fd)?.listen(&reg).map(|_| 0)
+            })()),
+            nr::CONNECT => r((|| {
+                let name = self.read_sockaddr(a[1], a[2])?;
+                let reg = self.vfs.sockets.clone();
+                self.vfs.sock(fd)?.connect(&reg, &name).map(|_| 0)
+            })()),
+            nr::ACCEPT | nr::ACCEPT4 => match self.vfs.accept(fd, if n == nr::ACCEPT4 { a[3] } else { 0 }) {
+                Ok((new, peer)) => r(self.write_sockaddr(a[1], a[2], peer.as_deref()).map(|_| new)),
+                Err(e) => self.io_result(fd, -e, 0, false),
+            },
+            nr::GETSOCKNAME | nr::GETPEERNAME => r((|| {
+                let s = self.vfs.sock(fd)?;
+                let name = if n == nr::GETSOCKNAME {
+                    s.name()
+                } else {
+                    match s {
+                        crate::ipc::Sock::Connected { peer, .. } => peer.clone(),
+                        _ => return Err(ENOTCONN),
+                    }
+                };
+                self.write_sockaddr(a[1], a[2], name.as_deref()).map(|_| 0)
+            })()),
+            nr::SENDTO => match self.read_bytes(a[1], a[2]) {
+                Ok(buf) => self.send(fd, &buf, a[3], out),
+                Err(e) => Flow::Ret(-e),
+            },
+            nr::SENDMSG => match self.read_msghdr(a[1]).and_then(|(iov, ctl)| self.gather(&iov).map(|b| (b, ctl))) {
+                // Passing descriptors (SCM_RIGHTS) is not supported yet.
+                // struct cmsghdr: u64 len, i32 level, i32 type (SOL_SOCKET = 1, SCM_RIGHTS = 1).
+                Ok((_, ctl)) if ctl.len() >= 16 && ctl[8..12] == [1, 0, 0, 0] && ctl[12..16] == [1, 0, 0, 0] => Flow::Ret(-EOPNOTSUPP),
+                Ok((buf, _)) => self.send(fd, &buf, a[2], out),
+                Err(e) => Flow::Ret(-e),
+            },
+            nr::RECVFROM => {
+                let flow = self.recv(fd, a[2], a[3]);
+                match flow {
+                    Ok(data) => {
+                        let res = self.write_bytes(a[1], &data).and_then(|_| {
+                            if a[4] != 0 {
+                                let peer = self.peer_name(fd);
+                                self.write_sockaddr(a[4], a[5], peer.as_deref())?;
+                            }
+                            Ok(data.len() as i64)
+                        });
+                        r(res)
+                    }
+                    Err(e) => self.io_result(fd, -e, 0, false),
+                }
+            }
+            nr::RECVMSG => match self.read_msghdr(a[1]) {
+                Ok((iov, _)) => {
+                    let total: u64 = iov.iter().map(|v| v.1).sum();
+                    match self.recv(fd, total, a[2]) {
+                        Ok(data) => r(self.scatter(&iov, &data).and_then(|_| {
+                            // No name, no control data, no flags.
+                            self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?;
+                            self.write_bytes(a[1] + 40, &0u64.to_le_bytes())?;
+                            self.write_bytes(a[1] + 48, &0u32.to_le_bytes())?;
+                            Ok(data.len() as i64)
+                        })),
+                        Err(e) => self.io_result(fd, -e, 0, false),
+                    }
+                }
+                Err(e) => Flow::Ret(-e),
+            },
+            nr::SHUTDOWN => r(self.vfs.sock(fd).and_then(|s| s.shutdown(a[1])).map(|_| 0)),
+            nr::SETSOCKOPT => r(self.vfs.sock(fd).map(|_| 0)),
+            nr::GETSOCKOPT => r(self.getsockopt(fd, a)),
             nr::PSELECT6 => self.pselect6(a),
             nr::EXECVE => self.execve(a),
             nr::KILL => {
@@ -1272,23 +1542,17 @@ impl Process {
             })()),
             nr::SYSINFO => r({
                 let mut b = vec![0u8; 112];
-                b[0..8].copy_from_slice(&self.started.elapsed().as_secs().to_le_bytes());
+                b[0..8].copy_from_slice(&(self.clock.get() / 1_000_000_000).to_le_bytes()); // uptime
                 b[32..40].copy_from_slice(&(self.m.mem.len() as u64).to_le_bytes()); // totalram
                 b[40..48].copy_from_slice(&((self.mmap_top - self.mmap_floor) / 2).to_le_bytes()); // freeram
                 b[80..82].copy_from_slice(&(self.live_threads() as u16).to_le_bytes()); // procs
                 b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
                 self.write_bytes(a[0], &b).map(|_| 0)
             }),
-            nr::CLOCK_GETTIME => r({
-                let d = if a[0] == 0 {
-                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
-                } else {
-                    self.started.elapsed()
-                };
-                let mut b = d.as_secs().to_le_bytes().to_vec();
-                b.extend((d.subsec_nanos() as u64).to_le_bytes());
-                self.write_bytes(a[1], &b).map(|_| 0)
-            }),
+            nr::CLOCK_GETTIME => {
+                let ns = self.clock_ns(a[0]);
+                r(self.write_timespec(a[1], ns).map(|_| 0))
+            }
             nr::UNAME => {
                 let mut buf = vec![0u8; 65 * 6];
                 for (i, f) in ["Linux", "hyperfluid", "6.6.0-hyperfluid", "#1 SMP", "aarch64", ""].iter().enumerate() {
@@ -1384,7 +1648,15 @@ impl Process {
                     return Flow::Ret(-EAGAIN);
                 }
                 let bitset = if op == WAIT_BITSET { a[5] as u32 } else { u32::MAX };
-                self.threads[self.cur].state = TState::Futex { addr, bitset, timed: a[3] != 0 };
+                // FUTEX_WAIT: relative timeout. WAIT_BITSET: absolute, on
+                // CLOCK_REALTIME if FUTEX_CLOCK_REALTIME (256) is set.
+                let deadline = match self.read_timespec(a[3]) {
+                    Ok(None) => None,
+                    Ok(Some(ns)) if op == WAIT => Some(self.clock.get() + ns),
+                    Ok(Some(ns)) => Some(ns.saturating_sub(self.clock_ns(if a[1] & 256 != 0 { 0 } else { 1 }) - self.clock.get())),
+                    Err(e) => return Flow::Ret(-e),
+                };
+                self.threads[self.cur].state = TState::Futex { addr, bitset, deadline };
                 Flow::Switch
             }
             WAKE | WAKE_BITSET => {
@@ -1445,7 +1717,7 @@ impl Process {
 
     /// Map an I/O result: wait if it would block, raise SIGPIPE on a pipe
     /// with no readers, and report partial progress (`done`) over an error.
-    fn io_result(&mut self, fd: i64, r: i64, done: i64) -> Flow {
+    fn io_result(&mut self, fd: i64, r: i64, done: i64, write: bool) -> Flow {
         if r >= 0 {
             return Flow::Ret(r);
         }
@@ -1453,8 +1725,8 @@ impl Process {
             return Flow::Ret(done);
         }
         if r == -EBLOCK {
-            return match self.vfs.wait_on(fd) {
-                Some(w) => self.block(Block::Pipe(w)),
+            return match self.vfs.wait_on(fd, write) {
+                Some(w) => self.block(Block::Io(w)),
                 None => Flow::Ret(-EAGAIN),
             };
         }
@@ -1555,18 +1827,53 @@ impl Process {
             last_exit: 0,
             sigact: self.sigact,
             sigpend: 0,
+            alarm: None,
             ended: None,
         });
         Flow::Ret(pid as i64)
     }
 
-    /// A `struct timespec` timeout: None = wait forever, Some(true) = zero.
-    fn timeout_is_zero(&self, ptr: u64) -> Result<Option<bool>, i64> {
+    /// A `struct timespec` in nanoseconds (None for a NULL pointer).
+    fn read_timespec(&self, ptr: u64) -> Result<Option<u64>, i64> {
         if ptr == 0 {
             return Ok(None);
         }
         let b = self.read_bytes(ptr, 16)?;
-        Ok(Some(b.iter().all(|&x| x == 0)))
+        let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(EINVAL);
+        }
+        Ok(Some((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64)))
+    }
+
+    fn write_timespec(&mut self, ptr: u64, ns: u64) -> Result<(), i64> {
+        let mut b = (ns / 1_000_000_000).to_le_bytes().to_vec();
+        b.extend((ns % 1_000_000_000).to_le_bytes());
+        self.write_bytes(ptr, &b)
+    }
+
+    /// The virtual time on clock `id`, in nanoseconds.
+    fn clock_ns(&self, id: u64) -> u64 {
+        match id {
+            0 | 8 | 11 => self.wall_base + self.clock.get(), // REALTIME (and _ALARM, TAI)
+            _ => self.clock.get(), // MONOTONIC, BOOTTIME, CPUTIME and friends
+        }
+    }
+
+    /// `nanosleep` / `clock_nanosleep`: wait in virtual time.
+    fn sleep(&mut self, clock: u64, absolute: bool, req: u64) -> Flow {
+        let ns = match self.read_timespec(req) {
+            Ok(Some(ns)) => ns,
+            Ok(None) => return Flow::Ret(-EFAULT),
+            Err(e) => return Flow::Ret(-e),
+        };
+        let now = self.clock.get();
+        let deadline = if absolute { ns.saturating_sub(self.clock_ns(clock) - now) } else { now + ns };
+        if deadline <= now {
+            return Flow::Yield(0);
+        }
+        self.block(Block::Sleep(deadline))
     }
 
     fn ppoll(&mut self, a: [u64; 6]) -> Flow {
@@ -1578,8 +1885,8 @@ impl Process {
             Ok(b) => b,
             Err(e) => return Flow::Ret(-e),
         };
-        let zero = match self.timeout_is_zero(a[2]) {
-            Ok(z) => z,
+        let timeout = match self.read_timespec(a[2]) {
+            Ok(t) => t,
             Err(e) => return Flow::Ret(-e),
         };
         let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
@@ -1591,17 +1898,17 @@ impl Process {
             fds[i * 8 + 6..i * 8 + 8].copy_from_slice(&rev.to_le_bytes());
             if rev != 0 {
                 ready += 1;
-            } else if let Some(w) = self.vfs.wait_on(fd) {
-                waits.push(w);
+            } else if let Some(r) = self.vfs.ready_of(fd).ok().filter(|r| !matches!(r, crate::ipc::Ready::Always)) {
+                waits.push(Wait { ready: r, events });
             }
         }
         if let Err(e) = self.write_bytes(ptr, &fds) {
             return Flow::Ret(-e);
         }
-        if ready > 0 || zero == Some(true) || timed_out {
+        if ready > 0 || timeout == Some(0) || timed_out {
             return Flow::Ret(ready);
         }
-        self.block(Block::Poll { waits, timed: zero.is_some() })
+        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get() + ns) })
     }
 
     fn pselect6(&mut self, a: [u64; 6]) -> Flow {
@@ -1620,8 +1927,8 @@ impl Process {
         };
         let sets = (read_set(self, a[1]), read_set(self, a[2]), read_set(self, a[3]));
         let (Ok(rd), Ok(wr), Ok(ex)) = sets else { return Flow::Ret(-EFAULT) };
-        let zero = match self.timeout_is_zero(a[4]) {
-            Ok(z) => z,
+        let timeout = match self.read_timespec(a[4]) {
+            Ok(t) => t,
             Err(e) => return Flow::Ret(-e),
         };
         let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
@@ -1649,12 +1956,13 @@ impl Process {
                 hit = true;
             }
             if !hit {
-                if let Some(pw) = self.vfs.wait_on(fd as i64) {
-                    waits.push(pw);
+                let events = if want_r { POLLIN } else { 0 } | if want_w { POLLOUT } else { 0 };
+                if let Ok(r) = self.vfs.ready_of(fd as i64) {
+                    waits.push(Wait { ready: r, events });
                 }
             }
         }
-        if ready > 0 || zero == Some(true) || timed_out {
+        if ready > 0 || timeout == Some(0) || timed_out {
             // Only now overwrite the sets: a blocked call reruns from them.
             let words_out = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
             for (p, v) in [(a[1], &rd_out), (a[2], &wr_out), (a[3], &vec![0; words])] {
@@ -1666,7 +1974,204 @@ impl Process {
             }
             return Flow::Ret(ready);
         }
-        self.block(Block::Poll { waits, timed: zero.is_some() })
+        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get() + ns) })
+    }
+
+    // ---------------------------------------------------------- epoll, timerfd, sockets
+
+    fn epoll_ctl(&mut self, a: [u64; 6]) -> Result<i64, i64> {
+        let (epfd, op, fd) = (a[0] as i64, a[1], a[2] as i64);
+        let ep = self.vfs.epoll(epfd)?;
+        if fd == epfd {
+            return Err(EINVAL);
+        }
+        // Regular files and directories can't be watched (always ready).
+        if matches!(self.vfs.fd(fd)?.node, crate::vfs::Node::File(_) | crate::vfs::Node::Dir(..)) {
+            return Err(EPERM);
+        }
+        let ready = self.vfs.ready_of(fd)?;
+        let (events, data) = if op == 2 {
+            (0, 0)
+        } else {
+            let b = self.read_bytes(a[3], 16)?; // struct epoll_event: u32 events, (pad), u64 data
+            (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+        };
+        let r = ep.borrow_mut().ctl(op, fd, ready, events, data);
+        r.map(|_| 0)
+    }
+
+    fn epoll_wait(&mut self, a: [u64; 6], timeout: Option<u64>) -> Flow {
+        let (epfd, evp, max) = (a[0] as i64, a[1], a[2] as i32);
+        if max <= 0 || max > 1 << 16 {
+            return Flow::Ret(-EINVAL);
+        }
+        let ep = match self.vfs.epoll(epfd) {
+            Ok(e) => e,
+            Err(e) => return Flow::Ret(-e),
+        };
+        let vfs = &self.vfs;
+        let got = ep.borrow_mut().collect(max as usize, |fd, r| vfs.ready_of(fd).is_ok_and(|x| x.same(r)));
+        let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
+        if !got.is_empty() {
+            let mut b = Vec::with_capacity(got.len() * 16);
+            for (ev, data) in &got {
+                b.extend(ev.to_le_bytes());
+                b.extend([0; 4]);
+                b.extend(data.to_le_bytes());
+            }
+            return match self.write_bytes(evp, &b) {
+                Ok(()) => Flow::Ret(got.len() as i64),
+                Err(e) => Flow::Ret(-e),
+            };
+        }
+        if timed_out || timeout == Some(0) {
+            return Flow::Ret(0);
+        }
+        let deadline = timeout.map(|ns| self.clock.get() + ns);
+        self.block(Block::Poll { waits: vec![Wait { ready: crate::ipc::Ready::Epoll(ep), events: crate::vfs::POLLIN }], deadline })
+    }
+
+    /// timerfd_settime(fd, flags, new, old) / timerfd_gettime(fd, cur).
+    /// struct itimerspec = { interval, value } as timespecs.
+    fn timerfd_time(&mut self, n: u64, a: [u64; 6]) -> Result<i64, i64> {
+        let t = self.vfs.timer(a[0] as i64)?;
+        let (old_ptr, prev) = if n == nr::TIMERFD_GETTIME {
+            (a[1], t.borrow().get())
+        } else {
+            let interval = self.read_timespec(a[2])?.ok_or(EFAULT)?;
+            let value = self.read_timespec(a[2] + 16)?.ok_or(EFAULT)?;
+            (a[3], t.borrow_mut().set(a[1] & 1 != 0, interval, value)) // TFD_TIMER_ABSTIME
+        };
+        if old_ptr != 0 {
+            self.write_timespec(old_ptr, prev.0)?;
+            self.write_timespec(old_ptr + 16, prev.1)?;
+        }
+        Ok(0)
+    }
+
+    /// A `sockaddr_un` as a name: "/guest/path" or "@abstract".
+    fn read_sockaddr(&self, addr: u64, len: u64) -> Result<String, i64> {
+        if !(3..=110).contains(&len) {
+            return Err(EINVAL);
+        }
+        let b = self.read_bytes(addr, len)?;
+        if u16::from_le_bytes([b[0], b[1]]) != 1 {
+            return Err(EAFNOSUPPORT);
+        }
+        let path = &b[2..];
+        if path[0] == 0 {
+            return Ok(format!("@{}", String::from_utf8_lossy(&path[1..])));
+        }
+        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        self.vfs.resolve(AT_FDCWD, &String::from_utf8_lossy(&path[..end]))
+    }
+
+    /// Store a socket name at `addr`, `*lenp` = its full length (unnamed: family only).
+    fn write_sockaddr(&mut self, addr: u64, lenp: u64, name: Option<&str>) -> Result<(), i64> {
+        if addr == 0 || lenp == 0 {
+            return Ok(());
+        }
+        let mut b = 1u16.to_le_bytes().to_vec(); // AF_UNIX
+        match name {
+            Some(n) if n.starts_with('@') => {
+                b.push(0);
+                b.extend(&n.as_bytes()[1..]);
+            }
+            Some(n) => {
+                b.extend(n.as_bytes());
+                b.push(0);
+            }
+            None => {}
+        }
+        let cap = self.read_u32(lenp)? as usize;
+        self.write_bytes(addr, &b[..b.len().min(cap)])?;
+        self.write_bytes(lenp, &(b.len() as u32).to_le_bytes())
+    }
+
+    fn peer_name(&mut self, fd: i64) -> Option<String> {
+        match self.vfs.sock(fd).ok()? {
+            crate::ipc::Sock::Connected { peer, .. } => peer.clone(),
+            _ => None,
+        }
+    }
+
+    /// struct msghdr: (iovecs, control bytes).
+    fn read_msghdr(&self, p: u64) -> Result<Msg, i64> {
+        let b = self.read_bytes(p, 56)?;
+        let w = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let iov = self.iovecs(w(16), w(24))?;
+        let ctl = self.read_bytes(w(32), w(40).min(4096))?;
+        Ok((iov, ctl))
+    }
+
+    fn gather(&self, iov: &[(u64, u64)]) -> Result<Vec<u8>, i64> {
+        let mut v = Vec::new();
+        for &(base, len) in iov {
+            v.extend(self.read_bytes(base, len)?);
+        }
+        Ok(v)
+    }
+
+    fn scatter(&mut self, iov: &[(u64, u64)], data: &[u8]) -> Result<(), i64> {
+        let mut off = 0;
+        for &(base, len) in iov {
+            let k = (len as usize).min(data.len() - off);
+            self.write_bytes(base, &data[off..off + k])?;
+            off += k;
+        }
+        Ok(())
+    }
+
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_NOSIGNAL: u64 = 0x4000;
+
+    /// send/sendto/sendmsg on a connected socket (or any writable fd).
+    fn send(&mut self, fd: i64, data: &[u8], flags: u64, out: &mut dyn Write) -> Flow {
+        let r = match self.vfs.write_ext(fd, data, flags & Self::MSG_DONTWAIT != 0) {
+            Ok(WriteTo::Out(d)) => {
+                let _ = out.write_all(d);
+                d.len() as i64
+            }
+            Ok(WriteTo::Done(n)) => n,
+            Err(e) => -e,
+        };
+        if r == -EPIPE && flags & Self::MSG_NOSIGNAL != 0 {
+            return Flow::Ret(r);
+        }
+        self.io_result(fd, r, 0, true)
+    }
+
+    /// recv/recvfrom/recvmsg: up to `len` bytes.
+    fn recv(&mut self, fd: i64, len: u64, flags: u64) -> Result<Vec<u8>, i64> {
+        const MSG_PEEK: u64 = 2;
+        if flags & MSG_PEEK != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let mut buf = vec![0; len.min(1 << 24) as usize];
+        let n = self.vfs.read_ext(fd, &mut buf, flags & Self::MSG_DONTWAIT != 0)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn getsockopt(&mut self, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
+        let s = self.vfs.sock(fd)?;
+        let (stype, listening) = (s.stype(), matches!(s, crate::ipc::Sock::Listening(_)));
+        let val: Vec<u8> = match (a[1], a[2]) {
+            (1, 3) => (stype as i32).to_le_bytes().to_vec(),                        // SO_TYPE
+            (1, 7) | (1, 8) => (crate::ipc::PIPE_CAP as i32).to_le_bytes().to_vec(), // SO_SNDBUF, SO_RCVBUF
+            (1, 30) => (listening as i32).to_le_bytes().to_vec(),                   // SO_ACCEPTCONN
+            (1, 17) => {
+                // SO_PEERCRED: { pid, uid, gid } (the peer is in this guest: uid 0)
+                let mut v = (self.pid as i32).to_le_bytes().to_vec();
+                v.extend([0; 8]);
+                v
+            }
+            _ => 0i32.to_le_bytes().to_vec(), // SO_ERROR and others: 0
+        };
+        let cap = self.read_u32(a[4])? as usize;
+        self.write_bytes(a[3], &val[..val.len().min(cap)])?;
+        self.write_bytes(a[4], &(val.len().min(cap) as u32).to_le_bytes())?;
+        Ok(0)
     }
 
     fn wait4(&mut self, a: [u64; 6]) -> Flow {
@@ -1822,6 +2327,10 @@ fn name(n: u64) -> String {
         FUTEX => "futex",
         SET_ROBUST_LIST => "set_robust_list",
         NANOSLEEP => "nanosleep",
+        GETITIMER => "getitimer",
+        SETITIMER => "setitimer",
+        CLOCK_GETRES => "clock_getres",
+        GETTIMEOFDAY => "gettimeofday",
         CLOCK_GETTIME => "clock_gettime",
         CLOCK_NANOSLEEP => "clock_nanosleep",
         SCHED_GETAFFINITY => "sched_getaffinity",
@@ -1866,6 +2375,30 @@ fn name(n: u64) -> String {
         STATX => "statx",
         RSEQ => "rseq",
         FACCESSAT2 => "faccessat2",
+        EVENTFD2 => "eventfd2",
+        EPOLL_CREATE1 => "epoll_create1",
+        EPOLL_CTL => "epoll_ctl",
+        EPOLL_PWAIT => "epoll_pwait",
+        EPOLL_PWAIT2 => "epoll_pwait2",
+        TIMERFD_CREATE => "timerfd_create",
+        TIMERFD_SETTIME => "timerfd_settime",
+        TIMERFD_GETTIME => "timerfd_gettime",
+        SOCKET => "socket",
+        SOCKETPAIR => "socketpair",
+        BIND => "bind",
+        LISTEN => "listen",
+        ACCEPT => "accept",
+        ACCEPT4 => "accept4",
+        CONNECT => "connect",
+        GETSOCKNAME => "getsockname",
+        GETPEERNAME => "getpeername",
+        SENDTO => "sendto",
+        RECVFROM => "recvfrom",
+        SETSOCKOPT => "setsockopt",
+        GETSOCKOPT => "getsockopt",
+        SHUTDOWN => "shutdown",
+        SENDMSG => "sendmsg",
+        RECVMSG => "recvmsg",
         _ => return format!("syscall_{n}"),
     };
     s.to_string()

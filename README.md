@@ -15,7 +15,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait and signal handlers work; sockets, epoll and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets work; internet sockets, fd passing and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -35,7 +35,7 @@ guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
-  posix/     files, threads, processes, signals and poll test program (raw syscalls)
+  posix/     files, threads, processes, signals, time, epoll and sockets test program (raw syscalls)
 ```
 
 Key design choices in `hf-core`:
@@ -158,9 +158,25 @@ saturating shifts by register; MMU and exception levels.
   faults go to SIGSEGV/SIGILL/SIGBUS handlers with the fault address, and a
   handler can resume (Android's runtime relies on this). SIGCHLD reaches
   parents; SIGPIPE, `kill`, `tgkill` and default actions behave as on Linux.
-- **Timeouts** use virtual time: a timed wait expires only once nothing else
-  can run, so runs stay deterministic.
-- **Other:** `clock_gettime`, `uname`, `getrandom`, `sysinfo`, `prlimit64`,
+- **Time is virtual:** the clock advances 10 ns per guest instruction and,
+  when every thread is waiting, jumps straight to the next deadline (a sleep,
+  a timeout, a timer, an alarm). `sleep 3600` returns at once, `timeout 1`
+  still cuts a busy loop after one (virtual) second, and every run sees the
+  same clock. `clock_gettime`/`gettimeofday` (CLOCK_REALTIME = real start
+  time + virtual time), `nanosleep`, `clock_nanosleep`, futex timeouts,
+  `setitimer`/`getitimer` (SIGALRM).
+- **Event loops:** `eventfd2` (incl. semaphore mode), `timerfd_create`/
+  `settime`/`gettime` (one-shot and periodic, absolute or relative),
+  `epoll_create1`/`ctl`/`pwait`/`pwait2` (level- and edge-triggered,
+  `EPOLLONESHOT`, nested epolls, timers inside epoll). This is what
+  Android's `Looper` is built on.
+- **Unix-domain sockets:** `socketpair`, `socket`/`bind`/`listen`/`connect`/
+  `accept4` on path and abstract (`@name`) addresses, stream, seqpacket and
+  datagram pairs (message boundaries kept), `send`/`recv` and their
+  `to`/`from`/`msg` forms (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `shutdown`,
+  `getsockname`/`getpeername`, common socket options and `SO_PEERCRED`.
+  Not yet: passing descriptors (`SCM_RIGHTS`), `MSG_PEEK`, internet sockets.
+- **Other:** `uname`, `getrandom`, `sysinfo`, `prlimit64`,
   ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
   syscalls return `ENOSYS`; run with `--strace` to see them.
 

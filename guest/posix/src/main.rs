@@ -1,5 +1,5 @@
-//! HyperFluid POSIX guest test: files, threads, processes, signals and poll
-//! through raw Linux syscalls.
+//! HyperFluid POSIX guest test: files, threads, processes, signals, poll,
+//! time, eventfd/timerfd/epoll and Unix sockets, through raw Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
 //! the host test) and a copy of itself as `/posix` (for `execve`). Writes
@@ -160,6 +160,76 @@ fn ppoll(fds: &mut [[i16; 4]], timeout_ns: Option<u64>) -> i64 {
 }
 fn pollfd(fd: i64, events: i16) -> [i16; 4] {
     [fd as i16, (fd >> 16) as i16, events, 0] // {int fd; short events; short revents}
+}
+
+// ---------------------------------------------------------------- time, epoll, sockets
+
+const MS: u64 = 1_000_000;
+const EAGAIN: i64 = 11;
+
+fn now_ns() -> u64 {
+    let mut ts = [0u64; 2];
+    sys(113, [1, ts.as_mut_ptr() as u64, 0, 0, 0, 0]); // clock_gettime(CLOCK_MONOTONIC)
+    ts[0] * 1_000_000_000 + ts[1]
+}
+fn sleep_ns(ns: u64) -> i64 {
+    let ts = [ns / 1_000_000_000, ns % 1_000_000_000];
+    sys(101, [ts.as_ptr() as u64, 0, 0, 0, 0, 0])
+}
+fn read_u64(fd: i64) -> i64 {
+    let mut b = [0u8; 8];
+    let n = read(fd, &mut b);
+    if n < 0 {
+        n
+    } else {
+        u64::from_le_bytes(b) as i64
+    }
+}
+fn write_u64(fd: i64, v: u64) -> i64 {
+    write(fd, &v.to_le_bytes())
+}
+fn timerfd_arm(fd: i64, value: u64, interval: u64) -> i64 {
+    let its = [interval / 1_000_000_000, interval % 1_000_000_000, value / 1_000_000_000, value % 1_000_000_000];
+    sys(86, [fd as u64, 0, its.as_ptr() as u64, 0, 0, 0])
+}
+fn epoll_add(ep: i64, fd: i64, events: u32, data: u64) -> i64 {
+    let ev = [events as u64, data];
+    sys(21, [ep as u64, 1, fd as u64, ev.as_ptr() as u64, 0, 0])
+}
+/// epoll_pwait: (count, [(events, data)]).
+fn epoll_wait(ep: i64, timeout_ms: i32) -> (i64, Vec<(u32, u64)>) {
+    let mut evs = [[0u64; 2]; 8];
+    let n = sys(22, [ep as u64, evs.as_mut_ptr() as u64, 8, timeout_ms as i64 as u64, 0, 8]);
+    (n, evs[..n.max(0) as usize].iter().map(|e| (e[0] as u32, e[1])).collect())
+}
+fn socketpair(ty: u64) -> (i64, i64) {
+    let mut sv = [0i32; 2];
+    let r = sys(199, [1, ty, 0, sv.as_mut_ptr() as u64, 0, 0]);
+    assert!(r == 0);
+    (sv[0] as i64, sv[1] as i64)
+}
+/// A sockaddr_un for `name` ("@x" = abstract); returns (bytes, length).
+fn sockaddr(name: &str) -> ([u8; 110], u64) {
+    let mut a = [0u8; 110];
+    a[0] = 1; // AF_UNIX
+    let b = name.as_bytes();
+    if let Some(rest) = name.strip_prefix('@') {
+        a[3..3 + rest.len()].copy_from_slice(rest.as_bytes());
+        (a, 3 + rest.len() as u64)
+    } else {
+        a[2..2 + b.len()].copy_from_slice(b);
+        (a, 2 + b.len() as u64 + 1)
+    }
+}
+fn connect_to(name: &str) -> i64 {
+    let s = sys(198, [1, 1, 0, 0, 0, 0]);
+    let (a, len) = sockaddr(name);
+    let r = sys(203, [s as u64, a.as_ptr() as u64, len, 0, 0, 0]);
+    if r < 0 {
+        close(s);
+        return r;
+    }
+    s
 }
 
 fn exit_now(code: i32) -> ! {
@@ -502,6 +572,9 @@ fn main(args: &[&str]) -> i32 {
     if child == 0 {
         close(r);
         kill(sys(173, [0; 6]), SIGUSR1); // to the parent, blocked in read
+        // Keep the pipe open a while, so EOF can't win the race with the signal.
+        let ts = [1u64, 0];
+        sys(101, [ts.as_ptr() as u64, 0, 0, 0, 0, 0]); // nanosleep(1 s)
         exit_now(0);
     }
     close(w);
@@ -572,6 +645,134 @@ fn main(args: &[&str]) -> i32 {
     close(r);
     let mut bad = [pollfd(77, 1)];
     check("ppoll flags a bad fd with POLLNVAL", ppoll(&mut bad, Some(0)) == 1 && bad[0][3] == 32);
+
+    // ---------------- virtual time
+    let t0 = now_ns();
+    check("nanosleep(2 s) returns 0", sleep_ns(2_000_000_000) == 0);
+    let slept = now_ns() - t0;
+    check("the clock moved 2 s (virtual, so no real waiting)", (2_000 * MS..2_001 * MS).contains(&slept));
+    let mut rt = [0u64; 2];
+    sys(113, [0, rt.as_mut_ptr() as u64, 0, 0, 0, 0]);
+    check("CLOCK_REALTIME is a plausible date (after 2020)", rt[0] > 1_577_836_800);
+
+    // ---------------- eventfd
+    let efd = sys(19, [0, 0o4000, 0, 0, 0, 0]); // EFD_NONBLOCK
+    check("eventfd: empty read gives EAGAIN", read_u64(efd) == -EAGAIN);
+    write_u64(efd, 3);
+    write_u64(efd, 4);
+    check("eventfd sums writes (3 + 4 = 7)", read_u64(efd) == 7);
+    let sem = sys(19, [3, 1 | 0o4000, 0, 0, 0, 0]); // EFD_SEMAPHORE
+    let reads = [read_u64(sem), read_u64(sem), read_u64(sem), read_u64(sem)];
+    check("semaphore eventfd counts down one at a time", reads == [1, 1, 1, -EAGAIN]);
+    close(sem);
+
+    // ---------------- timerfd
+    let tfd = sys(85, [1, 0, 0, 0, 0, 0]); // CLOCK_MONOTONIC
+    let t0 = now_ns();
+    timerfd_arm(tfd, 50 * MS, 10 * MS);
+    check("timerfd: first blocking read gives 1 expiration", read_u64(tfd) == 1);
+    check("... after 50 ms of virtual time", (50 * MS..51 * MS).contains(&(now_ns() - t0)));
+    sleep_ns(35 * MS);
+    check("periodic timer: 35 ms later, 3 more expirations", read_u64(tfd) == 3);
+    timerfd_arm(tfd, 0, 0); // disarm
+
+    // ---------------- epoll
+    let ep = sys(20, [0o2000000, 0, 0, 0, 0, 0]); // EPOLL_CLOEXEC
+    let (sa, sb) = socketpair(1);
+    check("epoll_ctl ADD", epoll_add(ep, sa, 1, 42) == 0);
+    check("epoll_ctl rejects a regular file (EPERM)", epoll_add(ep, open("/input.txt", O_RDONLY), 1, 0) == -1);
+    check("epoll: nothing ready with timeout 0", epoll_wait(ep, 0).0 == 0);
+    write(sb, b"ping");
+    let (n, evs) = epoll_wait(ep, -1);
+    check("epoll reports the readable socket with its data", n == 1 && evs[0] == (1, 42));
+    check("level-triggered: still reported while unread", epoll_wait(ep, 0).0 == 1);
+    let mut buf = [0u8; 16];
+    check("socketpair carries the bytes", read(sa, &mut buf) == 4 && &buf[..4] == b"ping");
+    let et = sys(19, [0, 0o4000, 0, 0, 0, 0]);
+    epoll_add(ep, et, 1 | (1 << 31), 7); // EPOLLIN | EPOLLET
+    write_u64(et, 1);
+    let first = epoll_wait(ep, 0);
+    let again = epoll_wait(ep, 0);
+    write_u64(et, 1);
+    let after_write = epoll_wait(ep, 0);
+    check("edge-triggered: reported once per change", first.1 == [(1, 7)] && again.0 == 0 && after_write.1 == [(1, 7)]);
+    // A timer inside epoll: the wait sleeps (virtually) until it fires.
+    epoll_add(ep, tfd, 1, 99);
+    let t0 = now_ns();
+    timerfd_arm(tfd, 30 * MS, 0);
+    let (n, evs) = epoll_wait(ep, -1);
+    check("epoll_wait sleeps until a timerfd fires", n == 1 && evs[0].1 == 99 && (30 * MS..31 * MS).contains(&(now_ns() - t0)));
+    read_u64(tfd);
+    check("epoll_wait with a timeout times out", epoll_wait(ep, 25).0 == 0);
+    // Another process makes the socket readable.
+    let child = fork();
+    if child == 0 {
+        sleep_ns(5 * MS);
+        write(sb, b"late");
+        exit_now(0);
+    }
+    let (n, evs) = epoll_wait(ep, -1);
+    check("epoll wakes when another process writes", n == 1 && evs[0] == (1, 42));
+    read(sa, &mut buf);
+    wait(child, 0);
+    close(ep);
+
+    // ---------------- sockets
+    let (pa, pb) = socketpair(5); // SOCK_SEQPACKET
+    write(pa, b"ab");
+    write(pa, b"cde");
+    let (n1, n2) = (read(pb, &mut buf), read(pb, &mut buf));
+    check("seqpacket keeps message boundaries", n1 == 2 && n2 == 3);
+    check("shutdown(SHUT_WR) gives the peer EOF", sys(210, [pa as u64, 1, 0, 0, 0, 0]) == 0 && read(pb, &mut buf) == 0);
+    close(pa);
+    close(pb);
+    close(sb);
+    check("MSG_NOSIGNAL: EPIPE instead of SIGPIPE", sys(206, [sa as u64, b"x".as_ptr() as u64, 1, 0x4000, 0, 0]) == -32);
+    close(sa);
+    check("connect to a name nobody listens on: ECONNREFUSED", connect_to("@hf-nobody") == -111);
+
+    let srv = sys(198, [1, 1 | 0o2000000, 0, 0, 0, 0]); // SOCK_STREAM | SOCK_CLOEXEC
+    let (addr, len) = sockaddr("@hf-test");
+    check("bind an abstract name", sys(200, [srv as u64, addr.as_ptr() as u64, len, 0, 0, 0]) == 0);
+    check("listen", sys(201, [srv as u64, 8, 0, 0, 0, 0]) == 0);
+    let child = fork();
+    if child == 0 {
+        let s = connect_to("@hf-test");
+        if s < 0 {
+            exit_now(1);
+        }
+        write(s, b"hello server");
+        let mut reply = [0u8; 8];
+        let n = read(s, &mut reply);
+        exit_now(if n == 2 && &reply[..2] == b"hi" { 0 } else { 2 });
+    }
+    let mut peer = [0u8; 110];
+    let mut plen = 110u32;
+    let c = sys(242, [srv as u64, peer.as_mut_ptr() as u64, &mut plen as *mut u32 as u64, 0, 0, 0]); // accept4 (blocks)
+    check("accept blocks until a client connects", c >= 0);
+    let n = read(c, &mut buf);
+    check("server receives the client's message", n == 12 && &buf[..12] == b"hello server");
+    write(c, b"hi");
+    check("client got the reply (exit 0)", wait(child, 0) == (child, 0));
+    let mut name = [0u8; 110];
+    let mut nlen = 110u32;
+    sys(204, [srv as u64, name.as_mut_ptr() as u64, &mut nlen as *mut u32 as u64, 0, 0, 0]);
+    check("getsockname returns the abstract name", nlen == 10 && &name[2..10] == b"\0hf-test");
+    close(c);
+    close(srv);
+
+    // ---------------- setitimer / SIGALRM
+    static ALRM: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn on_alrm(_s: i32, _i: *const u8, _u: *mut u8) {
+        ALRM.fetch_add(1, Relaxed);
+    }
+    sigaction(14, on_alrm as *const () as usize, 0);
+    let t0 = now_ns();
+    let itv = [0u64, 0, 0, 20_000]; // it_interval = 0, it_value = 20 ms (timevals)
+    sys(103, [0, itv.as_ptr() as u64, 0, 0, 0, 0]);
+    let empty = 0u64;
+    sys(133, [&empty as *const u64 as u64, 8, 0, 0, 0, 0]); // sigsuspend
+    check("setitimer delivers SIGALRM after 20 ms", ALRM.load(Relaxed) == 1 && (20 * MS..21 * MS).contains(&(now_ns() - t0)));
 
     let _ = vec![0u8; 1]; // keep alloc linked
     println!("{failures} checks failed");

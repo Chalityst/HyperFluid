@@ -5,10 +5,13 @@
 //! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
 //! Without a root, only the virtual devices exist.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::rc::Rc;
+
+use crate::ipc::{Clock, Epoll, EventFd, PipeEnd, Ready, Registry, Sock, TimerFd, Wait};
+pub use crate::ipc::{PIPE_CAP, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -37,6 +40,16 @@ pub mod errno {
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const ETIMEDOUT: i64 = 110;
+    pub const EMSGSIZE: i64 = 90;
+    pub const EPROTOTYPE: i64 = 91;
+    pub const ESOCKTNOSUPPORT: i64 = 94;
+    pub const EOPNOTSUPP: i64 = 95;
+    pub const EAFNOSUPPORT: i64 = 97;
+    pub const EADDRINUSE: i64 = 98;
+    pub const EISCONN: i64 = 106;
+    pub const ENOTCONN: i64 = 107;
+    pub const ECONNREFUSED: i64 = 111;
+    pub const ENOTSOCK: i64 = 88;
     pub const ECHILD: i64 = 10;
     pub const ELOOP: i64 = 40;
     /// Internal, never returned to the guest: the call must wait (the
@@ -47,6 +60,7 @@ use errno::*;
 
 pub const AT_FDCWD: i64 = -100;
 pub const O_ACCMODE: u64 = 3;
+pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0o100;
 pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
@@ -56,17 +70,13 @@ pub const O_DIRECTORY: u64 = 0o40000;
 pub const O_NOFOLLOW: u64 = 0o100000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
-pub const POLLIN: i16 = 1;
-pub const POLLOUT: i16 = 4;
-pub const POLLERR: i16 = 8;
-pub const POLLHUP: i16 = 16;
-pub const POLLNVAL: i16 = 32;
 
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 const S_IFLNK: u32 = 0o120000;
+const S_IFSOCK: u32 = 0o140000;
 /// Symlinks followed in one lookup before ELOOP, as on Linux.
 const MAX_HOPS: u32 = 40;
 
@@ -112,78 +122,16 @@ pub enum Dev {
     Random,
 }
 
-/// Capacity of a pipe buffer, as on Linux.
-pub const PIPE_CAP: usize = 64 * 1024;
-
-/// A pipe's buffer, shared by its read and write ends (in any process).
-#[derive(Default)]
-pub struct Pipe {
-    buf: VecDeque<u8>,
-    readers: usize,
-    writers: usize,
-}
-
-/// One end of a pipe. Copies (dup, fork) and drops (close, exit, exec with
-/// O_CLOEXEC) keep the reader/writer counts that give EOF and EPIPE.
-pub struct PipeEnd {
-    pipe: Rc<RefCell<Pipe>>,
-    write: bool,
-}
-
-impl PipeEnd {
-    fn new(pipe: &Rc<RefCell<Pipe>>, write: bool) -> Self {
-        let mut p = pipe.borrow_mut();
-        if write {
-            p.writers += 1;
-        } else {
-            p.readers += 1;
-        }
-        Self { pipe: pipe.clone(), write }
-    }
-}
-
-impl Clone for PipeEnd {
-    fn clone(&self) -> Self {
-        Self::new(&self.pipe, self.write)
-    }
-}
-
-/// What a blocked thread waits for on a pipe: data (or EOF) to read, or room
-/// (or no readers left) to write.
-#[derive(Clone)]
-pub struct PipeWait {
-    pipe: Rc<RefCell<Pipe>>,
-    write: bool,
-}
-
-impl PipeWait {
-    pub fn ready(&self) -> bool {
-        let p = self.pipe.borrow();
-        if self.write {
-            p.readers == 0 || p.buf.len() < PIPE_CAP
-        } else {
-            p.writers == 0 || !p.buf.is_empty()
-        }
-    }
-}
-
-impl Drop for PipeEnd {
-    fn drop(&mut self) {
-        let mut p = self.pipe.borrow_mut();
-        if self.write {
-            p.writers -= 1;
-        } else {
-            p.readers -= 1;
-        }
-    }
-}
-
 pub enum Node {
     Stdin,
     Stdout,
     Stderr,
     Dev(Dev),
     Pipe(PipeEnd),
+    Sock(Sock),
+    Event(Rc<RefCell<EventFd>>),
+    Timer(Rc<RefCell<TimerFd>>),
+    Epoll(Rc<RefCell<Epoll>>),
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -235,6 +183,10 @@ pub struct Vfs {
     pub cwd: String,
     fds: Vec<Option<Fd>>,
     rng: u64,
+    /// The virtual clock (shared by the whole guest; timers read it).
+    pub clock: Clock,
+    /// Listening Unix-socket names (shared by the whole guest).
+    pub sockets: Registry,
 }
 
 /// Normalize a guest path: absolute, no `.`/`..`/empty components.
@@ -270,12 +222,18 @@ pub enum WriteTo<'a> {
 
 impl Vfs {
     pub fn new(root: Option<PathBuf>) -> Self {
+        Self::with_clock(root, Rc::new(Cell::new(0)))
+    }
+
+    pub fn with_clock(root: Option<PathBuf>, clock: Clock) -> Self {
         let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false });
         Self {
             root,
             cwd: "/".into(),
             fds: vec![stdio(Node::Stdin, ""), stdio(Node::Stdout, ""), stdio(Node::Stderr, "")],
             rng: 0x2545_f491_4f6c_dd1d,
+            clock,
+            sockets: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -453,6 +411,10 @@ impl Vfs {
             Node::Stderr => Node::Stderr,
             Node::Dev(d) => Node::Dev(*d),
             Node::Pipe(e) => Node::Pipe(e.clone()),
+            Node::Sock(s) => Node::Sock(s.clone()),
+            Node::Event(e) => Node::Event(e.clone()),
+            Node::Timer(t) => Node::Timer(t.clone()),
+            Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
         };
@@ -462,7 +424,14 @@ impl Vfs {
     /// The descriptor table a `fork`ed child inherits.
     pub fn fork(&self) -> Result<Vfs, i64> {
         let fds = self.fds.iter().map(|f| f.as_ref().map(|f| Self::copy_fd(f, f.cloexec)).transpose()).collect::<Result<_, _>>()?;
-        Ok(Vfs { root: self.root.clone(), cwd: self.cwd.clone(), fds, rng: self.rng ^ 0x9e37_79b9 })
+        Ok(Vfs {
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            fds,
+            rng: self.rng ^ 0x9e37_79b9,
+            clock: self.clock.clone(),
+            sockets: self.sockets.clone(),
+        })
     }
 
     /// Close every descriptor marked close-on-exec (at `execve`).
@@ -474,37 +443,32 @@ impl Vfs {
         }
     }
 
+    /// What `fd`'s readiness depends on.
+    pub fn ready_of(&self, fd: i64) -> Result<Ready, i64> {
+        Ok(match &self.fd(fd)?.node {
+            Node::Pipe(e) => e.ready(),
+            Node::Sock(s) => s.ready(),
+            Node::Event(e) => Ready::Event(e.clone()),
+            Node::Timer(t) => Ready::Timer(t.clone()),
+            Node::Epoll(e) => Ready::Epoll(e.clone()),
+            Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::File(_) | Node::Dir(..) => Ready::Always,
+        })
+    }
+
     /// `poll` readiness of `fd` for `events` (POLLERR/POLLHUP/POLLNVAL are
     /// always reported). Files and devices are always ready.
     pub fn poll(&self, fd: i64, events: i16) -> i16 {
-        let Ok(f) = self.fd(fd) else { return POLLNVAL };
-        let r = match &f.node {
-            Node::Pipe(e) => {
-                let p = e.pipe.borrow();
-                if e.write {
-                    if p.readers == 0 {
-                        POLLERR
-                    } else if p.buf.len() < PIPE_CAP {
-                        POLLOUT
-                    } else {
-                        0
-                    }
-                } else {
-                    (if p.buf.is_empty() { 0 } else { POLLIN }) | (if p.writers == 0 { POLLHUP } else { 0 })
-                }
-            }
-            Node::Stdin => POLLIN, // at EOF
-            Node::Stdout | Node::Stderr => POLLOUT,
-            _ => POLLIN | POLLOUT,
-        };
-        r & (events | POLLERR | POLLHUP | POLLNVAL)
+        match self.ready_of(fd) {
+            Ok(r) => r.revents() & (events | POLLERR | POLLHUP | POLLNVAL),
+            Err(_) => POLLNVAL,
+        }
     }
 
-    /// The pipe a blocking call on `fd` waits for.
-    pub fn wait_on(&self, fd: i64) -> Option<PipeWait> {
-        match &self.fd(fd).ok()?.node {
-            Node::Pipe(e) => Some(PipeWait { pipe: e.pipe.clone(), write: e.write }),
-            _ => None,
+    /// The condition a blocked read (or write) on `fd` waits for.
+    pub fn wait_on(&self, fd: i64, write: bool) -> Option<Wait> {
+        match self.ready_of(fd).ok()? {
+            Ready::Always => None,
+            ready => Some(Wait { ready, events: if write { POLLOUT } else { POLLIN } }),
         }
     }
 
@@ -518,7 +482,7 @@ impl Vfs {
 
     /// Create a pipe; returns (read fd, write fd).
     pub fn pipe(&mut self, flags: u64) -> Result<(i64, i64), i64> {
-        let p = Rc::new(RefCell::new(Pipe::default()));
+        let p = crate::ipc::Pipe::new(false);
         let cloexec = flags & O_CLOEXEC != 0;
         let nb = flags & O_NONBLOCK;
         let r = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, false)), path: "pipe:".into(), flags: nb, cloexec }, 0)?;
@@ -549,11 +513,17 @@ impl Vfs {
     }
 
     pub fn read(&mut self, fd: i64, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_ext(fd, buf, false)
+    }
+
+    /// `read`, or `recv` with MSG_DONTWAIT when `dontwait` is set.
+    pub fn read_ext(&mut self, fd: i64, buf: &mut [u8], dontwait: bool) -> Result<usize, i64> {
         let rng = &mut self.rng;
         let f = usize::try_from(fd).ok().and_then(|i| self.fds.get_mut(i)).and_then(|f| f.as_mut()).ok_or(EBADF)?;
         if f.flags & O_ACCMODE == 1 {
             return Err(EBADF);
         }
+        let nb = dontwait || f.flags & O_NONBLOCK != 0;
         match &mut f.node {
             Node::Stdin => Ok(0), // no input attached yet: EOF
             Node::Stdout | Node::Stderr => Err(EBADF),
@@ -571,23 +541,11 @@ impl Vfs {
                 }
                 Ok(buf.len())
             }
-            Node::Pipe(e) => {
-                let mut p = e.pipe.borrow_mut();
-                if p.buf.is_empty() {
-                    return if p.writers == 0 || buf.is_empty() {
-                        Ok(0)
-                    } else if f.flags & O_NONBLOCK != 0 {
-                        Err(EAGAIN)
-                    } else {
-                        Err(EBLOCK)
-                    };
-                }
-                let n = buf.len().min(p.buf.len());
-                for (d, s) in buf.iter_mut().zip(p.buf.drain(..n)) {
-                    *d = s;
-                }
-                Ok(n)
-            }
+            Node::Pipe(e) => e.read(buf, nb),
+            Node::Sock(s) => s.read(buf, nb),
+            Node::Event(e) => e.borrow_mut().read(buf, nb),
+            Node::Timer(t) => t.borrow_mut().read(buf, nb),
+            Node::Epoll(_) => Err(EINVAL),
             Node::File(h) => h.read(buf).map_err(|e| io_errno(&e)),
             Node::Dir(..) => Err(EISDIR),
         }
@@ -615,28 +573,25 @@ impl Vfs {
     }
 
     pub fn write<'a>(&mut self, fd: i64, data: &'a [u8]) -> Result<WriteTo<'a>, i64> {
+        self.write_ext(fd, data, false)
+    }
+
+    /// `write`, or `send` with MSG_DONTWAIT when `dontwait` is set.
+    pub fn write_ext<'a>(&mut self, fd: i64, data: &'a [u8], dontwait: bool) -> Result<WriteTo<'a>, i64> {
         let f = self.fd_mut(fd)?;
         if f.flags & O_ACCMODE == 0 && matches!(f.node, Node::File(_) | Node::Dev(_)) {
             return Err(EBADF);
         }
+        let nb = dontwait || f.flags & O_NONBLOCK != 0;
+        let done = |r: Result<usize, i64>| r.map(|n| WriteTo::Done(n as i64));
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
-            Node::Stdin | Node::Dir(..) => Err(EBADF),
+            Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) => Err(EBADF),
             Node::Dev(_) => Ok(WriteTo::Done(data.len() as i64)),
             Node::Pipe(e) if !e.write => Err(EBADF),
-            Node::Pipe(e) => {
-                let mut p = e.pipe.borrow_mut();
-                if p.readers == 0 {
-                    return Err(EPIPE);
-                }
-                let space = PIPE_CAP - p.buf.len();
-                if space == 0 {
-                    return Err(if f.flags & O_NONBLOCK != 0 { EAGAIN } else { EBLOCK });
-                }
-                let n = space.min(data.len());
-                p.buf.extend(&data[..n]);
-                Ok(WriteTo::Done(n as i64))
-            }
+            Node::Pipe(e) => done(e.write(data, nb)),
+            Node::Sock(s) => done(s.write(data, nb)),
+            Node::Event(e) => done(e.borrow_mut().write(data, nb)),
             Node::File(h) => h.write(data).map(|n| WriteTo::Done(n as i64)).map_err(|e| io_errno(&e)),
         }
     }
@@ -745,6 +700,9 @@ impl Vfs {
         let f = self.fd(fd)?;
         match &f.node {
             Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0 }),
+            Node::Sock(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
+            // Anonymous inodes: no file type bits, as on Linux.
+            Node::Event(_) | Node::Timer(_) | Node::Epoll(_) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }
@@ -848,6 +806,92 @@ impl Vfs {
         }
         self.cwd = real;
         Ok(())
+    }
+
+    fn install_node(&mut self, node: Node, name: &str, flags: u64) -> Result<i64, i64> {
+        let cloexec = flags & O_CLOEXEC != 0;
+        self.install(Fd { node, path: name.into(), flags: O_RDWR | (flags & O_NONBLOCK), cloexec }, 0)
+    }
+
+    pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
+        const EFD_SEMAPHORE: u64 = 1;
+        self.install_node(Node::Event(EventFd::new(initial, flags & EFD_SEMAPHORE != 0)), "anon_inode:[eventfd]", flags)
+    }
+
+    pub fn timerfd(&mut self, realtime_offset: Option<u64>, flags: u64) -> Result<i64, i64> {
+        let t = TimerFd::new(&self.clock, realtime_offset);
+        self.install_node(Node::Timer(t), "anon_inode:[timerfd]", flags)
+    }
+
+    pub fn timer(&self, fd: i64) -> Result<Rc<RefCell<TimerFd>>, i64> {
+        match &self.fd(fd)?.node {
+            Node::Timer(t) => Ok(t.clone()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn epoll_create(&mut self, flags: u64) -> Result<i64, i64> {
+        self.install_node(Node::Epoll(Epoll::new()), "anon_inode:[eventpoll]", flags)
+    }
+
+    pub fn epoll(&self, fd: i64) -> Result<Rc<RefCell<Epoll>>, i64> {
+        match &self.fd(fd)?.node {
+            Node::Epoll(e) => Ok(e.clone()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// `socket(AF_UNIX, type, 0)`; `ty` carries SOCK_NONBLOCK/SOCK_CLOEXEC.
+    pub fn socket(&mut self, ty: u64) -> Result<i64, i64> {
+        let stype = Self::sock_type(ty)?;
+        self.install_node(Node::Sock(Sock::Fresh { stype, name: None }), "socket:", ty)
+    }
+
+    pub fn socketpair(&mut self, ty: u64) -> Result<(i64, i64), i64> {
+        let stype = Self::sock_type(ty)?;
+        let (a, b) = Sock::pair(stype, None, None);
+        let a = self.install_node(Node::Sock(a), "socket:", ty)?;
+        let b = self.install_node(Node::Sock(b), "socket:", ty)?;
+        Ok((a, b))
+    }
+
+    fn sock_type(ty: u64) -> Result<u32, i64> {
+        match (ty & 0xf) as u32 {
+            t @ (crate::ipc::SOCK_STREAM | crate::ipc::SOCK_DGRAM | crate::ipc::SOCK_SEQPACKET) => Ok(t),
+            _ => Err(ESOCKTNOSUPPORT),
+        }
+    }
+
+    pub fn sock(&mut self, fd: i64) -> Result<&mut Sock, i64> {
+        match &mut self.fd_mut(fd)?.node {
+            Node::Sock(s) => Ok(s),
+            _ => Err(ENOTSOCK),
+        }
+    }
+
+    /// `bind` to a name: "/guest/path" or "".
+    pub fn bind(&mut self, fd: i64, name: &str) -> Result<(), i64> {
+        let taken = self.sockets.borrow().get(name).is_some_and(|w| w.strong_count() > 0);
+        if taken || (name.starts_with('/') && self.stat_path(name).is_ok()) {
+            return Err(EADDRINUSE);
+        }
+        match self.sock(fd)? {
+            Sock::Fresh { name: n @ None, .. } => {
+                *n = Some(name.to_string());
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn accept(&mut self, fd: i64, flags: u64) -> Result<(i64, Option<String>), i64> {
+        let nb = self.fd(fd)?.flags & O_NONBLOCK != 0;
+        let s = self.sock(fd)?.accept(nb)?;
+        let peer = match &s {
+            Sock::Connected { peer, .. } => peer.clone(),
+            _ => None,
+        };
+        Ok((self.install_node(Node::Sock(s), "socket:", flags)?, peer))
     }
 
     /// Read a whole guest file (used to load the dynamic linker).

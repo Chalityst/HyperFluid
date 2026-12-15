@@ -82,6 +82,7 @@ fn shell_pipelines_signals_fork_and_exec() {
         ("trap 'echo bye' EXIT; echo working", "working\nbye\n"),
         ("sh -c 'kill -TERM $$'; echo $?", "Terminated\n143\n"), // ash reports the signal
         ("sleep 1 & wait; echo waited $?", "waited 0\n"),
+        ("sleep 3600; echo slept", "slept\n"), // virtual time: no real hour
     ];
     for (script, want) in cases {
         let (r, out) = busybox(&root, &["sh", "-c", script]);

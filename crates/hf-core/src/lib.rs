@@ -13,6 +13,7 @@ pub mod asm;
 pub mod bits;
 pub mod decode;
 pub mod elf;
+pub mod ipc;
 pub mod linux;
 pub mod machine;
 pub mod memory;
