@@ -1,6 +1,7 @@
 //! ELF64 loader for AArch64 executables (static `ET_EXEC` and static-PIE `ET_DYN`).
 
 use crate::machine::Machine;
+use crate::memory::{PROT_R, PROT_W, PROT_X};
 
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
@@ -43,6 +44,8 @@ pub fn is_elf(data: &[u8]) -> bool {
 
 struct Seg {
     p_type: u32,
+    /// PF_X = 1, PF_W = 2, PF_R = 4.
+    flags: u32,
     off: u64,
     vaddr: u64,
     filesz: u64,
@@ -83,6 +86,7 @@ fn parse(data: &[u8]) -> Result<Parsed, String> {
             let h = (phoff + k * phent) as usize;
             Ok(Seg {
                 p_type: u32_at(data, h)?,
+                flags: u32_at(data, h + 4)?,
                 off: u64_at(data, h + 8)?,
                 vaddr: u64_at(data, h + 16)?,
                 filesz: u64_at(data, h + 32)?,
@@ -108,11 +112,36 @@ pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
     load_at(m, data, PIE_BIAS)
 }
 
-/// Copy the `PT_LOAD` segments of `data` into `m`'s memory. `ET_DYN` images
-/// are shifted by `dyn_bias`; `ET_EXEC` images load at their own addresses.
+/// Map the `PT_LOAD` segments of `data` into `m`'s address space, with
+/// their permissions, and copy them in. `ET_DYN` images are shifted by
+/// `dyn_bias`; `ET_EXEC` images load at their own addresses.
 pub fn load_at(m: &mut Machine, data: &[u8], dyn_bias: u64) -> Result<LoadedElf, String> {
     let p = parse(data)?;
     let bias = if p.dynamic { dyn_bias } else { 0 };
+    // Pages and their permissions (segments may share a page: union them).
+    let mut pages: std::collections::BTreeMap<u64, u8> = Default::default();
+    for s in p.segs.iter().filter(|s| s.p_type == PT_LOAD && s.memsz > 0) {
+        let prot = (if s.flags & 4 != 0 { PROT_R } else { 0 }) | (if s.flags & 2 != 0 { PROT_W } else { 0 }) | (if s.flags & 1 != 0 { PROT_X } else { 0 });
+        let (lo, hi) = ((s.vaddr + bias) >> 12, (s.vaddr + bias + s.memsz).div_ceil(4096));
+        if hi - lo > 1 << 20 {
+            return Err("segment larger than 4 GiB".into());
+        }
+        for pg in lo..hi {
+            *pages.entry(pg).or_default() |= prot;
+        }
+    }
+    let mut it = pages.into_iter().peekable();
+    while let Some((first, prot)) = it.next() {
+        let mut last = first;
+        while let Some(&(n, pr)) = it.peek() {
+            if n != last + 1 || pr != prot {
+                break;
+            }
+            last = n;
+            it.next();
+        }
+        m.mem.map_anon(first << 12, (last - first + 1) << 12, prot);
+    }
     let mut phdr = None;
     let mut interp = None;
     let mut start = u64::MAX;
@@ -133,11 +162,7 @@ pub fn load_at(m: &mut Machine, data: &[u8], dyn_bias: u64) -> Result<LoadedElf,
                     .get(s.off as usize..(s.off + s.filesz) as usize)
                     .ok_or("segment extends past end of file")?;
                 let addr = s.vaddr + bias;
-                let oob = |a: u64| format!("segment does not fit in guest RAM (at {a:#x})");
-                m.load(addr, src).map_err(oob)?;
-                if s.memsz > s.filesz {
-                    m.load(addr + s.filesz, &vec![0; (s.memsz - s.filesz) as usize]).map_err(oob)?;
-                }
+                m.load(addr, src).map_err(|a| format!("segment could not be loaded (at {a:#x})"))?;
                 if phdr.is_none() && (s.off..s.off + s.filesz).contains(&p.phoff) {
                     phdr = Some(addr + (p.phoff - s.off));
                 }

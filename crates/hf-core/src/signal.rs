@@ -201,7 +201,7 @@ pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &S
 /// the signal mask to reinstate.
 pub fn pop_frame(m: &mut Machine) -> Result<u64, u64> {
     let frame = m.cpu.sp();
-    let b = m.mem.slice(frame, FRAME)?.to_vec();
+    let b = m.mem.read_bytes(frame, FRAME)?;
     let w = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let cpu = &mut m.cpu;
     for i in 0..31 {

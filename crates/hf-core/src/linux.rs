@@ -33,14 +33,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::elf::{self, LoadedElf};
 use crate::machine::{Cpu, Exit, Fault, Machine};
-use crate::memory::Memory;
+use crate::memory::{Memory, PROT_R, PROT_W};
 use crate::signal::*;
 use crate::ipc::{Clock, Wait};
 use crate::vfs::{errno::*, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
 pub const RAM_BASE: u64 = 0x1_0000;
-pub const DEFAULT_RAM: usize = 256 << 20;
+/// End of the user address space (48-bit virtual addresses, as on Linux).
+pub const ADDR_TOP: u64 = 1 << 48;
+/// The RAM size the guest is told about (`sysinfo`). Memory itself is only
+/// limited by the host: pages exist once they are written.
+pub const DEFAULT_RAM: usize = 4 << 30;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// Space reserved for `brk` growth.
 pub const BRK_MAX: u64 = 64 << 20;
@@ -386,6 +390,17 @@ pub struct Process {
     retired_other: u64,
     /// Print every syscall to stderr.
     pub trace: bool,
+    /// RAM size reported to the guest.
+    ram: u64,
+}
+
+/// The signal return trampoline (`mov x8, #139; svc #0`: rt_sigreturn),
+/// in a read/execute page just below the stack. Linux provides it in the
+/// vDSO; bionic on arm64 relies on it instead of passing `SA_RESTORER`.
+const SIGTRAMP_CODE: [u32; 2] = [0xd280_1168, 0xd400_0001];
+
+fn sigtramp_addr(m: &Machine) -> u64 {
+    (m.mem.base() + m.mem.len() as u64).saturating_sub(STACK_SIZE + PAGE) & !(PAGE - 1)
 }
 
 fn page_up(v: u64) -> u64 {
@@ -393,9 +408,14 @@ fn page_up(v: u64) -> u64 {
 }
 
 impl Process {
-    fn with_layout(m: Machine, image_end: u64, root: Option<PathBuf>) -> Self {
-        let top = m.mem.base() + m.mem.len() as u64;
+    fn with_layout(mut m: Machine, image_end: u64, root: Option<PathBuf>, ram: u64) -> Self {
         let brk_start = page_up(image_end);
+        let tramp = sigtramp_addr(&m);
+        if tramp >= brk_start + BRK_MAX {
+            m.mem.map_anon(tramp, PAGE, crate::memory::PROT_R | crate::memory::PROT_X);
+            let code: Vec<u8> = SIGTRAMP_CODE.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = m.load(tramp, &code);
+        }
         let cpu = m.cpu.clone();
         let vfs = Vfs::new(root);
         let clock = vfs.clock.clone(); // one clock for the scheduler and every timer
@@ -408,7 +428,7 @@ impl Process {
             ppid: 1,
             brk_start,
             brk: brk_start,
-            mmap_top: top.saturating_sub(STACK_SIZE).max(brk_start) & !(PAGE - 1),
+            mmap_top: tramp.max(brk_start),
             mmap_floor: brk_start + BRK_MAX,
             mmap_holes: BTreeMap::new(),
             exe: String::new(),
@@ -425,6 +445,7 @@ impl Process {
             halt: None,
             retired_other: 0,
             trace: false,
+            ram,
         }
     }
 
@@ -435,8 +456,6 @@ impl Process {
 
     /// Exchange the running process with parked process `k`.
     fn swap_proc(&mut self, k: usize) {
-        // Shared memory: publish the outgoing process's writes...
-        self.m.sync_shared();
         let p = &mut self.procs[k];
         std::mem::swap(&mut self.pid, &mut p.pid);
         std::mem::swap(&mut self.ppid, &mut p.ppid);
@@ -455,8 +474,7 @@ impl Process {
         std::mem::swap(&mut self.sigpend, &mut p.sigpend);
         std::mem::swap(&mut self.alarm, &mut p.alarm);
         std::mem::swap(&mut self.ended, &mut p.ended);
-        // ...and show the incoming one everything that changed meanwhile.
-        self.m.sync_shared();
+        self.m.switched_in();
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
     }
@@ -464,7 +482,8 @@ impl Process {
     /// Wrap a machine that already has code loaded (raw images, tests).
     /// The heap starts right after `image_end`; SP is left as the caller set it.
     pub fn from_machine(m: Machine, image_end: u64) -> Self {
-        Self::with_layout(m, image_end, None)
+        let ram = m.mem.len() as u64;
+        Self::with_layout(m, image_end, None, ram)
     }
 
     /// Load an AArch64 ELF executable and build its initial stack.
@@ -473,12 +492,10 @@ impl Process {
     /// linked program's interpreter (e.g. `/system/bin/linker64`) is loaded
     /// from it; the interpreter then loads shared libraries itself.
     pub fn from_elf(data: &[u8], args: &[&str], env: &[&str], ram: usize, root: Option<PathBuf>) -> Result<Self, String> {
-        let mut m = Machine::new(Memory::new(RAM_BASE, ram));
+        let mut m = Machine::new(Memory::empty(RAM_BASE, (ADDR_TOP - RAM_BASE) as usize));
         let e = elf::load(&mut m, data)?;
-        if e.end + BRK_MAX + STACK_SIZE > RAM_BASE + ram as u64 {
-            return Err("not enough guest RAM for image, heap and stack".into());
-        }
-        let mut p = Self::with_layout(m, e.end, root);
+        m.mem.map_anon(ADDR_TOP - STACK_SIZE, STACK_SIZE, PROT_R | PROT_W);
+        let mut p = Self::with_layout(m, e.end, root, ram as u64);
         p.exe = args.first().map_or("/proc/self/exe".into(), |a| crate::vfs::normalize("/", a));
         let mut entry = e.entry;
         let mut interp_base = 0;
@@ -560,10 +577,6 @@ impl Process {
         self.rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn zero(&mut self, addr: u64, len: u64) -> Result<(), u64> {
-        self.m.zero(addr, len)
-    }
-
     /// Address space for a new mapping: the highest hole that fits, else
     /// below everything mapped so far.
     fn alloc_mmap(&mut self, len: u64) -> Option<u64> {
@@ -632,13 +645,19 @@ impl Process {
         if len == 0 {
             return Ok(Vec::new());
         }
-        self.m.mem.slice(addr, len as usize).map(|s| s.to_vec()).map_err(|_| EFAULT)
+        self.m.mem.read_bytes(addr, len as usize).map_err(|_| EFAULT)
     }
 
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
         if data.is_empty() {
             return Ok(());
         }
+        self.m.mem.write_bytes(addr, data).map_err(|_| EFAULT)
+    }
+
+    /// Store into guest memory whatever its permissions, as the kernel does
+    /// when it fills read-only buffers (file mappings, binder deliveries).
+    fn poke_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
         self.m.load(addr, data).map_err(|_| EFAULT)
     }
 
@@ -909,8 +928,7 @@ impl Process {
         }
         // Free its memory and close its files (pipe readers then see EOF).
         self.retired_other += self.m.retired;
-        self.m.sync_shared(); // its last writes to shared memory
-        self.m = Machine::new(Memory::new(RAM_BASE, 0));
+        self.m = Machine::new(Memory::empty(RAM_BASE, 0));
         self.vfs = Vfs::with_clock(None, self.clock.clone());
         // Orphans: nobody will wait for them, so reap them right away.
         let me = self.pid;
@@ -1095,6 +1113,9 @@ impl Process {
             // No room for the frame: the kernel kills the process.
             return self.exit_process(Term::Sig(SIGSEGV as i32));
         }
+        if act.flags & SA_RESTORER == 0 {
+            self.m.cpu.x[30] = sigtramp_addr(&self.m);
+        }
         let th = &mut self.threads[self.cur];
         let own = if act.flags & SA_NODEFER == 0 { bit(sig) } else { 0 };
         th.mask = (th.mask | act.mask | own) & !UNBLOCKABLE;
@@ -1132,15 +1153,7 @@ impl Process {
         let n = self.m.cpu.x[8];
         let a: [u64; 6] = std::array::from_fn(|i| self.m.cpu.x[i]);
         let tid = self.tid();
-        // A read/write/truncate of shared memory that is also mapped here.
-        let shm = self.m.mem.has_shared() && self.vfs.is_shm(a[0] as i64);
-        if shm {
-            self.m.sync_shared();
-        }
         let flow = self.dispatch(n, a, out);
-        if shm {
-            self.m.sync_shared();
-        }
         if self.trace {
             let r = match &flow {
                 Flow::Ret(r) | Flow::Yield(r) => r.to_string(),
@@ -1177,7 +1190,7 @@ impl Process {
 
     fn dispatch(&mut self, n: u64, a: [u64; 6], out: &mut dyn Write) -> Flow {
         let r = |v: Result<i64, i64>| Flow::Ret(v.unwrap_or_else(|e| -e));
-        let fd = a[0] as i64;
+        let fd = a[0] as i32 as i64; // descriptors are C ints (AT_FDCWD may come zero-extended)
         match n {
             nr::EXIT_GROUP => self.exit_process(Term::Code(a[0] as i32)),
             nr::EXIT => {
@@ -1273,7 +1286,8 @@ impl Process {
             })()),
             nr::OPENAT => r((|| {
                 let path = self.read_cstr(a[1])?;
-                self.vfs.open(a[0] as i64, &path, a[2])
+                let g = self.exe_path(self.vfs.resolve(fd, &path)?);
+                self.vfs.open(AT_FDCWD, &g, a[2])
             })()),
             nr::CLOSE => r(self.vfs.close(fd).map(|_| 0)),
             nr::LSEEK => r(self.vfs.lseek(fd, a[1] as i64, a[2]).map(|p| p as i64)),
@@ -1323,17 +1337,17 @@ impl Process {
                 } else {
                     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
                     let g = self.vfs.resolve(fd, &path)?;
-                    if a[3] & AT_SYMLINK_NOFOLLOW != 0 {
+                    if a[3] & AT_SYMLINK_NOFOLLOW != 0 && self.proc_link(&g).is_none() {
                         self.vfs.lstat_path(&g)?
                     } else {
-                        self.vfs.stat_path(&g)?
+                        self.vfs.stat_path(&self.exe_path(g))?
                     }
                 };
                 self.write_bytes(a[2], &st.to_bytes()).map(|_| 0)
             })()),
             nr::FACCESSAT | nr::FACCESSAT2 => r((|| {
                 let path = self.read_cstr(a[1])?;
-                let g = self.vfs.resolve(fd, &path)?;
+                let g = self.exe_path(self.vfs.resolve(fd, &path)?);
                 self.vfs.stat_path(&g).map(|_| 0)
             })()),
             nr::READLINKAT => r((|| {
@@ -1494,7 +1508,20 @@ impl Process {
                 _ => 0,
             }),
             nr::SET_ROBUST_LIST => Flow::Ret(0),
-            nr::MPROTECT | nr::MADVISE => Flow::Ret(0),
+            nr::MPROTECT => {
+                let (addr, len) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]));
+                if addr % PAGE != 0 {
+                    return Flow::Ret(-EINVAL);
+                }
+                Flow::Ret(if self.m.mem.protect(addr, len, (a[2] & 7) as u8) { 0 } else { -ENOMEM })
+            }
+            nr::MADVISE => {
+                const MADV_DONTNEED: u64 = 4;
+                if a[2] == MADV_DONTNEED {
+                    self.m.mem.discard(a[0] & crate::memory::TAG_MASK & !(PAGE - 1), page_up(a[1]));
+                }
+                Flow::Ret(0)
+            }
             nr::SCHED_YIELD => Flow::Yield(0),
             nr::NANOSLEEP => self.sleep(1, false, a[0]),
             nr::CLOCK_NANOSLEEP => self.sleep(a[0], a[1] & 1 != 0, a[2]), // TIMER_ABSTIME
@@ -1724,7 +1751,7 @@ impl Process {
             nr::SYSINFO => r({
                 let mut b = vec![0u8; 112];
                 b[0..8].copy_from_slice(&(self.clock.get() / 1_000_000_000).to_le_bytes()); // uptime
-                b[32..40].copy_from_slice(&(self.m.mem.len() as u64).to_le_bytes()); // totalram
+                b[32..40].copy_from_slice(&self.ram.to_le_bytes()); // totalram
                 b[40..48].copy_from_slice(&((self.mmap_top - self.mmap_floor) / 2).to_le_bytes()); // freeram
                 b[80..82].copy_from_slice(&(self.live_threads() as u16).to_le_bytes()); // procs
                 b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
@@ -1761,8 +1788,15 @@ impl Process {
             nr::BRK => {
                 let want = a[0];
                 if want >= self.brk_start && want <= self.brk_start + BRK_MAX {
-                    if want > self.brk && self.zero(self.brk, want - self.brk).is_err() {
-                        return Flow::Ret(self.brk as i64);
+                    let (old_end, new_end) = (page_up(self.brk), page_up(want));
+                    if new_end > old_end {
+                        self.m.mem.map_anon(old_end, new_end - old_end, PROT_R | PROT_W);
+                    } else if new_end < old_end {
+                        self.m.mem.unmap(new_end, old_end - new_end);
+                    }
+                    if want < self.brk && want < new_end {
+                        // Memory given back reads as zero when it returns.
+                        let _ = self.poke_bytes(want, &vec![0; (new_end - want) as usize]);
                     }
                     self.brk = want;
                 }
@@ -1770,8 +1804,12 @@ impl Process {
             }
             nr::MMAP => r(self.mmap(a)),
             nr::MUNMAP => {
-                self.m.mem.unmap_shared(a[0] & !(PAGE - 1), page_up(a[1]));
-                self.free_mmap(a[0] & !(PAGE - 1), page_up(a[1]));
+                let (addr, len) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]));
+                if addr % PAGE != 0 || len == 0 {
+                    return Flow::Ret(-EINVAL);
+                }
+                self.m.mem.unmap(addr, len);
+                self.free_mmap(addr, len);
                 Flow::Ret(0)
             }
             nr::STATX | nr::RSEQ | nr::MEMBARRIER => Flow::Ret(-ENOSYS),
@@ -1782,7 +1820,8 @@ impl Process {
     fn mmap(&mut self, a: [u64; 6]) -> Result<i64, i64> {
         const MAP_FIXED: u64 = 0x10;
         const MAP_ANONYMOUS: u64 = 0x20;
-        let (addr, len, flags, fd, off) = (a[0], page_up(a[1]), a[3], a[4] as i64, a[5]);
+        let (addr, len, flags, fd, off) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]), a[3], a[4] as i64, a[5]);
+        let prot = (a[2] & 7) as u8;
         if len == 0 || off % PAGE != 0 {
             return Err(EINVAL);
         }
@@ -1799,19 +1838,16 @@ impl Process {
             // The binder receive area: the driver copies transactions in.
             let b = self.vfs.binder(fd)?;
             b.ctx.set_buffer(b.proc, at, len)?;
-            self.m.mem.unmap_shared(at, len);
-            self.zero(at, len).map_err(|_| ENOMEM)?;
+            self.m.mem.map_anon(at, len, prot);
             return Ok(at as i64);
         }
         let shared = matches!(flags & 0xf, 1 | 3); // MAP_SHARED, MAP_SHARED_VALIDATE
-        self.m.mem.unmap_shared(at, len);
-        self.zero(at, len).map_err(|_| ENOMEM)?;
         if flags & MAP_ANONYMOUS != 0 && shared {
             // Shared with children forked later.
-            self.m.mem.map_shared(at, len, crate::memory::Shm::new(len as usize, ""), 0);
-            self.m.sync_shared();
+            self.m.mem.map_shared(at, len, prot, crate::memory::Shm::new(len as usize, ""), 0);
             return Ok(at as i64);
         }
+        self.m.mem.map_anon(at, len, prot);
         if flags & MAP_ANONYMOUS == 0 && self.vfs.is_shm(fd) {
             let obj = self.vfs.shm(fd)?;
             let ashmem = self.vfs.fd(fd)?.path == "/dev/ashmem";
@@ -1826,13 +1862,12 @@ impl Process {
                 }
             }
             if shared {
-                self.m.mem.map_shared(at, len, obj, off);
-                self.m.sync_shared();
+                self.m.mem.map_shared(at, len, prot, obj, off);
             } else {
                 // Private: a snapshot.
                 let mut buf = vec![0; len as usize];
                 let k = obj.borrow().read_at(off as usize, &mut buf);
-                self.write_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
+                self.poke_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
             }
             return Ok(at as i64);
         }
@@ -1845,7 +1880,7 @@ impl Process {
             }
             let mut buf = vec![0; len as usize];
             let k = self.vfs.pread(fd, &mut buf, off)?;
-            self.write_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
+            self.poke_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
         }
         Ok(at as i64)
     }
@@ -1915,7 +1950,7 @@ impl Process {
                         let n = self.vfs.adopt(f, true)? as u32; // received descriptors are close-on-exec
                         bytes[pos..pos + 4].copy_from_slice(&n.to_le_bytes());
                     }
-                    self.write_bytes(addr, &bytes)?;
+                    self.poke_bytes(addr, &bytes)?; // the receive area is read-only to the guest
                 }
                 out.extend(&item.head);
                 if item.txn {
@@ -1937,6 +1972,15 @@ impl Process {
             Ok(Some(flow)) => flow,
             Ok(None) => Flow::Ret(0),
             Err(e) => Flow::Ret(-e),
+        }
+    }
+
+    /// `/proc/self/exe` (and by pid) stands for the running program: the
+    /// program's own path, for stat, access and open. Other paths unchanged.
+    fn exe_path(&self, g: String) -> String {
+        match self.proc_link(&g) {
+            Some(Ok(t)) if g.ends_with("/exe") => t,
+            _ => g,
         }
     }
 
@@ -2004,30 +2048,41 @@ impl Process {
         if old % PAGE != 0 || new_size == 0 || (flags & FIXED != 0 && flags & MAYMOVE == 0) {
             return Err(EINVAL);
         }
+        if !self.m.mem.is_mapped(old, old_size) {
+            return Err(EFAULT);
+        }
         if flags & FIXED == 0 && new_size <= old_size {
-            self.m.mem.unmap_shared(old + new_size, old_size - new_size);
-            self.free_mmap(old + new_size, old_size - new_size);
+            if new_size < old_size {
+                self.m.mem.unmap(old + new_size, old_size - new_size);
+                self.free_mmap(old + new_size, old_size - new_size);
+            }
             return Ok(old as i64);
         }
         if flags & MAYMOVE == 0 {
             return Err(ENOMEM); // (growing in place is not supported)
         }
-        let keep = self.read_bytes(old, old_size.min(new_size))?;
-        self.m.mem.unmap_shared(old, old_size);
-        self.free_mmap(old, old_size);
         let to = if flags & FIXED != 0 {
             let to = a[4] & crate::memory::TAG_MASK;
             if !to.is_multiple_of(PAGE) {
                 return Err(EINVAL);
             }
-            self.m.mem.unmap_shared(to, new_size);
+            self.m.mem.unmap(to, new_size);
             self.take_fixed(to, new_size);
             to
         } else {
             self.alloc_mmap(new_size).ok_or(ENOMEM)?
         };
-        self.zero(to, new_size).map_err(|_| ENOMEM)?;
-        self.write_bytes(to, &keep)?;
+        // Move the pages themselves (no copying), then trim or extend.
+        let prot = self.m.mem.prot_at(old + old_size - 1).unwrap_or(0);
+        let keep = old_size.min(new_size);
+        self.m.mem.remap(old, keep, to);
+        if old_size > keep {
+            self.m.mem.unmap(old + keep, old_size - keep);
+        }
+        self.free_mmap(old, old_size);
+        if new_size > keep {
+            self.m.mem.map_anon(to + keep, new_size - keep, prot);
+        }
         Ok(to as i64)
     }
 
@@ -2193,7 +2248,6 @@ impl Process {
         };
         let pid = self.next_tid;
         self.next_tid += 1;
-        self.m.sync_shared();
         let mut m = self.m.fork();
         m.cpu.x[0] = 0;
         m.cpu.excl = None;
@@ -2712,7 +2766,7 @@ impl Process {
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         let env: Vec<&str> = envp.iter().map(String::as_str).collect();
         let root = self.vfs.root().map(|r| r.to_path_buf());
-        let new = Process::from_elf(&data, &args, &env, self.m.mem.len(), root).map_err(|msg| {
+        let new = Process::from_elf(&data, &args, &env, self.ram as usize, root).map_err(|msg| {
             if self.trace {
                 eprintln!("[strace {}] execve {gpath}: {msg}", self.tid());
             }
@@ -2720,7 +2774,6 @@ impl Process {
         })?;
         // Point of no return: replace the address space and all threads.
         self.retired_other += self.m.retired;
-        self.m.sync_shared();
         self.m = new.m;
         let mut thread = Thread::new(self.pid, self.m.cpu.clone(), 0, self.cur_mask());
         thread.pending = self.threads[self.cur].pending;

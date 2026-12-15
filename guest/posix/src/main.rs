@@ -1075,6 +1075,39 @@ fn main(args: &[&str]) -> i32 {
     let moved = sys(216, [big as u64, 4096, 4096, 3, dest as u64, 0]); // MAYMOVE | FIXED
     check("mremap(MREMAP_FIXED) moves it to the given address", moved == dest && unsafe { *(dest as *const u8) } == 0x5a);
 
+    // ---------------- memory protection and copy-on-write
+    // (the SIGSEGV handler from the signals section skips faulting accesses)
+    let p = mmap(8192, PROT_RW, MAP_PRIVATE | MAP_ANON, -1) as u64;
+    unsafe { *(p as *mut u64) = 11 };
+    check("mprotect(PROT_READ)", sys(226, [p, 4096, 1, 0, 0, 0]) == 0);
+    SEGV_ADDR.store(0, Relaxed);
+    unsafe { asm!("str {v}, [{p}]", v = in(reg) 22u64, p = in(reg) p) };
+    check("a store to a read-only page faults, leaving it unchanged", SEGV_ADDR.load(Relaxed) == p && unsafe { *(p as *const u64) } == 11);
+    SEGV_ADDR.store(0, Relaxed);
+    unsafe { asm!("str {v}, [{p}]", v = in(reg) 33u64, p = in(reg) p + 4096) };
+    check("the next page (not protected) is still writable", SEGV_ADDR.load(Relaxed) == 0 && unsafe { *((p + 4096) as *const u64) } == 33);
+    check("mprotect(PROT_NONE)", sys(226, [p, 4096, 0, 0, 0, 0]) == 0);
+    let v: u64;
+    unsafe { asm!("ldr x0, [{p}]", p = in(reg) p, inout("x0") 5u64 => v) };
+    check("a load from a PROT_NONE page faults", SEGV_ADDR.load(Relaxed) == p && v == 5);
+    check("mprotect back to read/write keeps the data", sys(226, [p, 4096, 3, 0, 0, 0]) == 0 && unsafe { *(p as *const u64) } == 11);
+    check("mprotect of unmapped memory: ENOMEM", sys(226, [0x10_0000, 4096, 1, 0, 0, 0]) == -12);
+    check("madvise(MADV_DONTNEED) zeroes private memory", sys(233, [p, 8192, 4, 0, 0, 0]) == 0 && unsafe { *(p as *const u64) } == 0);
+    unsafe { *(p as *mut u64) = 44 };
+    let child = fork();
+    if child == 0 {
+        unsafe { *(p as *mut u64) = 55 };
+        exit_now(if unsafe { *(p as *const u64) } == 55 { 0 } else { 1 });
+    }
+    let (_, st) = wait(child, 0);
+    check("fork: the child's writes stay in the child (copy-on-write)", st == 0 && unsafe { *(p as *const u64) } == 44);
+    sys(215, [p, 8192, 0, 0, 0, 0]); // munmap
+    SEGV_ADDR.store(0, Relaxed);
+    unsafe { asm!("ldr x0, [{p}]", p = in(reg) p, inout("x0") 5u64 => _) };
+    check("munmap'd memory faults", SEGV_ADDR.load(Relaxed) == p);
+    let huge = mmap(64 << 30, 0, MAP_PRIVATE | MAP_ANON | 0x4000, -1); // PROT_NONE, MAP_NORESERVE
+    check("a 64 GiB PROT_NONE reservation succeeds (pages exist only once used)", huge > 0 && sys(215, [huge as u64, 64 << 30, 0, 0, 0, 0]) == 0);
+
     // ---------------- shared memory
     let page = mmap(4096, PROT_RW, MAP_SHARED | MAP_ANON, -1);
     let flag = at32(page);

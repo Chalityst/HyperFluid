@@ -8,8 +8,9 @@ A high-performance Android emulator written from scratch in Rust.
 > BusyBox shell runs pipelines like `seq 1 2000 | sort -rn | head -1` through
 > musl's own dynamic linker. **Real Android 14 binaries run**: `toybox` and
 > the `mksh` shell from Google's AOSP ARM64 image, through Android's own
-> dynamic linker (`linker64`), bionic and the Scudo allocator. It does not
-> boot Android yet.
+> dynamic linker (`linker64`), bionic and the Scudo allocator, including
+> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. It does not boot
+> Android yet.
 
 ## Why from scratch
 
@@ -18,7 +19,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done, incl. CRC32 and PMULL; half precision and the AES/SHA crypto instructions to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED) and the Binder driver work; internet sockets and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver is done)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -45,10 +46,15 @@ guest/
 
 Key design choices in `hf-core`:
 
-- Each instruction is decoded **once** into a compact `Op` enum and kept in a
-  per-4 KiB-page cache. The hot loop never parses instruction bits again.
-- Stores invalidate cached decodes for the bytes they touch, so
-  self-modifying and JIT-generated guest code stays correct.
+- Each instruction is decoded **once** into a compact `Op` enum, cached in
+  the guest page it came from. The hot loop never parses instruction bits
+  again.
+- Guest memory is **paged**, like a kernel's: a sparse 48-bit address space
+  of mappings with permissions, pages allocated on first write, a software
+  TLB in front, copy-on-write `fork`, and `MAP_SHARED` pages that are the very
+  same pages in every process.
+- Stores that reach a page holding decoded instructions invalidate the bytes
+  they touch, so self-modifying and JIT-generated guest code stays correct.
 - The CPU core knows nothing about operating systems. `SVC` returns control to
   a pluggable OS layer (`linux.rs` today).
 - Guest runs are deterministic: the random seed and the virtual counter
@@ -102,10 +108,10 @@ cargo build --release
 HF_ANDROID_ROOT=/path/to/android-root cargo test --release --test android
 ```
 
-Android's allocator reserves about 8 GiB of address space at startup, so these
-runs use `--mem 12288` (12 GiB of guest RAM; only touched pages are committed,
-so a run takes about 0.25 s). Until guest memory is paged, a forked Android
-process would need another 12 GiB, so Android pipelines don't work yet.
+The test also runs shell scripts with pipelines, command substitution and
+`getprop`. Android's allocator reserves about 8 GiB of address space at
+startup; with paged memory that costs nothing, and a program starts in about
+0.25 s.
 
 ## Supported AArch64 subset
 
@@ -157,21 +163,24 @@ saturating shifts by register; MMU and exception levels.
   (`/proc/self/exe` and real symlinks), `symlinkat`, `linkat`, `pipe2`,
   `ppoll`/`pselect6` (pipes block; files are always ready). Permissions are
   not modeled yet.
-- **Memory:** `brk`, anonymous and file-backed `mmap` (regular files are
-  copied in; `MAP_SHARED` writes to them are not written back yet), `munmap`
-  (freed space is reused: holes are merged and handed out again), `mremap`
-  (shrink, move, grow, `MREMAP_FIXED`), `mprotect`/`madvise` (no-ops: there is
-  no MMU yet). Top Byte Ignore as on Linux: data addresses' top byte is a tag
-  (Android tags heap pointers). New mappings only clear pages that were ever
-  written, so a multi-GiB `PROT_NONE` reservation costs nothing.
+- **Memory:** a 48-bit address space of mappings. `brk`, anonymous and
+  file-backed `mmap` (regular files are copied in; `MAP_SHARED` writes to them
+  are not written back yet), `munmap` (freed space is reused: holes are merged
+  and handed out again), `mremap` (shrink, grow or move, moving the pages
+  themselves; `MREMAP_FIXED`), `mprotect` (enforced: a store to a read-only
+  page, a load from a `PROT_NONE` one or a jump into non-executable memory is
+  a `SIGSEGV`), `madvise(MADV_DONTNEED)`. ELF segments are mapped with their
+  own permissions. Pages exist only once written, so a multi-GiB `PROT_NONE`
+  reservation costs nothing; `fork` shares pages copy-on-write. Top Byte
+  Ignore as on Linux: data addresses' top byte is a tag (Android tags heap
+  pointers). A signal-return trampoline page stands in for the vDSO's.
 - **Shared memory:** `MAP_SHARED | MAP_ANONYMOUS` (shared with children),
   `memfd_create` (read/write/`pread`/`ftruncate`, seals via `F_ADD_SEALS`), and
   Android's `/dev/ashmem` (`ASHMEM_SET_NAME`/`SET_SIZE`/pinning ioctls), all
   mappable `MAP_SHARED` in any process the descriptor reaches, by `fork` or by
-  `SCM_RIGHTS`. Each process keeps its own flat RAM; since only one runs at a
-  time, shared pages are synced when the running process changes, copying only
-  pages that changed (per-page generation numbers). Futexes in shared memory
-  wake waiters in other processes, and atomics hold up across process switches.
+  `SCM_RIGHTS`. Every mapping of an object uses the object's own pages, so
+  writes are seen at once by every process. Futexes in shared memory wake
+  waiters in other processes, and atomics hold up across process switches.
 - **Threads:** `clone` with `CLONE_VM` (TLS, set/clear child tid), `futex`
   (wait, wake, bitset, requeue), `sched_yield`, `exit` vs `exit_group`.
   Threads run one at a time, switching every 20,000 instructions or when
@@ -261,7 +270,7 @@ hf run --root /path/to/alpine-root /bin/sh -- -c 'ls /bin | wc -l; echo hi | tr 
 Run Android's toybox (after `./guest/fetch-android.sh`):
 
 ```sh
-hf run --mem 12288 --root /path/to/android-root /system/bin/toybox -- ls /system
+hf run --root /path/to/android-root /system/bin/sh -- -c 'ls /system/bin | wc -l'
 ```
 
 Look inside Android images: `hf image` reads GPT disks, dynamic partitions
@@ -290,7 +299,7 @@ To rebuild the guest programs (needs
 ## Performance
 
 `hf bench` runs 1 billion guest instructions in a tight ALU loop. The
-first-pass interpreter does roughly **60-95 MIPS** in a release build on the
+first-pass interpreter does roughly **60-110 MIPS** in a release build on the
 development machine (the numbers vary with machine load). Next steps for speed:
 
 - Basic-block decoding with direct block chaining (no per-instruction cache lookup)

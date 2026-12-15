@@ -1,4 +1,4 @@
-//! CPU state, decoded-instruction cache and the interpreter loop.
+//! CPU state and the interpreter loop (decoded instructions are cached per page, see [`crate::memory`]).
 
 use crate::bits::wr;
 use crate::decode::{decode, sysreg, AtomicOp, BfmKind, Extend, Index, LdKind, LogicOp, MovKind, Op, Shift};
@@ -62,35 +62,6 @@ impl std::fmt::Display for Fault {
 }
 
 impl std::error::Error for Fault {}
-
-const PAGE_SHIFT: u32 = 12;
-const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
-
-/// Decoded-instruction cache, one lazily allocated table per 4 KiB guest page.
-/// Stores into a page that has a table invalidate the touched slots, so
-/// self-modifying code (JITs, loaders) stays correct.
-struct ICache {
-    pages: Vec<Option<Box<[Op]>>>,
-}
-
-impl ICache {
-    fn new(mem_len: usize) -> Self {
-        let n = mem_len.div_ceil(1 << PAGE_SHIFT);
-        Self { pages: (0..n).map(|_| None).collect() }
-    }
-
-    #[inline(always)]
-    fn invalidate(&mut self, off: u64, len: u64) {
-        let first = off >> 2;
-        let last = (off + len - 1) >> 2;
-        for slot in first..=last {
-            let page = (slot >> (PAGE_SHIFT - 2)) as usize;
-            if let Some(Some(t)) = self.pages.get_mut(page) {
-                t[slot as usize & (SLOTS - 1)] = Op::Undecoded;
-            }
-        }
-    }
-}
 
 #[inline(always)]
 fn add_with_carry(sf: bool, x: u64, y: u64, cin: bool) -> (u64, [bool; 4]) {
@@ -164,53 +135,32 @@ fn sign_extend_load(v: u64, size: u8) -> u64 {
 pub struct Machine {
     pub cpu: Cpu,
     pub mem: Memory,
-    icache: ICache,
     /// Instructions retired since creation.
     pub retired: u64,
 }
 
 impl Machine {
     pub fn new(mem: Memory) -> Self {
-        let icache = ICache::new(mem.len());
-        Self { cpu: Cpu::default(), mem, icache, retired: 0 }
+        Self { cpu: Cpu::default(), mem, retired: 0 }
     }
 
-    /// A copy for `fork`: same registers and memory contents, fresh decode cache.
-    /// Make shared memory coherent: publish this process's writes, then
-    /// pull everyone else's (see [`Memory::sync_out`]).
-    pub fn sync_shared(&mut self) {
-        if !self.mem.has_shared() {
-            return;
-        }
-        self.mem.sync_out();
-        let base = self.mem.base();
-        for (addr, n) in self.mem.sync_in() {
-            self.icache.invalidate(addr - base, n as u64);
-        }
+    /// The process is being switched in: drop cached translations (another
+    /// process may have run code from a page shared with this one).
+    pub fn switched_in(&mut self) {
+        self.mem.flush();
     }
 
+    /// A copy for `fork`: same registers, memory shared copy-on-write.
     pub fn fork(&self) -> Self {
         let mut m = Machine::new(self.mem.fork());
         m.cpu = self.cpu.clone();
         m
     }
 
-    /// Zero a range (only pages that were ever written need it).
-    pub fn zero(&mut self, addr: u64, len: u64) -> Result<(), u64> {
-        let base = self.mem.base();
-        for (a, n) in self.mem.zero(addr, len)? {
-            self.icache.invalidate(a - base, n as u64);
-        }
-        Ok(())
-    }
-
-    /// Copy bytes into guest memory (invalidating any cached decode there).
+    /// Copy bytes into guest memory whatever its permissions (the loader's
+    /// view); the range must be mapped.
     pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
-        self.mem.load_bytes(addr, bytes)?;
-        if !bytes.is_empty() {
-            self.icache.invalidate(addr - self.mem.base(), bytes.len() as u64);
-        }
-        Ok(())
+        self.mem.load_bytes(addr, bytes)
     }
 
     // ---- register helpers: r31 is XZR for `x`, SP for `xsp` ----
@@ -272,9 +222,7 @@ impl Machine {
 
     #[inline(always)]
     pub(crate) fn st(&mut self, pc: u64, addr: u64, size: u8, v: u64) -> Result<(), Fault> {
-        self.mem.write(addr, size, v).map_err(|addr| Fault::Unmapped { addr, pc })?;
-        self.icache.invalidate(addr - self.mem.base(), 1 << size);
-        Ok(())
+        self.mem.write(addr, size, v).map_err(|addr| Fault::Unmapped { addr, pc })
     }
 
     #[inline(always)]
@@ -304,20 +252,15 @@ impl Machine {
         if pc & 3 != 0 {
             return Err(Fault::MisalignedPc { pc });
         }
-        let off = pc.wrapping_sub(self.mem.base());
-        let page = (off >> PAGE_SHIFT) as usize;
-        let slot = ((off >> 2) as usize) & (SLOTS - 1);
-        let Some(entry) = self.icache.pages.get_mut(page) else {
-            return Err(Fault::Unmapped { addr: pc, pc });
-        };
-        let table = entry.get_or_insert_with(|| vec![Op::Undecoded; SLOTS].into_boxed_slice());
-        let op = table[slot];
+        let (slot, insn) = self.mem.fetch(pc).map_err(|addr| Fault::Unmapped { addr, pc })?;
+        // SAFETY: the slot lives in the page's decode table, which stays
+        // allocated while the page is mapped; nothing runs in between.
+        let op = unsafe { *slot };
         if !matches!(op, Op::Undecoded) {
             return Ok(op);
         }
-        let insn = self.mem.read_u32(pc).map_err(|addr| Fault::Unmapped { addr, pc })?;
         let op = decode(insn);
-        table[slot] = op;
+        unsafe { *slot = op };
         Ok(op)
     }
 

@@ -56,5 +56,5 @@ for a in "$dest"/system/apex/*.apex; do
   fi
 done
 # What init does at boot: generate the dynamic linker's configuration.
-"$hf" run --mem 12288 --root "$dest" /apex/com.android.runtime/bin/linkerconfig -- --target /linkerconfig
+"$hf" run --root "$dest" /apex/com.android.runtime/bin/linkerconfig -- --target /linkerconfig
 echo "Android root ready in $dest"

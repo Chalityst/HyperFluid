@@ -5,15 +5,11 @@
 //!   ./guest/fetch-android.sh /path/to/android-root
 //!   HF_ANDROID_ROOT=/path/to/android-root cargo test --release --test android
 //!
-//! Android's allocator (Scudo) reserves about 8 GiB of address space at
-//! startup, so these runs use 12 GiB of guest RAM (only touched pages are
-//! committed). Skipped (passes trivially) when HF_ANDROID_ROOT is not set.
+//! Skipped (passes trivially) when HF_ANDROID_ROOT is not set.
 
 use std::path::{Path, PathBuf};
 
-use hf_core::linux::{Outcome, Process};
-
-const RAM: usize = 12 << 30;
+use hf_core::linux::{Outcome, Process, DEFAULT_RAM};
 
 fn root() -> Option<PathBuf> {
     let r = PathBuf::from(std::env::var_os("HF_ANDROID_ROOT")?);
@@ -28,7 +24,7 @@ fn run(root: &Path, exe: &str, args: &[&str]) -> (Outcome, String) {
     let mut argv = vec![exe];
     argv.extend(args);
     let env = ["PATH=/system/bin", "ANDROID_ROOT=/system", "HOME=/"];
-    let mut p = Process::from_elf(&bin, &argv, &env, RAM, Some(root.to_path_buf())).unwrap();
+    let mut p = Process::from_elf(&bin, &argv, &env, DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
     let mut out = Vec::new();
     let r = p.run(&mut out, 2_000_000_000).unwrap_or_else(|f| panic!("{exe} {args:?} faulted: {f}"));
     (r, String::from_utf8_lossy(&out).into_owned())
@@ -53,8 +49,11 @@ fn toybox_and_shell_through_bionic() {
     let (r, out) = toybox(&["sha256sum", "/system/build.prop"]);
     assert_eq!(r, Outcome::Exited(0));
     assert_eq!(out.len(), 64 + 2 + "/system/build.prop".len() + 1, "{out}");
-    // Android's shell (mksh), a builtin-only script (no fork yet: each
-    // process would need its own copy of the 12 GiB flat RAM).
+    // Android's shell (mksh): builtins, then pipelines, command
+    // substitution and a SIGCHLD handler (fork, exec, pipes, signals).
     let (r, out) = run(&root, "/system/bin/sh", &["-c", "x=6; echo shell $((x*7))"]);
     assert_eq!((r, out.as_str()), (Outcome::Exited(0), "shell 42\n"));
+    let script = "ls /apex | grep -c runtime; seq 1 2000 | sort -rn | head -1; echo $(uname -m) $(getprop ro.nonexistent)done";
+    let (r, out) = run(&root, "/system/bin/sh", &["-c", script]);
+    assert_eq!((r, out.as_str()), (Outcome::Exited(0), "1\n2000\naarch64 done\n"));
 }

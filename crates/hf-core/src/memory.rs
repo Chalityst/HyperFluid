@@ -1,41 +1,123 @@
-//! Guest physical memory: one flat, little-endian RAM region.
+//! Guest virtual memory: a sparse address space made of 4 KiB pages.
 //!
-//! Accesses return `Err(addr)` with the faulting address when out of range;
-//! the machine turns that into a [`crate::Fault`] carrying the PC.
+//! The address space is a set of *mappings*: address ranges with
+//! read/write/execute permissions, backed by anonymous memory or by a
+//! shared [`Shm`] object. Pages are allocated when first written (shared
+//! ones when first touched), so a multi-GiB `PROT_NONE` reservation costs
+//! nothing, and reading an untouched anonymous page sees a shared zero page.
 //!
-//! RAM is allocated zeroed, so the host only commits pages the guest touches.
-//! Written pages are tracked so [`Memory::fork`] copies just those (a cheap
-//! stand-in for copy-on-write until there is an MMU).
+//! Loads and stores go through a small software TLB (one for reads, one for
+//! writes, one for instruction fetch) that maps a virtual page straight to
+//! its host bytes. A miss walks the page table, faults the page in, checks
+//! permissions and refills the entry. Stores only take the fast path on
+//! pages that are writable, private to this process and hold no decoded
+//! instructions.
 //!
-//! # Shared memory
+//! - `fork` shares every private page copy-on-write: the first write by
+//!   either side copies it (or simply takes it when nobody else holds it).
+//! - Shared mappings (`MAP_SHARED`, memfd, ashmem) point at the very same
+//!   pages in every process, so they are coherent with no extra work.
+//! - Each page carries its own decoded-instruction cache, filled as code
+//!   runs from it. Writes to the page through the slow path (the only path
+//!   that can reach a page with code) invalidate the affected instructions.
+//! - Top Byte Ignore, as on Linux: bits 63..56 of data addresses are a tag.
 //!
-//! Memory shared between processes (`memfd`, ashmem, `MAP_SHARED`) lives in
-//! a [`Shm`] object; each process maps a window of it into its own flat
-//! RAM. Only one process runs at a time, so the copies are kept coherent by
-//! syncing when the running process changes (and around syscalls that touch
-//! the object): [`Memory::sync_out`] publishes the pages the process wrote,
-//! [`Memory::sync_in`] pulls pages others changed. Per-page generation
-//! numbers keep both proportional to what changed.
+//! Accesses return `Err(addr)` with the faulting address; the machine turns
+//! that into a [`crate::Fault`] carrying the PC.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-const PAGE_SHIFT: u32 = 12;
+use crate::decode::Op;
+
+pub const PAGE_SHIFT: u32 = 12;
+pub const PAGE: usize = 1 << PAGE_SHIFT;
+/// Instruction slots per page.
+const SLOTS: usize = PAGE / 4;
 /// Address bits that select memory (the top byte is ignored).
 pub const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
-const PAGE: usize = 1 << PAGE_SHIFT;
+
+pub const PROT_R: u8 = 1;
+pub const PROT_W: u8 = 2;
+pub const PROT_X: u8 = 4;
+pub const PROT_RWX: u8 = 7;
+
+const TLB: usize = 256;
+const FTLB: usize = 64;
+const NO_PAGE: u64 = u64::MAX;
+
+/// What every untouched anonymous page reads as.
+static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
+
+// ---------------------------------------------------------------- pages
+
+/// One 4 KiB page, shared by reference between mappings, processes
+/// (copy-on-write or `MAP_SHARED`) and shared memory objects.
+pub struct Page {
+    data: UnsafeCell<[u8; PAGE]>,
+    /// Decoded instructions, allocated when code first runs from the page.
+    code: UnsafeCell<Option<Box<[Op]>>>,
+}
+
+type PageRef = Rc<Page>;
+
+impl Page {
+    fn new() -> PageRef {
+        Rc::new(Page { data: UnsafeCell::new([0; PAGE]), code: UnsafeCell::new(None) })
+    }
+
+    fn copy(&self) -> PageRef {
+        Rc::new(Page { data: UnsafeCell::new(unsafe { *self.data.get() }), code: UnsafeCell::new(None) })
+    }
+
+    fn bytes(&self) -> *mut u8 {
+        self.data.get() as *mut u8
+    }
+
+    fn has_code(&self) -> bool {
+        unsafe { (*self.code.get()).is_some() }
+    }
+
+    /// The decoded-instruction table (created on first use; `true` if new).
+    fn code(&self) -> (*mut Op, bool) {
+        let c = unsafe { &mut *self.code.get() };
+        let new = c.is_none();
+        let t = c.get_or_insert_with(|| vec![Op::Undecoded; SLOTS].into_boxed_slice());
+        (t.as_mut_ptr(), new)
+    }
+
+    /// Bytes `[off, off + len)` changed: forget instructions decoded there.
+    fn invalidate(&self, off: usize, len: usize) {
+        if let Some(t) = unsafe { &mut *self.code.get() } {
+            for slot in &mut t[off / 4..(off + len).div_ceil(4).min(SLOTS)] {
+                *slot = Op::Undecoded;
+            }
+        }
+    }
+
+    fn read_into(&self, off: usize, buf: &mut [u8]) {
+        unsafe { std::ptr::copy_nonoverlapping(self.bytes().add(off), buf.as_mut_ptr(), buf.len()) }
+    }
+
+    fn write_from(&self, off: usize, data: &[u8]) {
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.bytes().add(off), data.len()) }
+        self.invalidate(off, data.len());
+    }
+}
+
+// ---------------------------------------------------------------- shared memory objects
 
 /// A shared memory object: the contents of a memfd or ashmem region, or of
-/// a `MAP_SHARED | MAP_ANONYMOUS` mapping.
+/// a `MAP_SHARED | MAP_ANONYMOUS` mapping. Its pages are mapped directly
+/// into every process that maps it.
 #[derive(Default)]
 pub struct Shm {
-    data: Vec<u8>,
-    /// Per page: the `clock` value of its last change.
-    gen: Vec<u64>,
-    clock: u64,
+    pages: Vec<Option<PageRef>>,
+    len: usize,
     /// `F_SEAL_*` bits (memfd).
     pub seals: u32,
-    /// ashmem name / size-setting state.
+    /// ashmem's region name.
     pub name: String,
 }
 
@@ -43,308 +125,649 @@ pub type ShmRef = Rc<RefCell<Shm>>;
 
 impl Shm {
     pub fn new(len: usize, name: &str) -> ShmRef {
-        let mut s = Shm { name: name.into(), ..Default::default() };
-        s.set_len(len);
-        Rc::new(RefCell::new(s))
+        Rc::new(RefCell::new(Shm { len, name: name.into(), ..Default::default() }))
     }
 
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.len == 0
     }
 
-    /// Grow (zero-filled) or shrink.
+    /// Page `i` of the object (allocated on first use).
+    fn page(&mut self, i: usize) -> PageRef {
+        if self.pages.len() <= i {
+            self.pages.resize(i + 1, None);
+        }
+        self.pages[i].get_or_insert_with(Page::new).clone()
+    }
+
+    /// Grow (with zeros) or shrink.
     pub fn set_len(&mut self, len: usize) {
-        let old = self.data.len();
-        self.data.resize(len, 0);
-        self.gen.resize(len.div_ceil(PAGE), 0);
-        if len > old {
-            self.bump(old, len);
-        } else if !len.is_multiple_of(PAGE) {
-            self.bump(len - 1, len); // the (now partial) last page changed
+        if len < self.len {
+            if !len.is_multiple_of(PAGE) {
+                if let Some(Some(p)) = self.pages.get(len / PAGE) {
+                    p.write_from(len % PAGE, &ZERO_PAGE[len % PAGE..]);
+                }
+            }
+            self.pages.truncate(len.div_ceil(PAGE));
         }
-    }
-
-    fn bump(&mut self, lo: usize, hi: usize) {
-        self.clock += 1;
-        for p in lo / PAGE..hi.div_ceil(PAGE).min(self.gen.len()) {
-            self.gen[p] = self.clock;
-        }
+        self.len = len;
     }
 
     pub fn read_at(&self, off: usize, buf: &mut [u8]) -> usize {
-        let n = buf.len().min(self.data.len().saturating_sub(off));
-        buf[..n].copy_from_slice(&self.data[off..off + n]);
+        let n = buf.len().min(self.len.saturating_sub(off));
+        let mut done = 0;
+        while done < n {
+            let at = off + done;
+            let k = (PAGE - at % PAGE).min(n - done);
+            match self.pages.get(at / PAGE) {
+                Some(Some(p)) => p.read_into(at % PAGE, &mut buf[done..done + k]),
+                _ => buf[done..done + k].fill(0),
+            }
+            done += k;
+        }
         n
     }
 
     /// Write, growing the object as needed.
     pub fn write_at(&mut self, off: usize, data: &[u8]) {
-        let end = off + data.len();
-        if end > self.data.len() {
-            self.set_len(end);
+        let mut done = 0;
+        while done < data.len() {
+            let at = off + done;
+            let k = (PAGE - at % PAGE).min(data.len() - done);
+            self.page(at / PAGE).write_from(at % PAGE, &data[done..done + k]);
+            done += k;
         }
-        self.data[off..end].copy_from_slice(data);
-        self.bump(off, end);
+        self.len = self.len.max(off + data.len());
     }
 }
 
-/// A window of a [`Shm`] mapped at `addr` in one process.
-struct ShmMap {
-    addr: u64,
-    len: u64,
-    obj: ShmRef,
-    off: u64,
-    /// Per page of the window: the object generation last copied in or out.
-    seen: Vec<u64>,
+// ---------------------------------------------------------------- address space
+
+#[derive(Clone)]
+enum Backing {
+    Anon,
+    /// A window of a shared object, starting at this offset.
+    Shm(ShmRef, u64),
 }
 
-impl ShmMap {
-    fn slice(&self, lo: u64, hi: u64) -> ShmMap {
-        let (a, b) = (((lo - self.addr) >> PAGE_SHIFT) as usize, ((hi - self.addr) >> PAGE_SHIFT) as usize);
-        ShmMap { addr: lo, len: hi - lo, obj: self.obj.clone(), off: self.off + (lo - self.addr), seen: self.seen[a..b].to_vec() }
+impl Backing {
+    /// The same backing, for the part of a mapping `delta` bytes further on.
+    fn skip(&self, delta: u64) -> Backing {
+        match self {
+            Backing::Anon => Backing::Anon,
+            Backing::Shm(o, off) => Backing::Shm(o.clone(), off + delta),
+        }
     }
+}
+
+#[derive(Clone)]
+struct Vma {
+    end: u64,
+    prot: u8,
+    backing: Backing,
+}
+
+#[derive(Clone)]
+struct Pte {
+    page: PageRef,
+    prot: u8,
+    /// Private page still shared with a fork: copy before writing.
+    cow: bool,
+    /// From a shared mapping (never copied).
+    shared: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TlbEntry {
+    vpn: u64,
+    ptr: *mut u8,
+}
+
+const EMPTY: TlbEntry = TlbEntry { vpn: NO_PAGE, ptr: std::ptr::null_mut() };
+
+#[derive(Clone, Copy)]
+struct FetchEntry {
+    vpn: u64,
+    ops: *mut Op,
+    bytes: *const u8,
+}
+
+const NO_FETCH: FetchEntry = FetchEntry { vpn: NO_PAGE, ops: std::ptr::null_mut(), bytes: std::ptr::null() };
+
+#[derive(Default)]
+struct Space {
+    /// start -> mapping; mappings never overlap.
+    vmas: BTreeMap<u64, Vma>,
+    /// Virtual page number -> page, for pages that exist.
+    ptes: BTreeMap<u64, Pte>,
+}
+
+impl Space {
+    /// Mappings overlapping `[addr, end)`.
+    fn overlapping(&self, addr: u64, end: u64) -> Vec<(u64, Vma)> {
+        self.vmas.range(..end).rev().take_while(|(_, v)| v.end > addr).map(|(&a, v)| (a, v.clone())).collect()
+    }
+
+    fn find(&self, addr: u64) -> Option<(u64, &Vma)> {
+        self.vmas.range(..=addr).next_back().filter(|(_, v)| v.end > addr).map(|(&a, v)| (a, v))
+    }
+
+    /// Cut mappings so none crosses `at`.
+    fn split(&mut self, at: u64) {
+        if let Some((start, v)) = self.find(at).map(|(s, v)| (s, v.clone())) {
+            if start < at {
+                self.vmas.insert(start, Vma { end: at, ..v.clone() });
+                self.vmas.insert(at, Vma { end: v.end, prot: v.prot, backing: v.backing.skip(at - start) });
+            }
+        }
+    }
+
+    fn page_keys(&self, addr: u64, end: u64) -> Vec<u64> {
+        self.ptes.range(addr >> PAGE_SHIFT..end.div_ceil(PAGE as u64)).map(|(&p, _)| p).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    Write,
+    Exec,
 }
 
 pub struct Memory {
     base: u64,
-    data: Vec<u8>,
-    /// One flag per 4 KiB page: set once the page has been written (for
-    /// shared pages: since the last [`Memory::sync_out`]).
-    touched: Vec<bool>,
-    shared: Vec<ShmMap>,
+    size: u64,
+    space: RefCell<Space>,
+    rtlb: Box<[Cell<TlbEntry>; TLB]>,
+    wtlb: Box<[Cell<TlbEntry>; TLB]>,
+    ftlb: Box<[Cell<FetchEntry>; FTLB]>,
 }
 
 impl Memory {
+    /// An address space whose range is `[base, base + size)`, all of it
+    /// mapped read/write/execute (raw images, tests).
     pub fn new(base: u64, size: usize) -> Self {
-        Self { base, data: vec![0; size], touched: vec![false; size.div_ceil(1 << PAGE_SHIFT)], shared: Vec::new() }
-    }
-
-    pub fn has_shared(&self) -> bool {
-        !self.shared.is_empty()
-    }
-
-    /// Map `len` bytes of `obj` from `off` at `addr` (page-aligned), replacing
-    /// any shared mapping there. Call [`Memory::sync_in`] to fill it.
-    pub fn map_shared(&mut self, addr: u64, len: u64, obj: ShmRef, off: u64) {
-        self.unmap_shared(addr, len);
-        // Its old contents are not writes to the object.
-        let first = ((addr - self.base) >> PAGE_SHIFT) as usize;
-        for t in &mut self.touched[first..first + (len >> PAGE_SHIFT) as usize] {
-            *t = false;
+        let m = Self::empty(base, size);
+        if size > 0 {
+            m.map_anon(base, (size as u64).div_ceil(PAGE as u64) * PAGE as u64, PROT_RWX);
         }
-        self.shared.push(ShmMap { addr, len, obj, off, seen: vec![0; (len >> PAGE_SHIFT) as usize] });
+        m
     }
 
-    /// Drop shared mappings in `[addr, addr + len)`, publishing their last
-    /// writes first. The pages stay as private copies.
-    pub fn unmap_shared(&mut self, addr: u64, len: u64) {
-        let end = addr + len;
-        if !self.shared.iter().any(|m| addr < m.addr + m.len && m.addr < end) {
-            return;
+    /// An address space with nothing mapped; `[base, base + size)` is where
+    /// mappings go.
+    pub fn empty(base: u64, size: usize) -> Self {
+        Self {
+            base,
+            size: size as u64,
+            space: RefCell::new(Space::default()),
+            rtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
+            wtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
+            ftlb: Box::new(std::array::from_fn(|_| Cell::new(NO_FETCH))),
         }
-        self.sync_out();
-        let mut keep = Vec::new();
-        for m in self.shared.drain(..) {
-            let (lo, hi) = (m.addr, m.addr + m.len);
-            if end <= lo || addr >= hi {
-                keep.push(m);
-                continue;
-            }
-            // The unmapped part becomes private memory that may hold data.
-            let (a, b) = (addr.max(lo), end.min(hi));
-            for t in &mut self.touched[((a - self.base) >> PAGE_SHIFT) as usize..((b - self.base) >> PAGE_SHIFT) as usize] {
-                *t = true;
-            }
-            if lo < addr {
-                keep.push(m.slice(lo, addr));
-            }
-            if end < hi {
-                keep.push(m.slice(end, hi));
-            }
-        }
-        self.shared = keep;
-    }
-
-    /// Identity of the shared page holding `addr` (object, offset), for
-    /// futexes that work across processes.
-    pub fn shared_key(&self, addr: u64) -> Option<(usize, u64)> {
-        let m = self.shared.iter().rev().find(|m| addr >= m.addr && addr < m.addr + m.len)?;
-        Some((Rc::as_ptr(&m.obj) as usize, m.off + (addr - m.addr)))
-    }
-
-    /// Publish the shared pages this process wrote since the last sync.
-    pub fn sync_out(&mut self) {
-        let (base, data, touched) = (self.base, &self.data, &mut self.touched);
-        for m in &mut self.shared {
-            let mut o = m.obj.borrow_mut();
-            for (p, seen) in m.seen.iter_mut().enumerate() {
-                let off = m.off as usize + p * PAGE;
-                if off >= o.data.len() {
-                    break;
-                }
-                let i = (m.addr - base) as usize + p * PAGE;
-                if !std::mem::take(&mut touched[i >> PAGE_SHIFT]) {
-                    continue;
-                }
-                let n = PAGE.min(o.data.len() - off);
-                if data[i..i + n] != o.data[off..off + n] {
-                    o.data[off..off + n].copy_from_slice(&data[i..i + n]);
-                    o.bump(off, off + n);
-                    *seen = o.clock;
-                }
-            }
-        }
-    }
-
-    /// Pull shared pages others changed; returns the (addr, len) ranges
-    /// rewritten (for instruction-cache invalidation).
-    pub fn sync_in(&mut self) -> Vec<(u64, usize)> {
-        let mut changed = Vec::new();
-        let (base, data) = (self.base, &mut self.data);
-        for m in &mut self.shared {
-            let o = m.obj.borrow();
-            for (p, seen) in m.seen.iter_mut().enumerate() {
-                let off = m.off as usize + p * PAGE;
-                if off >= o.data.len() {
-                    break;
-                }
-                let g = o.gen[off / PAGE];
-                if g != *seen {
-                    let i = (m.addr - base) as usize + p * PAGE;
-                    let n = PAGE.min(o.data.len() - off);
-                    data[i..i + n].copy_from_slice(&o.data[off..off + n]);
-                    *seen = g;
-                    changed.push((m.addr + (p * PAGE) as u64, n));
-                }
-            }
-        }
-        changed
     }
 
     pub fn base(&self) -> u64 {
         self.base
     }
 
+    /// Size of the address range.
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.size as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.size == 0
     }
 
-    /// Copy for `fork`: only pages that were ever written are copied.
-    /// Shared mappings stay shared (the child fills them on its first sync).
+    /// Forget every cached translation. Needed after the page table changes,
+    /// and when the process is switched back in (another process may have
+    /// run code from a page this one shares, which makes it a code page).
+    pub fn flush(&self) {
+        for e in self.rtlb.iter().chain(self.wtlb.iter()) {
+            e.set(EMPTY);
+        }
+        for e in self.ftlb.iter() {
+            e.set(NO_FETCH);
+        }
+    }
+
+    fn flush_page(&self, vpn: u64) {
+        let i = vpn as usize % TLB;
+        self.rtlb[i].set(EMPTY);
+        self.wtlb[i].set(EMPTY);
+        self.ftlb[vpn as usize % FTLB].set(NO_FETCH);
+    }
+
+    // ------------------------------------------------------------ mappings
+
+    /// Map fresh zero-filled memory at `[addr, addr + len)` (page-aligned),
+    /// replacing whatever was there.
+    pub fn map_anon(&self, addr: u64, len: u64, prot: u8) {
+        self.unmap(addr, len);
+        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Anon });
+    }
+
+    /// Map `len` bytes of `obj` from offset `off` (page-aligned), shared.
+    pub fn map_shared(&self, addr: u64, len: u64, prot: u8, obj: ShmRef, off: u64) {
+        self.unmap(addr, len);
+        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Shm(obj, off) });
+    }
+
+    /// Remove mappings in `[addr, addr + len)` (page-aligned).
+    pub fn unmap(&self, addr: u64, len: u64) {
+        let end = addr + len;
+        let mut s = self.space.borrow_mut();
+        s.split(addr);
+        s.split(end);
+        for (start, _) in s.overlapping(addr, end) {
+            s.vmas.remove(&start);
+        }
+        for p in s.page_keys(addr, end) {
+            s.ptes.remove(&p);
+        }
+        drop(s);
+        self.flush();
+    }
+
+    /// Whether all of `[addr, addr + len)` is mapped.
+    pub fn is_mapped(&self, addr: u64, len: u64) -> bool {
+        let (addr, end) = (addr & TAG_MASK, (addr & TAG_MASK) + len);
+        let s = self.space.borrow();
+        let mut at = addr;
+        while at < end {
+            match s.find(at) {
+                Some((_, v)) => at = v.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// `mprotect`: change permissions; false (and no change) if part of
+    /// the range is unmapped.
+    pub fn protect(&self, addr: u64, len: u64, prot: u8) -> bool {
+        if !self.is_mapped(addr, len) {
+            return false;
+        }
+        let end = addr + len;
+        let mut s = self.space.borrow_mut();
+        s.split(addr);
+        s.split(end);
+        for (start, _) in s.overlapping(addr, end) {
+            s.vmas.get_mut(&start).unwrap().prot = prot;
+        }
+        for (_, p) in s.ptes.range_mut(addr >> PAGE_SHIFT..end.div_ceil(PAGE as u64)) {
+            p.prot = prot;
+        }
+        drop(s);
+        self.flush();
+        true
+    }
+
+    /// Move the mappings and pages of `[from, from + len)` to `to` (which
+    /// must be free), as `mremap` does.
+    pub fn remap(&self, from: u64, len: u64, to: u64) {
+        let end = from + len;
+        let mut s = self.space.borrow_mut();
+        s.split(from);
+        s.split(end);
+        for (start, v) in s.overlapping(from, end) {
+            s.vmas.remove(&start);
+            s.vmas.insert(to + (start - from), Vma { end: to + (v.end - from), ..v });
+        }
+        for p in s.page_keys(from, end) {
+            let pte = s.ptes.remove(&p).unwrap();
+            s.ptes.insert((to >> PAGE_SHIFT) + (p - (from >> PAGE_SHIFT)), pte);
+        }
+        drop(s);
+        self.flush();
+    }
+
+    /// `MADV_DONTNEED`: private pages read as zero again (shared ones keep
+    /// their contents, as on Linux).
+    pub fn discard(&self, addr: u64, len: u64) {
+        let end = addr + len;
+        let mut s = self.space.borrow_mut();
+        for p in s.page_keys(addr, end) {
+            if !s.ptes[&p].shared {
+                s.ptes.remove(&p);
+            }
+        }
+        drop(s);
+        self.flush();
+    }
+
+    /// The permissions at `addr`, if it is mapped.
+    pub fn prot_at(&self, addr: u64) -> Option<u8> {
+        self.space.borrow().find(addr & TAG_MASK).map(|(_, v)| v.prot)
+    }
+
+    /// Copy for `fork`: same mappings; private pages become copy-on-write
+    /// on both sides, shared pages stay shared.
     pub fn fork(&self) -> Memory {
-        let mut m = Memory::new(self.base, self.data.len());
-        m.shared = self.shared.iter().map(|s| ShmMap { seen: vec![0; s.seen.len()], obj: s.obj.clone(), ..*s }).collect();
-        let page = 1usize << PAGE_SHIFT;
-        for (i, &t) in self.touched.iter().enumerate() {
-            if t {
-                let lo = i * page;
-                let hi = (lo + page).min(self.data.len());
-                m.data[lo..hi].copy_from_slice(&self.data[lo..hi]);
-                m.touched[i] = true;
-            }
-        }
-        m
-    }
-
-    #[inline(always)]
-    fn index(&self, addr: u64, len: usize) -> Result<usize, u64> {
-        // Top Byte Ignore (on for user space in Linux): bits 63..56 are a
-        // tag, not part of the address. Android tags heap pointers.
-        let off = (addr & TAG_MASK).wrapping_sub(self.base);
-        if self.data.len() >= len && off <= (self.data.len() - len) as u64 {
-            Ok(off as usize)
-        } else {
-            Err(addr)
-        }
-    }
-
-    #[inline(always)]
-    fn touch(&mut self, i: usize, len: usize) {
-        let first = i >> PAGE_SHIFT;
-        let last = (i + len.max(1) - 1) >> PAGE_SHIFT;
-        self.touched[first] = true;
-        if last != first {
-            for t in &mut self.touched[first..=last] {
-                *t = true;
-            }
-        }
-    }
-
-    /// Zero `[addr, addr + len)`. Pages never written are zero already, so
-    /// only written ones are cleared (a huge `PROT_NONE` reservation costs
-    /// nothing). Returns the ranges cleared.
-    pub fn zero(&mut self, addr: u64, len: u64) -> Result<Vec<(u64, usize)>, u64> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let i = self.index(addr, len as usize)?;
-        let end = i + len as usize;
-        let mut cleared = Vec::new();
-        let mut p = i;
-        while p < end {
-            let page = p >> PAGE_SHIFT;
-            let stop = ((page + 1) << PAGE_SHIFT).min(end);
-            if self.touched[page] {
-                self.data[p..stop].fill(0);
-                cleared.push((self.base + p as u64, stop - p));
-                // A whole page cleared is all zeros again.
-                if p & (PAGE - 1) == 0 && stop & (PAGE - 1) == 0 {
-                    self.touched[page] = false;
+        let child = Memory::empty(self.base, self.size as usize);
+        {
+            let mut s = self.space.borrow_mut();
+            for p in s.ptes.values_mut() {
+                if !p.shared {
+                    p.cow = true;
                 }
             }
-            p = stop;
+            let mut c = child.space.borrow_mut();
+            c.vmas = s.vmas.clone();
+            c.ptes = s.ptes.clone();
         }
-        Ok(cleared)
+        self.flush();
+        child
     }
 
-    pub fn slice(&self, addr: u64, len: usize) -> Result<&[u8], u64> {
-        let i = self.index(addr, len)?;
-        Ok(&self.data[i..i + len])
+    /// Pages that exist (resident memory, in pages).
+    pub fn resident_pages(&self) -> usize {
+        self.space.borrow().ptes.len()
     }
 
-    pub fn load_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
-        let i = self.index(addr, bytes.len())?;
-        self.data[i..i + bytes.len()].copy_from_slice(bytes);
-        if !bytes.is_empty() {
-            self.touch(i, bytes.len());
+    // ------------------------------------------------------------ translation
+
+    /// Find (or fault in) the page `vpn` for `access`, checking permissions
+    /// unless `privileged`. Fills the matching TLB. Returns the page's bytes.
+    fn translate(&self, vpn: u64, access: Access, privileged: bool) -> Option<*mut u8> {
+        let need = match access {
+            Access::Read => PROT_R,
+            Access::Write => PROT_W,
+            Access::Exec => PROT_X,
+        };
+        let mut s = self.space.borrow_mut();
+        if !s.ptes.contains_key(&vpn) {
+            let addr = vpn << PAGE_SHIFT;
+            let (start, v) = s.find(addr)?;
+            if !privileged && v.prot & need == 0 {
+                return None;
+            }
+            let (prot, shared, page) = match &v.backing {
+                // An untouched anonymous page reads as zeros without existing.
+                Backing::Anon if access == Access::Read => {
+                    let ptr = ZERO_PAGE.as_ptr() as *mut u8;
+                    if v.prot & PROT_R != 0 {
+                        self.rtlb[vpn as usize % TLB].set(TlbEntry { vpn, ptr });
+                    }
+                    return Some(ptr);
+                }
+                Backing::Anon => (v.prot, false, Page::new()),
+                Backing::Shm(obj, off) => {
+                    let i = ((off + addr - start) >> PAGE_SHIFT) as usize;
+                    (v.prot, true, obj.borrow_mut().page(i))
+                }
+            };
+            s.ptes.insert(vpn, Pte { page, prot, cow: false, shared });
+            self.flush_page(vpn);
         }
-        Ok(())
+        let p = s.ptes.get_mut(&vpn).unwrap();
+        if !privileged && p.prot & need == 0 {
+            return None;
+        }
+        let ptr = match access {
+            Access::Read => {
+                let ptr = p.page.bytes();
+                if p.prot & PROT_R != 0 {
+                    self.rtlb[vpn as usize % TLB].set(TlbEntry { vpn, ptr });
+                }
+                ptr
+            }
+            Access::Write => {
+                if p.cow {
+                    if Rc::strong_count(&p.page) > 1 {
+                        p.page = p.page.copy();
+                    }
+                    p.cow = false;
+                    self.flush_page(vpn);
+                }
+                let ptr = p.page.bytes();
+                if p.prot & PROT_W != 0 && !p.page.has_code() {
+                    self.wtlb[vpn as usize % TLB].set(TlbEntry { vpn, ptr });
+                }
+                ptr
+            }
+            Access::Exec => p.page.bytes(),
+        };
+        Some(ptr)
     }
+
+    fn page(&self, vpn: u64) -> PageRef {
+        self.space.borrow().ptes[&vpn].page.clone()
+    }
+
+    // ------------------------------------------------------------ access
 
     /// Read `1 << size` bytes, zero-extended.
     #[inline(always)]
     pub fn read(&self, addr: u64, size: u8) -> Result<u64, u64> {
-        let n = 1usize << size;
-        let i = self.index(addr, n)?;
-        let d = &self.data[i..i + n];
-        Ok(match size {
-            0 => d[0] as u64,
-            1 => u16::from_le_bytes([d[0], d[1]]) as u64,
-            2 => u32::from_le_bytes(d.try_into().unwrap()) as u64,
-            _ => u64::from_le_bytes(d.try_into().unwrap()),
-        })
+        let a = addr & TAG_MASK;
+        let off = a as usize & (PAGE - 1);
+        let vpn = a >> PAGE_SHIFT;
+        let e = self.rtlb[vpn as usize % TLB].get();
+        if e.vpn == vpn && off + (1 << size) <= PAGE {
+            let p = unsafe { e.ptr.add(off) };
+            return Ok(unsafe {
+                match size {
+                    0 => *p as u64,
+                    1 => (p as *const u16).read_unaligned() as u64,
+                    2 => (p as *const u32).read_unaligned() as u64,
+                    _ => (p as *const u64).read_unaligned(),
+                }
+            });
+        }
+        self.read_slow(addr, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&self, addr: u64, size: u8) -> Result<u64, u64> {
+        let mut b = [0u8; 8];
+        self.copy_out(addr, &mut b[..1 << size], false)?;
+        Ok(u64::from_le_bytes(b))
     }
 
     /// Write the low `1 << size` bytes of `v`.
     #[inline(always)]
     pub fn write(&mut self, addr: u64, size: u8, v: u64) -> Result<(), u64> {
-        let n = 1usize << size;
-        let i = self.index(addr, n)?;
-        self.data[i..i + n].copy_from_slice(&v.to_le_bytes()[..n]);
-        self.touch(i, n);
-        Ok(())
+        let a = addr & TAG_MASK;
+        let off = a as usize & (PAGE - 1);
+        let vpn = a >> PAGE_SHIFT;
+        let e = self.wtlb[vpn as usize % TLB].get();
+        if e.vpn == vpn && off + (1 << size) <= PAGE {
+            let p = unsafe { e.ptr.add(off) };
+            unsafe {
+                match size {
+                    0 => *p = v as u8,
+                    1 => (p as *mut u16).write_unaligned(v as u16),
+                    2 => (p as *mut u32).write_unaligned(v as u32),
+                    _ => (p as *mut u64).write_unaligned(v),
+                }
+            }
+            return Ok(());
+        }
+        self.write_slow(addr, size, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u64, size: u8, v: u64) -> Result<(), u64> {
+        self.copy_in(addr, &v.to_le_bytes()[..1 << size], false)
     }
 
     #[inline(always)]
     pub fn read_u32(&self, addr: u64) -> Result<u32, u64> {
         self.read(addr, 2).map(|v| v as u32)
+    }
+
+    fn copy_out(&self, addr: u64, buf: &mut [u8], privileged: bool) -> Result<(), u64> {
+        let mut done = 0;
+        while done < buf.len() {
+            let at = (addr & TAG_MASK) + done as u64;
+            let off = at as usize & (PAGE - 1);
+            let k = (PAGE - off).min(buf.len() - done);
+            let ptr = self.translate(at >> PAGE_SHIFT, Access::Read, privileged).ok_or(addr.wrapping_add(done as u64))?;
+            unsafe { std::ptr::copy_nonoverlapping(ptr.add(off), buf[done..].as_mut_ptr(), k) };
+            done += k;
+        }
+        Ok(())
+    }
+
+    fn copy_in(&self, addr: u64, data: &[u8], privileged: bool) -> Result<(), u64> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = (addr & TAG_MASK) + done as u64;
+            let off = at as usize & (PAGE - 1);
+            let k = (PAGE - off).min(data.len() - done);
+            let vpn = at >> PAGE_SHIFT;
+            self.translate(vpn, Access::Write, privileged).ok_or(addr.wrapping_add(done as u64))?;
+            self.page(vpn).write_from(off, &data[done..done + k]);
+            done += k;
+        }
+        Ok(())
+    }
+
+    /// Read guest bytes as a syscall does (needs read permission).
+    pub fn read_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, u64> {
+        let mut v = vec![0; len];
+        self.copy_out(addr, &mut v, false)?;
+        Ok(v)
+    }
+
+    /// Write guest bytes as a syscall does (needs write permission).
+    pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), u64> {
+        self.copy_in(addr, data, false)
+    }
+
+    /// Store bytes whatever the permissions, as the kernel itself does when
+    /// loading programs or filling read-only buffers (the binder area):
+    /// only a mapping is needed.
+    pub fn load_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), u64> {
+        self.copy_in(addr, data, true)
+    }
+
+    /// The decoded-instruction slot for `pc`, and the instruction itself.
+    #[inline(always)]
+    pub fn fetch(&self, pc: u64) -> Result<(*mut Op, u32), u64> {
+        let vpn = pc >> PAGE_SHIFT;
+        let off = pc as usize & (PAGE - 1);
+        let f = self.ftlb[vpn as usize % FTLB].get();
+        if f.vpn == vpn {
+            return Ok(unsafe { (f.ops.add(off / 4), (f.bytes.add(off) as *const u32).read_unaligned()) });
+        }
+        self.fetch_slow(pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fetch_slow(&self, pc: u64) -> Result<(*mut Op, u32), u64> {
+        let vpn = pc >> PAGE_SHIFT;
+        let off = pc as usize & (PAGE - 1);
+        self.translate(vpn, Access::Exec, false).ok_or(pc)?;
+        let page = self.page(vpn);
+        let (ops, new) = page.code();
+        if new {
+            // Stores to the page must now take the slow path.
+            self.wtlb[vpn as usize % TLB].set(EMPTY);
+        }
+        let f = FetchEntry { vpn, ops, bytes: page.bytes() };
+        self.ftlb[vpn as usize % FTLB].set(f);
+        Ok(unsafe { (ops.add(off / 4), (f.bytes.add(off) as *const u32).read_unaligned()) })
+    }
+
+    /// Identity of the shared page holding `addr`, plus the offset, for
+    /// futexes that work across processes. None for private memory.
+    pub fn shared_key(&self, addr: u64) -> Option<(usize, u64)> {
+        let vpn = (addr & TAG_MASK) >> PAGE_SHIFT;
+        self.translate(vpn, Access::Write, true)?;
+        let s = self.space.borrow();
+        let p = s.ptes.get(&vpn).filter(|p| p.shared)?;
+        Some((Rc::as_ptr(&p.page) as usize, addr & (PAGE as u64 - 1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_paging_cow_and_protection() {
+        let mut m = Memory::empty(0x1_0000, 1 << 40);
+        // A huge reservation costs nothing until written.
+        m.map_anon(0x10_0000_0000, 8 << 30, PROT_R | PROT_W);
+        assert_eq!(m.read(0x10_8000_0000, 3), Ok(0));
+        assert_eq!(m.resident_pages(), 0);
+        m.write(0x10_8000_0000, 3, 0x1122_3344_5566_7788).unwrap();
+        assert_eq!(m.resident_pages(), 1);
+        assert_eq!(m.read(0x10_8000_0004, 2), Ok(0x1122_3344));
+        // A store spanning two pages.
+        m.write(0x10_8000_0ffc, 3, u64::MAX).unwrap();
+        assert_eq!(m.read(0x10_8000_1000, 2), Ok(0xffff_ffff));
+        // Unmapped and read-only memory fault.
+        assert!(m.read(0x20_0000_0000, 0).is_err());
+        assert!(m.protect(0x10_8000_0000, 4096, PROT_R));
+        assert!(m.write(0x10_8000_0000, 0, 1).is_err());
+        assert_eq!(m.read(0x10_8000_0000, 0), Ok(0x88));
+        assert!(m.load_bytes(0x10_8000_0000, &[0x88]).is_ok(), "the kernel may write anyway");
+        assert!(m.protect(0x10_8000_0000, 4096, PROT_R | PROT_W));
+        assert!(!m.protect(0x0fff_ffff_f000, 8192, PROT_R), "partly unmapped");
+
+        // fork: copy-on-write in both directions.
+        let mut c = m.fork();
+        c.write(0x10_8000_0000, 0, 0xaa).unwrap();
+        assert_eq!(m.read(0x10_8000_0000, 0), Ok(0x88));
+        m.write(0x10_8000_0001, 0, 0xbb).unwrap();
+        assert_eq!(c.read(0x10_8000_0001, 0), Ok(0x77));
+        assert_eq!(c.read(0x10_8000_0000, 0), Ok(0xaa));
+
+        // Shared memory: one page, seen by both.
+        let obj = Shm::new(8192, "t");
+        m.map_shared(0x30_0000_0000, 8192, PROT_R | PROT_W, obj.clone(), 0);
+        let mut c = m.fork();
+        c.write(0x30_0000_1000, 2, 0xdead_beef).unwrap();
+        assert_eq!(m.read(0x30_0000_1000, 2), Ok(0xdead_beef));
+        let mut buf = [0u8; 4];
+        obj.borrow().read_at(4096, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf), 0xdead_beef);
+        obj.borrow_mut().write_at(4100, &[7]);
+        assert_eq!(c.read(0x30_0000_1004, 0), Ok(7));
+        assert!(m.shared_key(0x30_0000_1000).is_some() && m.shared_key(0x30_0000_1000) == c.shared_key(0x30_0000_1000));
+        assert!(m.shared_key(0x10_8000_0000).is_none());
+        // Tagged pointers.
+        assert_eq!(m.read(0xb400_0030_0000_1000, 2), Ok(0xdead_beef));
+        // Unmapping splits mappings.
+        m.unmap(0x10_8000_0000, 4096);
+        assert!(m.read(0x10_8000_0000, 0).is_err());
+        assert_eq!(m.read(0x10_8000_1000, 2), Ok(0xffff_ffff));
+        assert_eq!(m.prot_at(0x10_8000_1000), Some(PROT_R | PROT_W));
+        // mremap's move keeps contents.
+        m.remap(0x10_8000_1000, 4096, 0x50_0000_0000);
+        assert_eq!(m.read(0x50_0000_0000, 2), Ok(0xffff_ffff));
+        assert!(m.read(0x10_8000_1000, 0).is_err());
+        // madvise(DONTNEED) zeroes private pages.
+        m.discard(0x50_0000_0000, 4096);
+        assert_eq!(m.read(0x50_0000_0000, 2), Ok(0));
+    }
+
+    #[test]
+    fn code_pages_track_writes() {
+        let mut m = Memory::new(0x1_0000, 0x4000);
+        m.load_bytes(0x1_0000, &0xd503_201fu32.to_le_bytes()).unwrap(); // nop
+        let (slot, insn) = m.fetch(0x1_0000).unwrap();
+        assert_eq!(insn, 0xd503_201f);
+        unsafe { *slot = Op::Nop };
+        // A store to the page drops the decoded instruction.
+        m.write(0x1_0000, 2, 0xd65f_03c0).unwrap(); // ret
+        let (slot, insn) = m.fetch(0x1_0000).unwrap();
+        assert_eq!(insn, 0xd65f_03c0);
+        assert!(matches!(unsafe { *slot }, Op::Undecoded));
+        // Not executable: no fetch.
+        assert!(m.protect(0x1_0000, 4096, PROT_R | PROT_W));
+        assert!(m.fetch(0x1_0000).is_err());
     }
 }
