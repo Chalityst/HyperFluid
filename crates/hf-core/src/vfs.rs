@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::rc::Rc;
 
+use crate::memory::{Shm, ShmRef};
 use crate::ipc::{Clock, Epoll, EventFd, PipeEnd, Ready, Registry, Sock, TimerFd, Wait};
 pub use crate::ipc::{PIPE_CAP, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -132,6 +133,8 @@ pub enum Node {
     Event(Rc<RefCell<EventFd>>),
     Timer(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    /// Shared memory (memfd or `/dev/ashmem`), with its file position.
+    Shm(ShmRef, Rc<Cell<u64>>),
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -213,6 +216,12 @@ fn device(path: &str) -> Option<Dev> {
         _ => None,
     }
 }
+
+pub const F_SEAL_SEAL: u32 = 1;
+pub const F_SEAL_SHRINK: u32 = 2;
+pub const F_SEAL_GROW: u32 = 4;
+pub const F_SEAL_WRITE: u32 = 8;
+pub const F_SEAL_FUTURE_WRITE: u32 = 16;
 
 pub enum WriteTo<'a> {
     /// Bytes for the process's stdout/stderr sink.
@@ -363,6 +372,11 @@ impl Vfs {
         let nofollow = flags & O_NOFOLLOW != 0;
         // The path the file really has: symlinks resolved inside the guest.
         let gpath = self.walk(&gpath, !nofollow)?;
+        if gpath == "/dev/ashmem" {
+            // Android shared memory: a fresh region, sized by ioctl.
+            let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
         if let Some(dev) = device(&gpath) {
             return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
         }
@@ -415,6 +429,7 @@ impl Vfs {
             Node::Event(e) => Node::Event(e.clone()),
             Node::Timer(t) => Node::Timer(t.clone()),
             Node::Epoll(e) => Node::Epoll(e.clone()),
+            Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
         };
@@ -451,7 +466,7 @@ impl Vfs {
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
-            Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::File(_) | Node::Dir(..) => Ready::Always,
+            Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::Shm(..) | Node::File(_) | Node::Dir(..) => Ready::Always,
         })
     }
 
@@ -546,6 +561,11 @@ impl Vfs {
             Node::Event(e) => e.borrow_mut().read(buf, nb),
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
             Node::Epoll(_) => Err(EINVAL),
+            Node::Shm(s, pos) => {
+                let n = s.borrow().read_at(pos.get() as usize, buf);
+                pos.set(pos.get() + n as u64);
+                Ok(n)
+            }
             Node::File(h) => h.read(buf).map_err(|e| io_errno(&e)),
             Node::Dir(..) => Err(EISDIR),
         }
@@ -567,6 +587,7 @@ impl Vfs {
                 h.seek(SeekFrom::Start(cur)).map_err(|e| io_errno(&e))?;
                 Ok(n)
             }
+            Node::Shm(s, _) => Ok(s.borrow().read_at(off as usize, buf)),
             Node::Dir(..) => Err(EISDIR),
             _ => Err(ESPIPE),
         }
@@ -592,6 +613,12 @@ impl Vfs {
             Node::Pipe(e) => done(e.write(data, nb)),
             Node::Sock(s) => done(s.write(data, nb)),
             Node::Event(e) => done(e.borrow_mut().write(data, nb)),
+            Node::Shm(s, pos) => {
+                let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
+                Self::shm_write(s, at, data)?;
+                pos.set(at + data.len() as u64);
+                Ok(WriteTo::Done(data.len() as i64))
+            }
             Node::File(h) => h.write(data).map(|n| WriteTo::Done(n as i64)).map_err(|e| io_errno(&e)),
         }
     }
@@ -605,6 +632,7 @@ impl Vfs {
                 h.seek(SeekFrom::Start(cur)).map_err(|e| io_errno(&e))?;
                 r.map(|_| data.len())
             }
+            Node::Shm(s, _) => Self::shm_write(s, off, data).map(|_| data.len()),
             _ => Err(ESPIPE),
         }
     }
@@ -624,6 +652,17 @@ impl Vfs {
                 *p = 0;
                 Ok(0)
             }
+            Node::Shm(s, pos) => {
+                let base = match whence {
+                    0 => 0,
+                    1 => pos.get() as i64,
+                    2 => s.borrow().len() as i64,
+                    _ => return Err(EINVAL),
+                };
+                let to = u64::try_from(base + off).map_err(|_| EINVAL)?;
+                pos.set(to);
+                Ok(to)
+            }
             Node::Dev(_) => Ok(0),
             _ => Err(ESPIPE),
         }
@@ -632,6 +671,15 @@ impl Vfs {
     pub fn ftruncate(&mut self, fd: i64, len: u64) -> Result<(), i64> {
         match &mut self.fd_mut(fd)?.node {
             Node::File(h) => h.set_len(len).map_err(|e| io_errno(&e)),
+            Node::Shm(s, _) => {
+                let mut s = s.borrow_mut();
+                let cur = s.len() as u64;
+                if (len < cur && s.seals & F_SEAL_SHRINK != 0) || (len > cur && s.seals & F_SEAL_GROW != 0) {
+                    return Err(EPERM);
+                }
+                s.set_len(len as usize);
+                Ok(())
+            }
             _ => Err(EINVAL),
         }
     }
@@ -706,6 +754,7 @@ impl Vfs {
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }
+            Node::Shm(s, _) => Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | 0o777, size: s.borrow().len() as u64, mtime: 0, rdev: 0 }),
             Node::File(h) => {
                 let md = h.metadata().map_err(|e| io_errno(&e))?;
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -894,6 +943,60 @@ impl Vfs {
         Ok((self.install_node(Node::Sock(s), "socket:", flags)?, peer))
     }
 
+    /// Write to shared memory, honoring memfd seals.
+    fn shm_write(s: &ShmRef, at: u64, data: &[u8]) -> Result<(), i64> {
+        let mut s = s.borrow_mut();
+        let grow = at as usize + data.len() > s.len();
+        if s.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 || (grow && s.seals & F_SEAL_GROW != 0) {
+            return Err(EPERM);
+        }
+        s.write_at(at as usize, data);
+        Ok(())
+    }
+
+    /// `memfd_create(name, flags)`.
+    pub fn memfd(&mut self, name: &str, flags: u64) -> Result<i64, i64> {
+        const MFD_CLOEXEC: u64 = 1;
+        const MFD_ALLOW_SEALING: u64 = 2;
+        if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | 4) != 0 || name.len() > 249 {
+            return Err(EINVAL);
+        }
+        let s = Shm::new(0, name);
+        if flags & MFD_ALLOW_SEALING == 0 {
+            s.borrow_mut().seals = F_SEAL_SEAL;
+        }
+        let node = Node::Shm(s, Rc::new(Cell::new(0)));
+        self.install(Fd { node, path: format!("/memfd:{name} (deleted)"), flags: O_RDWR, cloexec: flags & MFD_CLOEXEC != 0 }, 0)
+    }
+
+    /// The shared memory behind `fd` (memfd or ashmem).
+    pub fn shm(&self, fd: i64) -> Result<ShmRef, i64> {
+        match &self.fd(fd)?.node {
+            Node::Shm(s, _) => Ok(s.clone()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn is_shm(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Shm(..)))
+    }
+
+    /// `F_ADD_SEALS` / `F_GET_SEALS`.
+    pub fn seals(&mut self, fd: i64, add: Option<u32>) -> Result<i64, i64> {
+        let s = match &self.fd(fd)?.node {
+            Node::Shm(s, _) if !self.fd(fd)?.path.starts_with("/dev/") => s.clone(),
+            _ => return Err(EINVAL),
+        };
+        let mut s = s.borrow_mut();
+        if let Some(add) = add {
+            if s.seals & F_SEAL_SEAL != 0 {
+                return Err(EPERM);
+            }
+            s.seals |= add & 0x1f;
+        }
+        Ok(s.seals as i64)
+    }
+
     /// A copy of `fd` to send to another process (`SCM_RIGHTS`).
     pub fn share(&self, fd: i64) -> Result<Fd, i64> {
         Self::copy_fd(self.fd(fd)?, false)
@@ -937,6 +1040,7 @@ impl Vfs {
                 let len = h.metadata().map_err(|e| io_errno(&e))?.len();
                 Ok(len.saturating_sub(pos) as usize)
             }
+            Node::Shm(s, pos) => Ok((s.borrow().len() as u64).saturating_sub(pos.get()) as usize),
             Node::Dev(_) | Node::Stdin => Ok(0),
             _ => Err(ENOTTY),
         }

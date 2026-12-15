@@ -15,7 +15,7 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing work; shared memory, internet sockets and the MMU to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED) work; binder, internet sockets and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
 4. **Android runtime**: bionic, linker, ART, binder, GPU passthrough
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -35,7 +35,7 @@ guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
-  posix/     files, threads, processes, signals, time, epoll and sockets test program (raw syscalls)
+  posix/     files, threads, processes, signals, time, epoll, sockets and shared memory test program (raw syscalls)
 ```
 
 Key design choices in `hf-core`:
@@ -131,9 +131,17 @@ saturating shifts by register; MMU and exception levels.
   (`/proc/self/exe` and real symlinks), `symlinkat`, `linkat`, `pipe2`,
   `ppoll`/`pselect6` (pipes block; files are always ready). Permissions are
   not modeled yet.
-- **Memory:** `brk`, anonymous and file-backed `mmap` (copied in; `MAP_SHARED`
-  writes are not written back yet), `munmap`, `mprotect`/`madvise` (no-ops:
-  there is no MMU yet).
+- **Memory:** `brk`, anonymous and file-backed `mmap` (regular files are
+  copied in; `MAP_SHARED` writes to them are not written back yet), `munmap`,
+  `mprotect`/`madvise` (no-ops: there is no MMU yet).
+- **Shared memory:** `MAP_SHARED | MAP_ANONYMOUS` (shared with children),
+  `memfd_create` (read/write/`pread`/`ftruncate`, seals via `F_ADD_SEALS`), and
+  Android's `/dev/ashmem` (`ASHMEM_SET_NAME`/`SET_SIZE`/pinning ioctls), all
+  mappable `MAP_SHARED` in any process the descriptor reaches, by `fork` or by
+  `SCM_RIGHTS`. Each process keeps its own flat RAM; since only one runs at a
+  time, shared pages are synced when the running process changes, copying only
+  pages that changed (per-page generation numbers). Futexes in shared memory
+  wake waiters in other processes, and atomics hold up across process switches.
 - **Threads:** `clone` with `CLONE_VM` (TLS, set/clear child tid), `futex`
   (wait, wake, bitset, requeue), `sched_yield`, `exit` vs `exit_group`.
   Threads run one at a time, switching every 20,000 instructions or when

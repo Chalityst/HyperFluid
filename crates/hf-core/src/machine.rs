@@ -176,6 +176,19 @@ impl Machine {
     }
 
     /// A copy for `fork`: same registers and memory contents, fresh decode cache.
+    /// Make shared memory coherent: publish this process's writes, then
+    /// pull everyone else's (see [`Memory::sync_out`]).
+    pub fn sync_shared(&mut self) {
+        if !self.mem.has_shared() {
+            return;
+        }
+        self.mem.sync_out();
+        let base = self.mem.base();
+        for (addr, n) in self.mem.sync_in() {
+            self.icache.invalidate(addr - base, n as u64);
+        }
+    }
+
     pub fn fork(&self) -> Self {
         let mut m = Machine::new(self.mem.fork());
         m.cpu = self.cpu.clone();

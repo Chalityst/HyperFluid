@@ -156,6 +156,7 @@ mod nr {
     pub const MEMBARRIER: u64 = 283;
     pub const STATX: u64 = 291;
     pub const RSEQ: u64 = 293;
+    pub const MEMFD_CREATE: u64 = 279;
     pub const FACCESSAT2: u64 = 439;
     pub const EPOLL_PWAIT2: u64 = 441;
 }
@@ -411,6 +412,8 @@ impl Process {
 
     /// Exchange the running process with parked process `k`.
     fn swap_proc(&mut self, k: usize) {
+        // Shared memory: publish the outgoing process's writes...
+        self.m.sync_shared();
         let p = &mut self.procs[k];
         std::mem::swap(&mut self.pid, &mut p.pid);
         std::mem::swap(&mut self.ppid, &mut p.ppid);
@@ -428,6 +431,8 @@ impl Process {
         std::mem::swap(&mut self.sigpend, &mut p.sigpend);
         std::mem::swap(&mut self.alarm, &mut p.alarm);
         std::mem::swap(&mut self.ended, &mut p.ended);
+        // ...and show the incoming one everything that changed meanwhile.
+        self.m.sync_shared();
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
     }
@@ -828,6 +833,7 @@ impl Process {
         }
         // Free its memory and close its files (pipe readers then see EOF).
         self.retired_other += self.m.retired;
+        self.m.sync_shared(); // its last writes to shared memory
         self.m = Machine::new(Memory::new(RAM_BASE, 0));
         self.vfs = Vfs::with_clock(None, self.clock.clone());
         // Orphans: nobody will wait for them, so reap them right away.
@@ -872,6 +878,27 @@ impl Process {
                     self.threads[t].state = TState::Runnable;
                     self.set_ret(t, 0);
                     woken += 1;
+                }
+            }
+        }
+        // A futex in shared memory: waiters in other processes too.
+        if let Some(key) = self.m.mem.shared_key(addr) {
+            for p in self.procs.iter_mut().filter(|p| p.ended.is_none()) {
+                for t in 0..p.threads.len() {
+                    if woken >= n {
+                        return woken as i64;
+                    }
+                    if let TState::Futex { addr: a, bitset: b, .. } = p.threads[t].state {
+                        if b & bitset != 0 && p.m.mem.shared_key(a) == Some(key) {
+                            p.threads[t].state = TState::Runnable;
+                            if t == p.cur {
+                                p.m.cpu.x[0] = 0;
+                            } else {
+                                p.threads[t].cpu.x[0] = 0;
+                            }
+                            woken += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1026,7 +1053,15 @@ impl Process {
         let n = self.m.cpu.x[8];
         let a: [u64; 6] = std::array::from_fn(|i| self.m.cpu.x[i]);
         let tid = self.tid();
+        // A read/write/truncate of shared memory that is also mapped here.
+        let shm = self.m.mem.has_shared() && self.vfs.is_shm(a[0] as i64);
+        if shm {
+            self.m.sync_shared();
+        }
         let flow = self.dispatch(n, a, out);
+        if shm {
+            self.m.sync_shared();
+        }
         if self.trace {
             let r = match &flow {
                 Flow::Ret(r) | Flow::Yield(r) => r.to_string(),
@@ -1172,6 +1207,8 @@ impl Process {
                 1 => self.vfs.fd(fd).map(|f| f.cloexec as i64),                // F_GETFD
                 2 => self.vfs.set_cloexec(fd, a[2] & 1 != 0).map(|_| 0),       // F_SETFD
                 3 => self.vfs.fd(fd).map(|f| f.flags as i64 & !(O_CLOEXEC as i64)), // F_GETFL
+                1033 => self.vfs.seals(fd, Some(a[2] as u32)).map(|_| 0),       // F_ADD_SEALS
+                1034 => self.vfs.seals(fd, None),                                 // F_GET_SEALS
                 4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
                 _ => Err(EINVAL),
             }),
@@ -1184,8 +1221,10 @@ impl Process {
                     self.vfs.set_status_flags(fd, if on { fl | crate::vfs::O_NONBLOCK } else { fl & !crate::vfs::O_NONBLOCK })?;
                     Ok(0)
                 })(),
+                n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 _ => self.vfs.fd(fd).and(Err(ENOTTY)),
             }),
+            nr::MEMFD_CREATE => r(self.read_cstr(a[0]).and_then(|name| self.vfs.memfd(&name, a[1]))),
             nr::GETDENTS64 => r((|| {
                 let recs = self.vfs.getdents(fd, a[2] as usize)?;
                 self.write_bytes(a[1], &recs)?;
@@ -1597,6 +1636,7 @@ impl Process {
             }
             nr::MMAP => r(self.mmap(a)),
             nr::MUNMAP => {
+                self.m.mem.unmap_shared(a[0] & !(PAGE - 1), page_up(a[1]));
                 // Give back space only when it is the most recent mapping.
                 if a[0] == self.mmap_top {
                     self.mmap_top += page_up(a[1]);
@@ -1623,7 +1663,39 @@ impl Process {
         } else {
             self.alloc_mmap(len).ok_or(ENOMEM)?
         };
+        let shared = matches!(flags & 0xf, 1 | 3); // MAP_SHARED, MAP_SHARED_VALIDATE
+        self.m.mem.unmap_shared(at, len);
         self.zero(at, len).map_err(|_| ENOMEM)?;
+        if flags & MAP_ANONYMOUS != 0 && shared {
+            // Shared with children forked later.
+            self.m.mem.map_shared(at, len, crate::memory::Shm::new(len as usize, ""), 0);
+            self.m.sync_shared();
+            return Ok(at as i64);
+        }
+        if flags & MAP_ANONYMOUS == 0 && self.vfs.is_shm(fd) {
+            let obj = self.vfs.shm(fd)?;
+            let ashmem = self.vfs.fd(fd)?.path == "/dev/ashmem";
+            {
+                let o = obj.borrow();
+                if ashmem && (o.is_empty() || off + len > page_up(o.len() as u64)) {
+                    return Err(EINVAL);
+                }
+                const PROT_WRITE: u64 = 2;
+                if shared && a[2] & PROT_WRITE != 0 && o.seals & (crate::vfs::F_SEAL_WRITE | crate::vfs::F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(EPERM);
+                }
+            }
+            if shared {
+                self.m.mem.map_shared(at, len, obj, off);
+                self.m.sync_shared();
+            } else {
+                // Private: a snapshot.
+                let mut buf = vec![0; len as usize];
+                let k = obj.borrow().read_at(off as usize, &mut buf);
+                self.write_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
+            }
+            return Ok(at as i64);
+        }
         if flags & MAP_ANONYMOUS == 0 {
             // File mapping: copy the contents in. Writes are not reflected back
             // to the file (MAP_SHARED write-back comes later).
@@ -1636,6 +1708,37 @@ impl Process {
             self.write_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
         }
         Ok(at as i64)
+    }
+
+    /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
+    fn ashmem_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let obj = self.vfs.shm(fd)?;
+        match cmd {
+            0x4100_7701 => {
+                // SET_NAME
+                let name = self.read_cstr(arg)?;
+                obj.borrow_mut().name = name.chars().take(255).collect();
+                Ok(0)
+            }
+            0x8100_7702 => {
+                // GET_NAME
+                let mut b = obj.borrow().name.clone().into_bytes();
+                b.push(0);
+                self.write_bytes(arg, &b).map(|_| 0)
+            }
+            0x4008_7703 => {
+                // SET_SIZE (the size itself, not a pointer)
+                obj.borrow_mut().set_len(arg as usize);
+                Ok(0)
+            }
+            0x7704 => Ok(obj.borrow().len() as i64), // GET_SIZE
+            0x4008_7705 => Ok(0),                    // SET_PROT_MASK
+            0x7706 => Ok(7),                         // GET_PROT_MASK: read, write, exec
+            0x4008_7707 | 0x4008_7708 => Ok(0),      // PIN (was not purged), UNPIN
+            0x7709 => Ok(1),                         // GET_PIN_STATUS: pinned
+            0x770a => Ok(0),                         // PURGE_ALL_CACHES
+            _ => Err(ENOTTY),
+        }
     }
 
     fn futex(&mut self, a: [u64; 6]) -> Flow {
@@ -1800,6 +1903,7 @@ impl Process {
         };
         let pid = self.next_tid;
         self.next_tid += 1;
+        self.m.sync_shared();
         let mut m = self.m.fork();
         m.cpu.x[0] = 0;
         m.cpu.excl = None;
@@ -1994,7 +2098,7 @@ impl Process {
             return Err(EINVAL);
         }
         // Regular files and directories can't be watched (always ready).
-        if matches!(self.vfs.fd(fd)?.node, crate::vfs::Node::File(_) | crate::vfs::Node::Dir(..)) {
+        if matches!(self.vfs.fd(fd)?.node, crate::vfs::Node::File(_) | crate::vfs::Node::Shm(..) | crate::vfs::Node::Dir(..)) {
             return Err(EPERM);
         }
         let ready = self.vfs.ready_of(fd)?;
@@ -2325,6 +2429,7 @@ impl Process {
         })?;
         // Point of no return: replace the address space and all threads.
         self.retired_other += self.m.retired;
+        self.m.sync_shared();
         self.m = new.m;
         let mut thread = Thread::new(self.pid, self.m.cpu.clone(), 0, self.cur_mask());
         thread.pending = self.threads[self.cur].pending;
@@ -2433,6 +2538,7 @@ fn name(n: u64) -> String {
         RSEQ => "rseq",
         FACCESSAT2 => "faccessat2",
         EVENTFD2 => "eventfd2",
+        MEMFD_CREATE => "memfd_create",
         EPOLL_CREATE1 => "epoll_create1",
         EPOLL_CTL => "epoll_ctl",
         EPOLL_PWAIT => "epoll_pwait",

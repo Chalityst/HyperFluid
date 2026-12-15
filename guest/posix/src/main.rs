@@ -1,6 +1,6 @@
 //! HyperFluid POSIX guest test: files, threads, processes, signals, poll,
-//! time, eventfd/timerfd/epoll and Unix sockets (incl. passing descriptors),
-//! through raw Linux syscalls.
+//! time, eventfd/timerfd/epoll, Unix sockets (incl. passing descriptors) and
+//! shared memory, through raw Linux syscalls.
 //!
 //! Expects to run with a guest root that contains `/input.txt` (written by
 //! the host test) and a copy of itself as `/posix` (for `execve`). Writes
@@ -259,6 +259,31 @@ fn recv_fds(sock: i64, buf: &mut [u8], room: usize, flags: u64) -> (i64, Vec<i32
         }
     }
     (n, fds, msg[6] as u32)
+}
+
+const PROT_RW: u64 = 3;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+const MAP_ANON: u64 = 0x20;
+const EPERM: i64 = 1;
+
+/// A u32 in shared memory at `addr`.
+fn at32(addr: i64) -> &'static AtomicU32 {
+    unsafe { &*(addr as *const AtomicU32) }
+}
+/// Futex ops without FUTEX_PRIVATE: they work across processes.
+fn shared_wait(a: &AtomicU32, val: u32) -> i64 {
+    sys(98, [a as *const _ as u64, 0, val as u64, 0, 0, 0])
+}
+fn shared_wake(a: &AtomicU32) -> i64 {
+    sys(98, [a as *const _ as u64, 1, i32::MAX as u64, 0, 0, 0])
+}
+fn memfd(name: &str, flags: u64) -> i64 {
+    let n = c(name);
+    sys(279, [n.as_ptr() as u64, flags, 0, 0, 0, 0])
+}
+fn pread(fd: i64, buf: &mut [u8], off: u64) -> i64 {
+    sys(67, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, off, 0, 0])
 }
 
 fn exit_now(code: i32) -> ! {
@@ -845,6 +870,107 @@ fn main(args: &[&str]) -> i32 {
     check("... and the next read still gets it", read(sa, &mut buf) == 4 && &buf[..4] == b"peek");
     close(sa);
     close(sb);
+
+    // ---------------- shared memory
+    let page = mmap(4096, PROT_RW, MAP_SHARED | MAP_ANON, -1);
+    let flag = at32(page);
+    let data = at32(page + 4);
+    let child = fork();
+    if child == 0 {
+        sleep_ns(5 * MS);
+        data.store(1234, Relaxed);
+        flag.store(1, Relaxed);
+        shared_wake(flag);
+        // Wait for the parent's answer in the same page.
+        while flag.load(Relaxed) != 2 {
+            shared_wait(flag, 1);
+        }
+        exit_now(if data.load(Relaxed) == 5678 { 0 } else { 1 });
+    }
+    while flag.load(Relaxed) == 0 {
+        shared_wait(flag, 0); // woken by the child, from another process
+    }
+    check("MAP_SHARED|MAP_ANONYMOUS: the parent sees the child's write", data.load(Relaxed) == 1234);
+    data.store(5678, Relaxed);
+    flag.store(2, Relaxed);
+    shared_wake(flag);
+    check("... and the child sees the parent's (futex across processes)", wait(child, 0) == (child, 0));
+
+    // Two processes hammer one counter; they are switched many times
+    // mid-loop, so atomics must hold up across process switches.
+    let counter = unsafe { &*((page + 8) as *const AtomicU64) };
+    const N: u64 = 50_000;
+    let child = fork();
+    if child == 0 {
+        for _ in 0..N {
+            counter.fetch_add(1, Relaxed);
+        }
+        exit_now(0);
+    }
+    for _ in 0..N {
+        counter.fetch_add(1, Relaxed);
+    }
+    wait(child, 0);
+    check("two processes add 50,000 each to a shared counter: 100,000", counter.load(Relaxed) == 2 * N);
+
+    let m = memfd("hf-test", 2); // MFD_ALLOW_SEALING
+    check("memfd_create", m >= 0);
+    check("write to a memfd", write(m, b"hello shared") == 12);
+    check("ftruncate grows it (fstat size 8192)", sys(46, [m as u64, 8192, 0, 0, 0, 0]) == 0 && file_size(m) == 8192);
+    let view = mmap(8192, PROT_RW, MAP_SHARED, m);
+    let bytes = unsafe { core::slice::from_raw_parts_mut(view as *mut u8, 8192) };
+    check("mmap(MAP_SHARED) shows the memfd's contents", &bytes[..12] == b"hello shared");
+    bytes[6..12].copy_from_slice(b"WORLD!");
+    let mut buf = [0u8; 16];
+    check("a store through the mapping is visible to pread", pread(m, &mut buf[..12], 0) == 12 && &buf[..12] == b"hello WORLD!");
+    let snap = mmap(4096, PROT_RW, MAP_PRIVATE, m);
+    unsafe { *(snap as *mut u8) = b'J' };
+    check("MAP_PRIVATE is a private copy", pread(m, &mut buf[..1], 0) == 1 && buf[0] == b'h' && bytes[0] == b'h');
+
+    // Hand the memfd to a child over a socket; it maps it and writes.
+    let (sa, sb) = socketpair(1);
+    let child = fork();
+    if child == 0 {
+        close(m);
+        let (_, fds, _) = recv_fds(sb, &mut buf, 1, 0);
+        let v = mmap(8192, PROT_RW, MAP_SHARED, fds[0] as i64);
+        let s = unsafe { core::slice::from_raw_parts_mut(v as *mut u8, 8192) };
+        s[4096..4100].copy_from_slice(b"kid!");
+        exit_now(0);
+    }
+    send_fds(sa, b"m", &[m as i32]);
+    wait(child, 0);
+    check("a child that received the memfd writes into our mapping", &bytes[4096..4100] == b"kid!");
+    close(sa);
+    close(sb);
+
+    check("F_ADD_SEALS(write, grow, shrink)", sys(25, [m as u64, 1033, 8 | 4 | 2, 0, 0, 0]) == 0);
+    check("F_GET_SEALS", sys(25, [m as u64, 1034, 0, 0, 0, 0]) == 14);
+    check("a sealed memfd refuses writes and resizing", write(m, b"x") == -EPERM && sys(46, [m as u64, 100, 0, 0, 0, 0]) == -EPERM);
+    let plain = memfd("plain", 1); // MFD_CLOEXEC, no sealing
+    check("without MFD_ALLOW_SEALING, seals can't be added", sys(25, [plain as u64, 1033, 8, 0, 0, 0]) == -EPERM);
+    close(plain);
+    close(m);
+
+    // Android's ashmem.
+    let ash = open("/dev/ashmem", O_RDWR);
+    let name = b"hf-region\0";
+    sys(29, [ash as u64, 0x4100_7701, name.as_ptr() as u64, 0, 0, 0]); // ASHMEM_SET_NAME
+    sys(29, [ash as u64, 0x4008_7703, 4096, 0, 0, 0]); // ASHMEM_SET_SIZE
+    check("ashmem: SET_SIZE then GET_SIZE", sys(29, [ash as u64, 0x7704, 0, 0, 0, 0]) == 4096);
+    let mut got = [0u8; 256];
+    sys(29, [ash as u64, 0x8100_7702, got.as_mut_ptr() as u64, 0, 0, 0]); // ASHMEM_GET_NAME
+    check("ashmem: GET_NAME", got.starts_with(b"hf-region\0"));
+    let reg = mmap(4096, PROT_RW, MAP_SHARED, ash);
+    let child = fork();
+    if child == 0 {
+        at32(reg).store(0xA5A5, Relaxed);
+        exit_now(0);
+    }
+    wait(child, 0);
+    check("ashmem region shared with a child", at32(reg).load(Relaxed) == 0xA5A5);
+    check("mapping more than the ashmem size fails", mmap(8192, PROT_RW, MAP_SHARED, ash) < 0);
+    close(ash);
 
     // ---------------- setitimer / SIGALRM
     static ALRM: AtomicU64 = AtomicU64::new(0);
