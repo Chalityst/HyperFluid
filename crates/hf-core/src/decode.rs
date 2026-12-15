@@ -102,6 +102,8 @@ pub enum Op {
     MulHigh { signed: bool, rd: u8, rn: u8, rm: u8 },
     Div { sf: bool, signed: bool, rd: u8, rn: u8, rm: u8 },
     ShiftV { sf: bool, shift: Shift, rd: u8, rn: u8, rm: u8 },
+    /// CRC32{B,H,W,X} / CRC32C{B,H,W,X}: `size` is log2 of the data bytes.
+    Crc32 { castagnoli: bool, size: u8, rd: u8, rn: u8, rm: u8 },
     CondSel { sf: bool, inv: bool, inc: bool, cond: u8, rd: u8, rn: u8, rm: u8 },
     CondCmp { sf: bool, sub: bool, imm: bool, rn: u8, rm: u8, nzcv: u8, cond: u8 },
     Clz { sf: bool, rd: u8, rn: u8 },
@@ -471,6 +473,8 @@ pub fn decode(i: u32) -> Op {
             2 => Op::Div { sf, signed: false, rd, rn, rm },
             3 => Op::Div { sf, signed: true, rd, rn, rm },
             8..=11 => Op::ShiftV { sf, shift: shift_of(bits(i, 11, 10)), rd, rn, rm },
+            // (64-bit data only with sf = 1, smaller data only with sf = 0)
+            op @ 16..=23 if ((op & 3) == 3) == sf => Op::Crc32 { castagnoli: op & 4 != 0, size: (op & 3) as u8, rd, rn, rm },
             _ => und,
         };
     }

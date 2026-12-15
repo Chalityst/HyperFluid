@@ -7,11 +7,22 @@
 //! min/max, saturating float-to-int conversion).
 //!
 //! Not yet supported: half precision, fixed-point scalar conversions,
-//! polynomial multiply-long, saturating shifts by register, crypto.
+//! saturating shifts by register, crypto.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::bits::{bit, bits, sext};
+
+/// Carry-less (polynomial over GF(2)) product of two 64-bit values.
+fn clmul(a: u64, b: u64) -> u128 {
+    let mut r = 0u128;
+    for i in 0..64 {
+        if b >> i & 1 != 0 {
+            r ^= (a as u128) << i;
+        }
+    }
+    r
+}
 use crate::decode::{extend_of, Extend, Index};
 use crate::machine::{Fault, Machine};
 
@@ -1205,6 +1216,21 @@ impl Machine {
             }
             V3Diff { q, u, size, opc, rd, rn, rm } => {
                 let (n, m, d) = (self.cpu.vr[rn as usize], self.cpu.vr[rm as usize], self.cpu.vr[rd as usize]);
+                if opc == 0b1110 && !u && (size == 0 || size == 3) {
+                    // PMULL{2}: carry-less multiply, 8x8 -> 16 bits per lane,
+                    // or one 64x64 -> 128 (the crypto extension's form).
+                    let half = if q { 1 } else { 0 };
+                    self.cpu.vr[rd as usize] = if size == 3 {
+                        clmul(elem(n, 3, half), elem(m, 3, half))
+                    } else {
+                        let mut r = 0u128;
+                        for i in 0..8 {
+                            set_elem(&mut r, 1, i, clmul(elem(n, 0, i + 8 * half), elem(m, 0, i + 8 * half)) as u64);
+                        }
+                        r
+                    };
+                    return Ok(());
+                }
                 if size == 3 {
                     return Err(self.und(pc));
                 }

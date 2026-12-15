@@ -6,14 +6,17 @@ A high-performance Android emulator written from scratch in Rust.
 > by a real compiler, including floating-point/NEON code, files, threads and
 > processes. Real dynamically linked programs work too: Alpine Linux's
 > BusyBox shell runs pipelines like `seq 1 2000 | sort -rn | head -1` through
-> musl's own dynamic linker. It does not boot Android yet.
+> musl's own dynamic linker. **Real Android 14 binaries run**: `toybox` and
+> the `mksh` shell from Google's AOSP ARM64 image, through Android's own
+> dynamic linker (`linker64`), bionic and the Scudo allocator. It does not
+> boot Android yet.
 
 ## Why from scratch
 
 Android apps are ARM64 Linux processes. HyperFluid builds up in layers so each
 one can be measured and optimized on its own:
 
-1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done; half precision and crypto to do)*
+1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done, incl. CRC32 and PMULL; half precision and the AES/SHA crypto instructions to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED) and the Binder driver work; internet sockets and the MMU to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
@@ -29,13 +32,15 @@ one can be measured and optimized on its own:
 
 ```
 crates/
-  hf-core/   CPU, decoder, FP/SIMD, memory, ELF loader, Linux process layer, filesystem, test assembler
-  hf-cli/    `hf` binary: run programs, benchmark
+  hf-core/   CPU, decoder, FP/SIMD, memory, ELF loader, Linux process layer, filesystem, Binder,
+             Android image reader (GPT, dynamic partitions, sparse, ext4, APEX), test assembler
+  hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
 guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
   fpsimd/    floating-point/NEON test program (AArch64, hardware float, auto-vectorized)
   posix/     files, threads, processes, signals, time, epoll, sockets, shared memory and Binder test program (raw syscalls)
+  fetch-alpine.sh, fetch-android.sh   set up the opt-in real-distribution tests
 ```
 
 Key design choices in `hf-core`:
@@ -80,6 +85,27 @@ HF_ALPINE_ROOT=/path/to/alpine-root cargo test --test alpine
 The script turns the tarball's symlinks (`/bin/sh` -> `/bin/busybox`, ...) into
 hard links inside the root, so the root also works on Windows, where creating
 symlinks needs Developer Mode.
+
+### Android
+
+A second opt-in test runs real Android 14 programs: `toybox` (`echo`, `uname`,
+`ls`, `cat`, `sha256sum`) and Android's shell, through Android's dynamic linker
+and bionic. `guest/fetch-android.sh` downloads Google's AOSP ARM64 emulator
+image (about 672 MiB, SHA-1 checked against Google's catalog; the image is
+under the Android SDK License Agreement), extracts the `system`, `system_ext`,
+`product` and `vendor` partitions and every uncompressed APEX into `/apex` with
+`hf image`, then runs `linkerconfig` as `init` would:
+
+```sh
+cargo build --release
+./guest/fetch-android.sh /path/to/android-root
+HF_ANDROID_ROOT=/path/to/android-root cargo test --release --test android
+```
+
+Android's allocator reserves about 8 GiB of address space at startup, so these
+runs use `--mem 12288` (12 GiB of guest RAM; only touched pages are committed,
+so a run takes about 0.25 s). Until guest memory is paged, a forked Android
+process would need another 12 GiB, so Android pipelines don't work yet.
 
 ## Supported AArch64 subset
 
@@ -132,8 +158,12 @@ saturating shifts by register; MMU and exception levels.
   `ppoll`/`pselect6` (pipes block; files are always ready). Permissions are
   not modeled yet.
 - **Memory:** `brk`, anonymous and file-backed `mmap` (regular files are
-  copied in; `MAP_SHARED` writes to them are not written back yet), `munmap`,
-  `mprotect`/`madvise` (no-ops: there is no MMU yet).
+  copied in; `MAP_SHARED` writes to them are not written back yet), `munmap`
+  (freed space is reused: holes are merged and handed out again), `mremap`
+  (shrink, move, grow, `MREMAP_FIXED`), `mprotect`/`madvise` (no-ops: there is
+  no MMU yet). Top Byte Ignore as on Linux: data addresses' top byte is a tag
+  (Android tags heap pointers). New mappings only clear pages that were ever
+  written, so a multi-GiB `PROT_NONE` reservation costs nothing.
 - **Shared memory:** `MAP_SHARED | MAP_ANONYMOUS` (shared with children),
   `memfd_create` (read/write/`pread`/`ftruncate`, seals via `F_ADD_SEALS`), and
   Android's `/dev/ashmem` (`ASHMEM_SET_NAME`/`SET_SIZE`/pinning ioctls), all
@@ -199,6 +229,10 @@ saturating shifts by register; MMU and exception levels.
   with a security context, and `poll`/`epoll` on the device. Transactions
   are copied straight into the receiver's `mmap` of the device. Not yet:
   `BR_SPAWN_LOOPER`, freezing, priority inheritance.
+- **Android bits:** `statfs`/`fstatfs`, the scheduler-policy calls,
+  `readlink` of `/proc/self/{exe,fd/N}`, `chmod`/`chown` family (accepted; the
+  host keeps no Linux modes), `capget`/`capset`, `rt_tgsigqueueinfo`,
+  `prctl(PR_{SET,GET}_TAGGED_ADDR_CTRL)`, pipe-size `fcntl`s.
 - **Other:** `uname`, `getrandom`, `sysinfo`, `prlimit64`,
   ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
   syscalls return `ENOSYS`; run with `--strace` to see them.
@@ -223,6 +257,28 @@ Run Alpine's BusyBox (after `./guest/fetch-alpine.sh`):
 ```sh
 hf run --root /path/to/alpine-root /bin/sh -- -c 'ls /bin | wc -l; echo hi | tr a-z A-Z'
 ```
+
+Run Android's toybox (after `./guest/fetch-android.sh`):
+
+```sh
+hf run --mem 12288 --root /path/to/android-root /system/bin/toybox -- ls /system
+```
+
+Look inside Android images: `hf image` reads GPT disks, dynamic partitions
+(`super`, LP metadata), Android sparse images, ext4 (extents, block maps,
+inline data, htree directories read linearly) and APEX packages (their
+uncompressed `apex_payload.img`):
+
+```sh
+hf image system.img                                  # list partitions
+hf image system.img --part system ls /system/bin     # list a directory
+hf image system.img --part vendor extract / out/vendor
+hf image com.android.runtime.apex extract / out/apex/com.android.runtime
+```
+
+Where the host can't create symlinks (Windows without Developer Mode),
+`extract` writes them to a `.symlinks` table that HyperFluid's file system
+reads (and guest `symlink()` calls fall back to).
 
 To rebuild the guest programs (needs
 `rustup target add aarch64-unknown-none-softfloat aarch64-unknown-none`):

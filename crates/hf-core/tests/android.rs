@@ -1,0 +1,60 @@
+//! Opt-in: real Android 14 programs (bionic) through Android's own dynamic
+//! linker, from Google's AOSP ARM64 emulator image:
+//!
+//!   cargo build --release
+//!   ./guest/fetch-android.sh /path/to/android-root
+//!   HF_ANDROID_ROOT=/path/to/android-root cargo test --release --test android
+//!
+//! Android's allocator (Scudo) reserves about 8 GiB of address space at
+//! startup, so these runs use 12 GiB of guest RAM (only touched pages are
+//! committed). Skipped (passes trivially) when HF_ANDROID_ROOT is not set.
+
+use std::path::{Path, PathBuf};
+
+use hf_core::linux::{Outcome, Process};
+
+const RAM: usize = 12 << 30;
+
+fn root() -> Option<PathBuf> {
+    let r = PathBuf::from(std::env::var_os("HF_ANDROID_ROOT")?);
+    if !r.join("system/bin/toybox").is_file() {
+        panic!("HF_ANDROID_ROOT={} has no system/bin/toybox", r.display());
+    }
+    Some(r)
+}
+
+fn run(root: &Path, exe: &str, args: &[&str]) -> (Outcome, String) {
+    let bin = std::fs::read(root.join(exe.trim_start_matches('/'))).unwrap();
+    let mut argv = vec![exe];
+    argv.extend(args);
+    let env = ["PATH=/system/bin", "ANDROID_ROOT=/system", "HOME=/"];
+    let mut p = Process::from_elf(&bin, &argv, &env, RAM, Some(root.to_path_buf())).unwrap();
+    let mut out = Vec::new();
+    let r = p.run(&mut out, 2_000_000_000).unwrap_or_else(|f| panic!("{exe} {args:?} faulted: {f}"));
+    (r, String::from_utf8_lossy(&out).into_owned())
+}
+
+#[test]
+fn toybox_and_shell_through_bionic() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
+        return;
+    };
+    let toybox = |args: &[&str]| run(&root, "/system/bin/toybox", args);
+    assert_eq!(toybox(&["echo", "hello from android"]), (Outcome::Exited(0), "hello from android\n".into()));
+    let (r, out) = toybox(&["uname", "-m"]);
+    assert_eq!((r, out.as_str()), (Outcome::Exited(0), "aarch64\n"));
+    let (r, out) = toybox(&["ls", "/system"]);
+    assert_eq!(r, Outcome::Exited(0));
+    assert!(out.contains("lib64") && out.contains("bin"), "{out}");
+    let (r, out) = toybox(&["cat", "/system/build.prop"]);
+    assert_eq!(r, Outcome::Exited(0));
+    assert!(out.contains("ro.build.version.sdk=34"), "{}", &out[..out.len().min(400)]);
+    let (r, out) = toybox(&["sha256sum", "/system/build.prop"]);
+    assert_eq!(r, Outcome::Exited(0));
+    assert_eq!(out.len(), 64 + 2 + "/system/build.prop".len() + 1, "{out}");
+    // Android's shell (mksh), a builtin-only script (no fork yet: each
+    // process would need its own copy of the 12 GiB flat RAM).
+    let (r, out) = run(&root, "/system/bin/sh", &["-c", "x=6; echo shell $((x*7))"]);
+    assert_eq!((r, out.as_str()), (Outcome::Exited(0), "shell 42\n"));
+}

@@ -194,6 +194,9 @@ pub struct Vfs {
     pub clock: Clock,
     /// Listening Unix-socket names (shared by the whole guest).
     pub sockets: Registry,
+    /// Guest symlinks the host can't hold (Windows without Developer
+    /// Mode): guest path -> target, kept in `<root>/.symlinks`.
+    links: Links,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
 }
@@ -229,6 +232,42 @@ pub const F_SEAL_GROW: u32 = 4;
 pub const F_SEAL_WRITE: u32 = 8;
 pub const F_SEAL_FUTURE_WRITE: u32 = 16;
 
+/// Guest symlinks kept in a table (see [`Vfs::symlink`]).
+pub type Links = Rc<RefCell<std::collections::BTreeMap<String, String>>>;
+
+/// Name of a symlink table: in the root, or in a directory up to two
+/// levels under it (paths there are relative to that directory, as
+/// `hf image extract` writes them for each partition or APEX).
+pub const SYMLINK_TABLE: &str = ".symlinks";
+
+fn load_links(root: Option<&Path>) -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    let Some(root) = root else { return m };
+    let mut tables = vec![(String::new(), root.join(SYMLINK_TABLE))];
+    let mut dirs = vec![(String::new(), root.to_path_buf(), 0)];
+    while let Some((g, dir, depth)) = dirs.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let g = format!("{g}/{}", e.file_name().to_string_lossy());
+                tables.push((g.clone(), e.path().join(SYMLINK_TABLE)));
+                if depth < 1 {
+                    dirs.push((g, e.path(), depth + 1));
+                }
+            }
+        }
+    }
+    for (prefix, file) in tables {
+        let Ok(text) = fs::read_to_string(&file) else { continue };
+        for line in text.lines() {
+            if let Some((p, t)) = line.split_once(" -> ") {
+                m.insert(normalize("/", &format!("{prefix}{p}")), t.to_string());
+            }
+        }
+    }
+    m
+}
+
 pub enum WriteTo<'a> {
     /// Bytes for the process's stdout/stderr sink.
     Out(&'a [u8]),
@@ -241,6 +280,7 @@ impl Vfs {
     }
 
     pub fn with_clock(root: Option<PathBuf>, clock: Clock) -> Self {
+        let root_dir = root.clone();
         let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false });
         Self {
             root,
@@ -250,6 +290,7 @@ impl Vfs {
             clock,
             sockets: Rc::new(RefCell::new(HashMap::new())),
             binder: Default::default(),
+            links: Rc::new(RefCell::new(load_links(root_dir.as_deref()))),
         }
     }
 
@@ -299,17 +340,22 @@ impl Vfs {
             if todo.iter().all(|c| c.is_empty() || c == ".") && !follow_last {
                 break;
             }
-            let host = self.map(&done.join("/"))?;
-            let Ok(md) = fs::symlink_metadata(&host) else { continue };
-            if !is_link(&md) {
-                continue;
-            }
+            let g = format!("/{}", done.join("/"));
+            let target = match self.links.borrow().get(&g) {
+                Some(t) => t.clone(),
+                None => {
+                    let host = self.map(&g)?;
+                    let Ok(md) = fs::symlink_metadata(&host) else { continue };
+                    if !is_link(&md) {
+                        continue;
+                    }
+                    fs::read_link(&host).map_err(|e| io_errno(&e))?.to_string_lossy().replace('\\', "/")
+                }
+            };
             hops += 1;
             if hops > MAX_HOPS {
                 return Err(ELOOP);
             }
-            let target = fs::read_link(&host).map_err(|e| io_errno(&e))?;
-            let target = target.to_string_lossy().replace('\\', "/");
             done.pop();
             if target.starts_with('/') {
                 done.clear();
@@ -458,6 +504,7 @@ impl Vfs {
             clock: self.clock.clone(),
             sockets: self.sockets.clone(),
             binder: self.binder.clone(),
+            links: self.links.clone(),
         })
     }
 
@@ -717,6 +764,9 @@ impl Vfs {
     /// `lstat`: like [`Vfs::stat_path`], but a final symlink is reported itself.
     pub fn lstat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, false)?;
+        if let Some(t) = self.links.borrow().get(&real) {
+            return Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: t.len() as u64, mtime: 0, rdev: 0 });
+        }
         let host = self.map(&real)?;
         match fs::symlink_metadata(&host) {
             Ok(md) if is_link(&md) => {
@@ -729,6 +779,9 @@ impl Vfs {
 
     /// The target of the symlink at `gpath`, as stored (guest syntax).
     pub fn readlink(&self, gpath: &str) -> Result<String, i64> {
+        if let Some(t) = self.links.borrow().get(&self.walk(gpath, false)?) {
+            return Ok(t.clone());
+        }
         let host = self.host(gpath, false)?;
         let md = fs::symlink_metadata(&host).map_err(|e| io_errno(&e))?;
         if !is_link(&md) {
@@ -739,17 +792,35 @@ impl Vfs {
     }
 
     /// Create a symlink at `gpath` pointing to `target` (interpreted in the guest).
+    /// Where the host can't make symlinks (Windows without Developer Mode
+    /// or admin rights), the link goes in the guest's symlink table.
     pub fn symlink(&self, target: &str, gpath: &str) -> Result<(), i64> {
-        let host = self.host(gpath, false)?;
-        if fs::symlink_metadata(&host).is_ok() {
+        let real = self.walk(gpath, false)?;
+        let host = self.map(&real)?;
+        if fs::symlink_metadata(&host).is_ok() || self.links.borrow().contains_key(&real) {
             return Err(EEXIST);
+        }
+        if !host.parent().is_some_and(Path::is_dir) {
+            return Err(ENOENT);
         }
         #[cfg(unix)]
         let r = std::os::unix::fs::symlink(target, &host);
-        // Windows needs Developer Mode (or admin) for symlinks: EPERM otherwise.
         #[cfg(windows)]
         let r = std::os::windows::fs::symlink_file(target.replace('/', "\\"), &host);
-        r.map_err(|e| if e.kind() == ErrorKind::PermissionDenied { EPERM } else { io_errno(&e) })
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) => {
+                self.links.borrow_mut().insert(real, target.to_string());
+                self.save_links()
+            }
+            Err(e) => Err(io_errno(&e)),
+        }
+    }
+
+    fn save_links(&self) -> Result<(), i64> {
+        let Some(root) = &self.root else { return Ok(()) };
+        let text: String = self.links.borrow().iter().map(|(p, t)| format!("{p} -> {t}\n")).collect();
+        fs::write(root.join(SYMLINK_TABLE), text).map_err(|e| io_errno(&e))
     }
 
     /// Hard link `to` -> the file at `from`.
@@ -788,6 +859,7 @@ impl Vfs {
             }
             (f.path.clone(), self.host(&f.path, true).ok())
         };
+        let links = self.links.clone();
         let f = self.fd_mut(fd)?;
         let Node::Dir(entries, pos) = &mut f.node else { unreachable!() };
         if entries.is_none() {
@@ -808,6 +880,15 @@ impl Vfs {
                         (ino(&normalize(gpath, &name)), dt, name)
                     })
                     .collect();
+                // Symlinks from the table, and the table itself hidden.
+                let prefix = if gpath == "/" { "/".to_string() } else { format!("{gpath}/") };
+                for (p, _) in links.borrow().range(prefix.clone()..) {
+                    let Some(rest) = p.strip_prefix(&prefix) else { break };
+                    if !rest.is_empty() && !rest.contains('/') && !names.iter().any(|n| n.2 == rest) {
+                        names.push((ino(p), 10, rest.to_string()));
+                    }
+                }
+                names.retain(|n| n.2 != SYMLINK_TABLE);
                 names.sort_by(|a, b| a.2.cmp(&b.2));
                 v.extend(names);
             }
@@ -841,6 +922,14 @@ impl Vfs {
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
+        let real = self.walk(gpath, false)?;
+        if self.links.borrow().contains_key(&real) {
+            if dir {
+                return Err(ENOTDIR);
+            }
+            self.links.borrow_mut().remove(&real);
+            return self.save_links();
+        }
         let h = self.host(gpath, false)?;
         let md = fs::symlink_metadata(&h).map_err(|e| io_errno(&e))?;
         if dir {

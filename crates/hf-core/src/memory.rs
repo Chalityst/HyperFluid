@@ -21,6 +21,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const PAGE_SHIFT: u32 = 12;
+/// Address bits that select memory (the top byte is ignored).
+pub const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 const PAGE: usize = 1 << PAGE_SHIFT;
 
 /// A shared memory object: the contents of a memfd or ashmem region, or of
@@ -152,6 +154,11 @@ impl Memory {
                 keep.push(m);
                 continue;
             }
+            // The unmapped part becomes private memory that may hold data.
+            let (a, b) = (addr.max(lo), end.min(hi));
+            for t in &mut self.touched[((a - self.base) >> PAGE_SHIFT) as usize..((b - self.base) >> PAGE_SHIFT) as usize] {
+                *t = true;
+            }
             if lo < addr {
                 keep.push(m.slice(lo, addr));
             }
@@ -249,7 +256,9 @@ impl Memory {
 
     #[inline(always)]
     fn index(&self, addr: u64, len: usize) -> Result<usize, u64> {
-        let off = addr.wrapping_sub(self.base);
+        // Top Byte Ignore (on for user space in Linux): bits 63..56 are a
+        // tag, not part of the address. Android tags heap pointers.
+        let off = (addr & TAG_MASK).wrapping_sub(self.base);
         if self.data.len() >= len && off <= (self.data.len() - len) as u64 {
             Ok(off as usize)
         } else {
@@ -267,6 +276,33 @@ impl Memory {
                 *t = true;
             }
         }
+    }
+
+    /// Zero `[addr, addr + len)`. Pages never written are zero already, so
+    /// only written ones are cleared (a huge `PROT_NONE` reservation costs
+    /// nothing). Returns the ranges cleared.
+    pub fn zero(&mut self, addr: u64, len: u64) -> Result<Vec<(u64, usize)>, u64> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let i = self.index(addr, len as usize)?;
+        let end = i + len as usize;
+        let mut cleared = Vec::new();
+        let mut p = i;
+        while p < end {
+            let page = p >> PAGE_SHIFT;
+            let stop = ((page + 1) << PAGE_SHIFT).min(end);
+            if self.touched[page] {
+                self.data[p..stop].fill(0);
+                cleared.push((self.base + p as u64, stop - p));
+                // A whole page cleared is all zeros again.
+                if p & (PAGE - 1) == 0 && stop & (PAGE - 1) == 0 {
+                    self.touched[page] = false;
+                }
+            }
+            p = stop;
+        }
+        Ok(cleared)
     }
 
     pub fn slice(&self, addr: u64, len: usize) -> Result<&[u8], u64> {

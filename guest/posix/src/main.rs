@@ -1064,6 +1064,17 @@ fn main(args: &[&str]) -> i32 {
     close(sa);
     close(sb);
 
+    // ---------------- mremap
+    let small = mmap(8192, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    unsafe { core::ptr::write_bytes(small as *mut u8, 0x5a, 8192) };
+    let big = sys(216, [small as u64, 8192, 65536, 1, 0, 0]); // MREMAP_MAYMOVE
+    let grown = unsafe { core::slice::from_raw_parts(big as *const u8, 65536) };
+    check("mremap grows a mapping, keeping its contents", big > 0 && grown[..8192].iter().all(|&b| b == 0x5a) && grown[8192..].iter().all(|&b| b == 0));
+    check("mremap shrinks in place", sys(216, [big as u64, 65536, 4096, 0, 0, 0]) == big);
+    let dest = mmap(4096, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    let moved = sys(216, [big as u64, 4096, 4096, 3, dest as u64, 0]); // MAYMOVE | FIXED
+    check("mremap(MREMAP_FIXED) moves it to the given address", moved == dest && unsafe { *(dest as *const u8) } == 0x5a);
+
     // ---------------- shared memory
     let page = mmap(4096, PROT_RW, MAP_SHARED | MAP_ANON, -1);
     let flag = at32(page);

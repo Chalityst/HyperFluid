@@ -87,6 +87,10 @@ pub fn mul(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
 pub fn udiv(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     0x1AC0_0800 | sf(is64) | (rm << 16) | (rn << 5) | rd
 }
+/// CRC32{B,H,W,X} (`castagnoli`: CRC32C*); `size` = log2 of data bytes.
+pub fn crc32(castagnoli: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_4000 | sf(size == 3) | (rm << 16) | ((castagnoli as u32) << 12) | (size << 10) | (rn << 5) | rd
+}
 pub fn sdiv(is64: bool, rd: u32, rn: u32, rm: u32) -> u32 {
     0x1AC0_0C00 | sf(is64) | (rm << 16) | (rn << 5) | rd
 }

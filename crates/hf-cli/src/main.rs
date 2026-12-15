@@ -16,6 +16,9 @@ USAGE:
         linker and libraries of dynamically linked programs). With --root,
         <program> may be a guest path such as /bin/busybox.
         --strace prints every syscall. Arguments after `--` go to the guest.
+    hf image <file> [--part NAME] [ls PATH | extract PATH DEST]
+        Look inside an Android disk image (GPT, ext4, sparse): list its
+        partitions, list a directory, or copy a tree out to a host folder.
     hf bench [--iters N]
         Run a tight arithmetic loop and report interpreter speed (MIPS).
 ";
@@ -125,11 +128,60 @@ fn cmd_bench(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_image(args: &[String]) -> Result<i32, String> {
+    use hf_core::ext4;
+    let file = std::path::PathBuf::from(args.first().ok_or("hf image needs a file")?);
+    let mut rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let part = match rest.iter().position(|a| *a == "--part") {
+        Some(i) => {
+            let p = rest.get(i + 1).copied().ok_or("--part needs a name")?;
+            rest.drain(i..i + 2);
+            Some(p)
+        }
+        None => None,
+    };
+    let err = |e: std::io::Error| e.to_string();
+    match rest.as_slice() {
+        [] => {
+            let parts = ext4::partitions(&file).map_err(err)?;
+            if parts.is_empty() {
+                println!("(no partition table: a bare filesystem)");
+            }
+            for (name, off, len) in parts {
+                println!("{name:<16} offset {off:>12}  size {len:>12}");
+            }
+        }
+        ["ls", path] => {
+            let mut fs = ext4::open_image(&file, part).map_err(err)?;
+            let dir = fs.lookup(path).map_err(err)?;
+            for (name, ino) in fs.read_dir(&dir).map_err(err)? {
+                let n = fs.inode(ino).map_err(err)?;
+                let kind = match n.kind() {
+                    ext4::S_IFDIR => "dir ",
+                    ext4::S_IFLNK => "link",
+                    _ => "file",
+                };
+                let extra = if n.kind() == ext4::S_IFLNK { format!(" -> {}", String::from_utf8_lossy(&fs.read_file(&n).map_err(err)?)) } else { String::new() };
+                println!("{kind} {:>10}  {name}{extra}", n.size);
+            }
+        }
+        ["extract", path, dest] => {
+            let mut fs = ext4::open_image(&file, part).map_err(err)?;
+            let t = Instant::now();
+            let (files, dirs, links) = ext4::extract(&mut fs, path, std::path::Path::new(dest)).map_err(err)?;
+            println!("extracted {files} files, {dirs} directories, {links} symlinks in {:.1}s", t.elapsed().as_secs_f64());
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("run") => cmd_run(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("image") => cmd_image(&args[1..]),
         _ => {
             eprint!("{USAGE}");
             Ok(2)

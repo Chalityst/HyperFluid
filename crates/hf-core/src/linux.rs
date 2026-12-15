@@ -26,6 +26,7 @@
 //! RAM_BASE ... image ... brk heap -> ......... <- mmap area (dynamic linker, libraries) | stack | RAM top
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,6 +68,15 @@ mod nr {
     pub const SYMLINKAT: u64 = 36;
     pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
+    pub const STATFS: u64 = 43;
+    pub const FCHMOD: u64 = 52;
+    pub const FCHMODAT: u64 = 53;
+    pub const FCHOWNAT: u64 = 54;
+    pub const FCHOWN: u64 = 55;
+    pub const CAPGET: u64 = 90;
+    pub const CAPSET: u64 = 91;
+    pub const FCHMODAT2: u64 = 452;
+    pub const FSTATFS: u64 = 44;
     pub const FTRUNCATE: u64 = 46;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
@@ -99,7 +109,13 @@ mod nr {
     pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const GETTIMEOFDAY: u64 = 169;
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
     pub const SCHED_GETAFFINITY: u64 = 123;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
     pub const SCHED_YIELD: u64 = 124;
     pub const KILL: u64 = 129;
     pub const TKILL: u64 = 130;
@@ -143,6 +159,8 @@ mod nr {
     pub const RECVMSG: u64 = 212;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
+    pub const MREMAP: u64 = 216;
+    pub const RT_TGSIGQUEUEINFO: u64 = 240;
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
@@ -318,6 +336,8 @@ struct Parked {
     brk: u64,
     mmap_top: u64,
     mmap_floor: u64,
+    /// Unmapped holes above `mmap_top`: start -> length.
+    mmap_holes: BTreeMap<u64, u64>,
     exe: String,
     last_exit: i32,
     sigact: [SigAct; 65],
@@ -341,6 +361,8 @@ pub struct Process {
     /// Next free address below which `mmap` allocates (grows down).
     mmap_top: u64,
     mmap_floor: u64,
+    /// Unmapped holes above `mmap_top`: start -> length.
+    mmap_holes: BTreeMap<u64, u64>,
     exe: String,
     last_exit: i32,
     /// Signal actions, as set by `rt_sigaction`.
@@ -388,6 +410,7 @@ impl Process {
             brk: brk_start,
             mmap_top: top.saturating_sub(STACK_SIZE).max(brk_start) & !(PAGE - 1),
             mmap_floor: brk_start + BRK_MAX,
+            mmap_holes: BTreeMap::new(),
             exe: String::new(),
             last_exit: 0,
             sigact: [SigAct::default(); 65],
@@ -425,6 +448,7 @@ impl Process {
         std::mem::swap(&mut self.brk, &mut p.brk);
         std::mem::swap(&mut self.mmap_top, &mut p.mmap_top);
         std::mem::swap(&mut self.mmap_floor, &mut p.mmap_floor);
+        std::mem::swap(&mut self.mmap_holes, &mut p.mmap_holes);
         std::mem::swap(&mut self.exe, &mut p.exe);
         std::mem::swap(&mut self.last_exit, &mut p.last_exit);
         std::mem::swap(&mut self.sigact, &mut p.sigact);
@@ -537,15 +561,67 @@ impl Process {
     }
 
     fn zero(&mut self, addr: u64, len: u64) -> Result<(), u64> {
-        self.m.load(addr, &vec![0; len as usize])
+        self.m.zero(addr, len)
     }
 
+    /// Address space for a new mapping: the highest hole that fits, else
+    /// below everything mapped so far.
     fn alloc_mmap(&mut self, len: u64) -> Option<u64> {
+        if let Some((&s, &l)) = self.mmap_holes.iter().rev().find(|(_, &l)| l >= len) {
+            self.mmap_holes.remove(&s);
+            if l > len {
+                self.mmap_holes.insert(s, l - len);
+            }
+            return Some(s + l - len);
+        }
         if self.mmap_top < self.mmap_floor + len {
             return None;
         }
         self.mmap_top -= len;
         Some(self.mmap_top)
+    }
+
+    /// `munmap`: the range becomes a hole (merged with its neighbours, and
+    /// given back to the free space below `mmap_top` when it reaches it).
+    fn free_mmap(&mut self, addr: u64, len: u64) {
+        let (mut s, mut e) = (addr.max(self.mmap_top), addr.saturating_add(len));
+        if s >= e {
+            return;
+        }
+        let touching: Vec<(u64, u64)> = self.mmap_holes.range(..=e).filter(|(&hs, &hl)| hs + hl >= s).map(|(&a, &b)| (a, b)).collect();
+        for (hs, hl) in touching {
+            self.mmap_holes.remove(&hs);
+            s = s.min(hs);
+            e = e.max(hs + hl);
+        }
+        if s == self.mmap_top {
+            self.mmap_top = e;
+        } else {
+            self.mmap_holes.insert(s, e - s);
+        }
+    }
+
+    /// `MAP_FIXED`: the range is in use now, wherever it is.
+    fn take_fixed(&mut self, addr: u64, len: u64) {
+        let end = addr + len;
+        if addr < self.mmap_top && end > self.mmap_floor {
+            // Below everything mapped: lower the top, keeping the gap as a hole.
+            let old = self.mmap_top;
+            self.mmap_top = addr.max(self.mmap_floor);
+            if end < old {
+                self.free_mmap(end, old - end);
+            }
+        }
+        let over: Vec<(u64, u64)> = self.mmap_holes.range(..end).filter(|(&hs, &hl)| hs + hl > addr).map(|(&a, &b)| (a, b)).collect();
+        for (hs, hl) in over {
+            self.mmap_holes.remove(&hs);
+            if hs < addr {
+                self.mmap_holes.insert(hs, addr - hs);
+            }
+            if hs + hl > end {
+                self.mmap_holes.insert(end, hs + hl - end);
+            }
+        }
     }
 
     // ---------------------------------------------------------- guest memory helpers
@@ -1032,6 +1108,9 @@ impl Process {
     /// one (Android's runtime relies on this), else kill the process. `None`
     /// means the first process crashed: the run ends with the fault.
     fn fault(&mut self, f: Fault) -> Option<Flow> {
+        if self.trace {
+            eprintln!("[strace {}] fault: {f}", self.tid());
+        }
         let (sig, pc, addr) = match f {
             Fault::Unmapped { addr, pc } => (SIGSEGV, pc, addr),
             Fault::Undefined { pc, .. } => (SIGILL, pc, pc),
@@ -1207,6 +1286,7 @@ impl Process {
                 1 => self.vfs.fd(fd).map(|f| f.cloexec as i64),                // F_GETFD
                 2 => self.vfs.set_cloexec(fd, a[2] & 1 != 0).map(|_| 0),       // F_SETFD
                 3 => self.vfs.fd(fd).map(|f| f.flags as i64 & !(O_CLOEXEC as i64)), // F_GETFL
+                1031 | 1032 => self.vfs.fd(fd).map(|_| crate::ipc::PIPE_CAP as i64), // F_SETPIPE_SZ, F_GETPIPE_SZ (fixed)
                 1033 => self.vfs.seals(fd, Some(a[2] as u32)).map(|_| 0),       // F_ADD_SEALS
                 1034 => self.vfs.seals(fd, None),                                 // F_GET_SEALS
                 4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
@@ -1258,8 +1338,8 @@ impl Process {
             })()),
             nr::READLINKAT => r((|| {
                 let path = self.read_cstr(a[1])?;
-                let target = if path == "/proc/self/exe" {
-                    self.exe.clone()
+                let target = if let Some(t) = self.proc_link(&path) {
+                    t?
                 } else {
                     let g = self.vfs.resolve(fd, &path)?;
                     self.vfs.readlink(&g)?
@@ -1408,7 +1488,12 @@ impl Process {
                 }
                 Ok(0)
             })()),
-            nr::SET_ROBUST_LIST | nr::PRCTL => Flow::Ret(0),
+            nr::PRCTL => Flow::Ret(match a[0] {
+                55 => 0, // PR_SET_TAGGED_ADDR_CTRL: tagged pointers are always accepted
+                56 => 1, // PR_GET_TAGGED_ADDR_CTRL: PR_TAGGED_ADDR_ENABLE
+                _ => 0,
+            }),
+            nr::SET_ROBUST_LIST => Flow::Ret(0),
             nr::MPROTECT | nr::MADVISE => Flow::Ret(0),
             nr::SCHED_YIELD => Flow::Yield(0),
             nr::NANOSLEEP => self.sleep(1, false, a[0]),
@@ -1447,6 +1532,53 @@ impl Process {
                     self.write_bytes(old, &b)?;
                 }
                 Ok(0)
+            })()),
+            // One policy (SCHED_OTHER, priority 0) for every thread.
+            nr::SCHED_GETSCHEDULER | nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => Flow::Ret(0),
+            nr::SCHED_GETPARAM => r(self.write_bytes(a[1], &0i32.to_le_bytes()).map(|_| 0)),
+            nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => Flow::Ret(if a[0] == 1 || a[0] == 2 { if n == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 } } else { 0 }),
+            // The host keeps no Linux modes or owners: these only check
+            // that the file exists (everything runs as root).
+            nr::FCHMOD | nr::FCHOWN => r(self.vfs.fd(fd).map(|_| 0)),
+            nr::FCHMODAT | nr::FCHMODAT2 | nr::FCHOWNAT => r((|| {
+                let path = self.read_cstr(a[1])?;
+                if path.is_empty() {
+                    return self.vfs.fd(fd).map(|_| 0); // AT_EMPTY_PATH
+                }
+                let g = self.vfs.resolve(fd, &path)?;
+                self.vfs.lstat_path(&g).map(|_| 0)
+            })()),
+            nr::CAPGET => r((|| {
+                // Version 3 header; root's capabilities: everything.
+                self.write_bytes(a[0], &0x2008_0522u32.to_le_bytes())?;
+                if a[1] != 0 {
+                    let all = [u32::MAX; 6]; // (effective, permitted, inheritable) x 2
+                    let b: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    self.write_bytes(a[1], &b)?;
+                }
+                Ok(0)
+            })()),
+            nr::CAPSET => Flow::Ret(0),
+            nr::STATFS | nr::FSTATFS => r((|| {
+                if n == nr::STATFS {
+                    let g = self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)?;
+                    self.vfs.stat_path(&g)?;
+                } else {
+                    self.vfs.fd(fd)?;
+                }
+                // struct statfs: an ext4 filesystem with room to spare.
+                let mut s = [0u64; 15];
+                s[0] = 0xef53; // f_type
+                s[1] = 4096; // f_bsize
+                s[2] = 1 << 22; // f_blocks (16 GiB)
+                s[3] = 1 << 21; // f_bfree
+                s[4] = 1 << 21; // f_bavail
+                s[5] = 1 << 20; // f_files
+                s[6] = 1 << 19; // f_ffree
+                s[8] = 255; // f_namelen
+                s[9] = 4096; // f_frsize
+                let b: Vec<u8> = s.iter().flat_map(|w| w.to_le_bytes()).collect();
+                self.write_bytes(a[1], &b).map(|_| 0)
             })()),
             nr::SCHED_GETAFFINITY => r(self.write_bytes(a[2], &1u64.to_le_bytes()).map(|_| 8)),
             nr::WAIT4 => self.wait4(a),
@@ -1562,8 +1694,9 @@ impl Process {
                 let pid = if pid <= 0 { if pid < -1 { -pid as u64 } else { self.pid } } else { pid as u64 };
                 self.signal(pid, None, sig)
             }
-            nr::TKILL | nr::TGKILL => {
-                let (tid, sig) = if n == nr::TGKILL { (a[1], a[2] as usize) } else { (a[0], a[1] as usize) };
+            nr::MREMAP => r(self.mremap(a)),
+            nr::TKILL | nr::TGKILL | nr::RT_TGSIGQUEUEINFO => {
+                let (tid, sig) = if n == nr::TKILL { (a[0], a[1] as usize) } else { (a[1], a[2] as usize) };
                 let owner = if self.threads.iter().any(|t| t.tid == tid) {
                     Some(self.pid)
                 } else {
@@ -1638,10 +1771,7 @@ impl Process {
             nr::MMAP => r(self.mmap(a)),
             nr::MUNMAP => {
                 self.m.mem.unmap_shared(a[0] & !(PAGE - 1), page_up(a[1]));
-                // Give back space only when it is the most recent mapping.
-                if a[0] == self.mmap_top {
-                    self.mmap_top += page_up(a[1]);
-                }
+                self.free_mmap(a[0] & !(PAGE - 1), page_up(a[1]));
                 Flow::Ret(0)
             }
             nr::STATX | nr::RSEQ | nr::MEMBARRIER => Flow::Ret(-ENOSYS),
@@ -1660,6 +1790,7 @@ impl Process {
             if addr % PAGE != 0 {
                 return Err(EINVAL);
             }
+            self.take_fixed(addr, len);
             addr
         } else {
             self.alloc_mmap(len).ok_or(ENOMEM)?
@@ -1809,6 +1940,30 @@ impl Process {
         }
     }
 
+    /// `readlink` of `/proc/self/exe`, `/proc/self/fd/N` (or by pid, or
+    /// `/proc/thread-self`): None when `path` is not one of these.
+    fn proc_link(&self, path: &str) -> Option<Result<String, i64>> {
+        let rest = path.strip_prefix("/proc/")?;
+        let (who, what) = rest.split_once('/')?;
+        let me = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(self.pid) || self.threads.iter().any(|t| t.tid.to_string() == who);
+        if !me {
+            return None;
+        }
+        if what == "exe" {
+            return Some(Ok(self.exe.clone()));
+        }
+        let n: i64 = what.strip_prefix("fd/")?.parse().ok()?;
+        Some(self.vfs.fd(n).map_err(|_| ENOENT).map(|f| match f.node {
+            crate::vfs::Node::Pipe(_) => format!("pipe:[{}]", 4000 + n),
+            crate::vfs::Node::Sock(_) => format!("socket:[{}]", 5000 + n),
+            crate::vfs::Node::Stdin | crate::vfs::Node::Stdout | crate::vfs::Node::Stderr => "/dev/pts/0".into(),
+            crate::vfs::Node::Event(_) => "anon_inode:[eventfd]".into(),
+            crate::vfs::Node::Timer(_) => "anon_inode:[timerfd]".into(),
+            crate::vfs::Node::Epoll(_) => "anon_inode:[eventpoll]".into(),
+            _ => f.path.clone(),
+        }))
+    }
+
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
     fn ashmem_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
         let obj = self.vfs.shm(fd)?;
@@ -1838,6 +1993,42 @@ impl Process {
             0x770a => Ok(0),                         // PURGE_ALL_CACHES
             _ => Err(ENOTTY),
         }
+    }
+
+    /// `mremap(old, old_size, new_size, flags, new_addr)`: shrink in place,
+    /// or move (`MREMAP_MAYMOVE`, `MREMAP_FIXED`) to grow or relocate.
+    fn mremap(&mut self, a: [u64; 6]) -> Result<i64, i64> {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        let (old, old_size, new_size, flags) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]), page_up(a[2]), a[3]);
+        if old % PAGE != 0 || new_size == 0 || (flags & FIXED != 0 && flags & MAYMOVE == 0) {
+            return Err(EINVAL);
+        }
+        if flags & FIXED == 0 && new_size <= old_size {
+            self.m.mem.unmap_shared(old + new_size, old_size - new_size);
+            self.free_mmap(old + new_size, old_size - new_size);
+            return Ok(old as i64);
+        }
+        if flags & MAYMOVE == 0 {
+            return Err(ENOMEM); // (growing in place is not supported)
+        }
+        let keep = self.read_bytes(old, old_size.min(new_size))?;
+        self.m.mem.unmap_shared(old, old_size);
+        self.free_mmap(old, old_size);
+        let to = if flags & FIXED != 0 {
+            let to = a[4] & crate::memory::TAG_MASK;
+            if !to.is_multiple_of(PAGE) {
+                return Err(EINVAL);
+            }
+            self.m.mem.unmap_shared(to, new_size);
+            self.take_fixed(to, new_size);
+            to
+        } else {
+            self.alloc_mmap(new_size).ok_or(ENOMEM)?
+        };
+        self.zero(to, new_size).map_err(|_| ENOMEM)?;
+        self.write_bytes(to, &keep)?;
+        Ok(to as i64)
     }
 
     fn futex(&mut self, a: [u64; 6]) -> Flow {
@@ -2034,6 +2225,7 @@ impl Process {
             brk: self.brk,
             mmap_top: self.mmap_top,
             mmap_floor: self.mmap_floor,
+            mmap_holes: self.mmap_holes.clone(),
             exe: self.exe.clone(),
             last_exit: 0,
             sigact: self.sigact,
@@ -2538,6 +2730,7 @@ impl Process {
         self.brk = new.brk;
         self.mmap_top = new.mmap_top;
         self.mmap_floor = new.mmap_floor;
+        self.mmap_holes = new.mmap_holes;
         self.exe = gpath;
         self.vfs.close_on_exec();
         for act in &mut self.sigact {
@@ -2637,6 +2830,23 @@ fn name(n: u64) -> String {
         RSEQ => "rseq",
         FACCESSAT2 => "faccessat2",
         EVENTFD2 => "eventfd2",
+        MREMAP => "mremap",
+        RT_TGSIGQUEUEINFO => "rt_tgsigqueueinfo",
+        STATFS => "statfs",
+        FCHMOD => "fchmod",
+        FCHMODAT => "fchmodat",
+        FCHMODAT2 => "fchmodat2",
+        FCHOWNAT => "fchownat",
+        FCHOWN => "fchown",
+        CAPGET => "capget",
+        CAPSET => "capset",
+        FSTATFS => "fstatfs",
+        SCHED_SETPARAM => "sched_setparam",
+        SCHED_SETSCHEDULER => "sched_setscheduler",
+        SCHED_GETSCHEDULER => "sched_getscheduler",
+        SCHED_GETPARAM => "sched_getparam",
+        SCHED_GET_PRIORITY_MAX => "sched_get_priority_max",
+        SCHED_GET_PRIORITY_MIN => "sched_get_priority_min",
         MEMFD_CREATE => "memfd_create",
         EPOLL_CREATE1 => "epoll_create1",
         EPOLL_CTL => "epoll_ctl",

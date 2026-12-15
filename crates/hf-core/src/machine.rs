@@ -195,6 +195,15 @@ impl Machine {
         m
     }
 
+    /// Zero a range (only pages that were ever written need it).
+    pub fn zero(&mut self, addr: u64, len: u64) -> Result<(), u64> {
+        let base = self.mem.base();
+        for (a, n) in self.mem.zero(addr, len)? {
+            self.icache.invalidate(a - base, n as u64);
+        }
+        Ok(())
+    }
+
     /// Copy bytes into guest memory (invalidating any cached decode there).
     pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
         self.mem.load_bytes(addr, bytes)?;
@@ -551,6 +560,19 @@ impl Machine {
                     (false, true) => (n as i32).wrapping_div(m as i32) as u32 as u64,
                 };
                 self.set_x(rd, r);
+            }
+            Op::Crc32 { castagnoli, size, rd, rn, rm } => {
+                // Bit-reflected CRC over the low 2^size bytes of Rm, no inversions.
+                let poly: u32 = if castagnoli { 0x82f6_3b78 } else { 0xedb8_8320 };
+                let mut crc = self.x(rn) as u32;
+                let data = self.x(rm);
+                for k in 0..(1u32 << size) {
+                    crc ^= (data >> (8 * k)) as u8 as u32;
+                    for _ in 0..8 {
+                        crc = (crc >> 1) ^ if crc & 1 != 0 { poly } else { 0 };
+                    }
+                }
+                self.set_x(rd, crc as u64);
             }
             Op::ShiftV { sf, shift: sh, rd, rn, rm } => {
                 let amt = (self.x(rm) % if sf { 64 } else { 32 }) as u32;

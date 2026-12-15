@@ -24,6 +24,35 @@ fn exit_code(prog: &[u32]) -> i32 {
 }
 
 #[test]
+fn crc32_instructions_match_the_standard_check_values() {
+    // CRC-32 and CRC-32C of "123456789" (init and final xor 0xffffffff).
+    for (castagnoli, want) in [(false, 0xcbf4_3926u32), (true, 0xe306_9283)] {
+        let mut p = vec![movz(2, 0xffff, 0), movk(2, 0xffff, 1)];
+        for b in *b"123456789" {
+            p.push(movz(1, b as u32, 0));
+            p.push(crc32(castagnoli, 0, 2, 2, 1));
+        }
+        p.extend(exit_seq());
+        let (_, _, m) = run(&p);
+        assert_eq!(m.cpu.x[2] as u32 ^ 0xffff_ffff, want, "castagnoli={castagnoli}");
+    }
+    // The 64-bit form equals eight byte steps.
+    let word = u64::from_le_bytes(*b"12345678");
+    let mut p = vec![movz(2, 0x1234, 0), movz(3, 0x1234, 0)];
+    for hw in 0..4 {
+        p.push(if hw == 0 { movz(1, (word & 0xffff) as u32, 0) } else { movk(1, ((word >> (16 * hw)) & 0xffff) as u32, hw as u32) });
+    }
+    p.push(crc32(true, 3, 2, 2, 1)); // CRC32CX
+    for k in 0..8 {
+        p.push(movz(4, b"12345678"[k] as u32, 0));
+        p.push(crc32(true, 0, 3, 3, 4)); // CRC32CB
+    }
+    p.extend(exit_seq());
+    let (_, _, m) = run(&p);
+    assert_eq!(m.cpu.x[2], m.cpu.x[3]);
+}
+
+#[test]
 fn sum_1_to_100() {
     let mut p = vec![movz(0, 100, 0), movz(1, 0, 0)];
     p.push(add(true, 1, 1, 0)); // loop: x1 += x0
