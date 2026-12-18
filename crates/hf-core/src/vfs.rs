@@ -142,6 +142,10 @@ pub enum Node {
     /// A cgroup's `cgroup.procs` or `tasks` open for writing: each pid
     /// written (0: the writer) joins the group (hierarchy, group, writer).
     CgroupProcs(&'static str, String, u64),
+    /// An internet socket (family, type). There is no network yet: it can
+    /// be bound and configured, never connected, and carries netfilter's
+    /// table interface.
+    Inet(u32, u32),
     /// A kernel transaction file (selinuxfs `create`): each write computes
     /// the answer the next read returns.
     Txn(Rc<RefCell<Vec<u8>>>, fn(&[u8]) -> Vec<u8>),
@@ -229,6 +233,8 @@ pub struct Vfs {
     bpf_pins: Rc<RefCell<HashMap<String, crate::bpf::Obj>>>,
     /// Which cgroup each process is in (see [`crate::cgroup`]).
     pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
+    /// Netfilter's tables (see [`crate::netfilter`]).
+    pub netfilter: Rc<RefCell<crate::netfilter::Tables>>,
     /// (A bound datagram socket's entry is kept here: it stays reachable
     /// until the name is unlinked.)
     socket_files: Rc<RefCell<HashMap<String, Option<ListenerRef>>>>,
@@ -461,6 +467,7 @@ impl Vfs {
             page_cache: Default::default(),
             bpf_pins: Default::default(),
             cgroups: Default::default(),
+            netfilter: Default::default(),
             links: Rc::new(RefCell::new({
                 // (a table from an older run may hold links under /dev)
                 let mut l = load_links(root_dir.as_deref());
@@ -644,7 +651,16 @@ impl Vfs {
             let mut o = OpenOptions::new();
             o.read(acc != 1).write(acc != 0).append(flags & O_APPEND != 0);
             if flags & O_CREAT != 0 {
-                if flags & O_EXCL != 0 {
+                if acc == 0 {
+                    // O_CREAT with read-only access (Rust won't create
+                    // without write access): create it first if needed.
+                    let created = OpenOptions::new().write(true).create_new(true).open(&host);
+                    match created {
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && flags & O_EXCL != 0 => return Err(EEXIST),
+                        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_errno(&e)),
+                        _ => {}
+                    }
+                } else if flags & O_EXCL != 0 {
                     o.create_new(true);
                 } else {
                     o.create(true);
@@ -679,6 +695,7 @@ impl Vfs {
             Node::Signal(s) => Node::Signal(s.clone()),
             Node::Bpf(o) => Node::Bpf(o.clone()),
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
+            Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
@@ -706,6 +723,7 @@ impl Vfs {
             page_cache: self.page_cache.clone(),
             bpf_pins: self.bpf_pins.clone(),
             cgroups: self.cgroups.clone(),
+            netfilter: self.netfilter.clone(),
             links: self.links.clone(),
         })
     }
@@ -726,6 +744,7 @@ impl Vfs {
             Node::Sock(s) => s.ready(),
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
+            Node::Inet(..) => Ready::Unconnected,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -833,6 +852,7 @@ impl Vfs {
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
             Node::Signal(s) => s.borrow_mut().read(buf, nb),
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
+            Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -883,6 +903,7 @@ impl Vfs {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
             Node::Binder(_) | Node::Bpf(_) => Err(EINVAL),
+            Node::Inet(..) => Err(ENOTCONN),
             Node::CgroupProcs(root, dir, me) => {
                 let text = String::from_utf8_lossy(data);
                 let mut m = cgroups.borrow_mut();
@@ -1088,7 +1109,7 @@ impl Vfs {
         let f = self.fd(fd)?;
         match &f.node {
             Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0 }),
-            Node::Sock(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
+            Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00 }),
             Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
@@ -1382,6 +1403,23 @@ impl Vfs {
     pub fn socket(&mut self, ty: u64) -> Result<i64, i64> {
         let stype = Self::sock_type(ty)?;
         self.install_node(Node::Sock(Sock::Fresh { stype, name: None }), "socket:", ty)
+    }
+
+    /// An internet socket (see [`Node::Inet`]).
+    pub fn inet(&mut self, family: u64, ty: u64) -> Result<i64, i64> {
+        let stype = (ty & 0xf) as u32;
+        if !matches!(stype, 1..=3 | 5) {
+            return Err(EINVAL);
+        }
+        self.install_node(Node::Inet(family as u32, stype), "socket:", ty)
+    }
+
+    /// The (family, type) of the internet socket `fd`, if it is one.
+    pub fn inet_of(&self, fd: i64) -> Option<(u32, u32)> {
+        match self.fd(fd).ok()?.node {
+            Node::Inet(f, t) => Some((f, t)),
+            _ => None,
+        }
     }
 
     /// A netlink socket (`AF_NETLINK`): accepted, but nothing is ever

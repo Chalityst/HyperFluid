@@ -80,6 +80,8 @@ mod nr {
     pub const REBOOT: u64 = 142;
     pub const SIGNALFD4: u64 = 74;
     pub const BPF: u64 = 280;
+    pub const FLOCK: u64 = 32;
+    pub const GETRUSAGE: u64 = 165;
     pub const UNSHARE: u64 = 97;
     pub const WAITID: u64 = 95;
     pub const PERSONALITY: u64 = 92;
@@ -1843,6 +1845,17 @@ impl Process {
                 Ok(0)
             })()),
             nr::BPF => r(self.bpf(a[0], a[1], a[2])),
+            // Advisory locks always succeed: what they guard (iptables'
+            // xtables.lock) has nothing to race on here.
+            nr::FLOCK => r(self.vfs.fd(fd).map(|_| 0)),
+            nr::GETRUSAGE => {
+                // struct rusage: user and system time, the rest zero.
+                let mut b = [0u8; 144];
+                let ns = self.instructions() * NS_PER_INSN;
+                b[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+                b[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+                r(self.write_bytes(a[1], &b).map(|_| 0))
+            }
             nr::SIGNALFD4 => r((|| {
                 let mask = self.read_bytes(a[1], 8)?;
                 let mask = u64::from_le_bytes(mask.try_into().unwrap()) & !(bit(SIGKILL) | bit(19)); // not SIGKILL/SIGSTOP
@@ -1901,7 +1914,8 @@ impl Process {
             }),
             nr::TIMERFD_SETTIME | nr::TIMERFD_GETTIME => r(self.timerfd_time(n, a)),
             nr::SOCKET => r(match a[0] {
-                1 => self.vfs.socket(a[1]), // AF_UNIX (internet sockets come later)
+                1 => self.vfs.socket(a[1]), // AF_UNIX
+                2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6 (no network yet)
                 16 => self.vfs.netlink(a[1]), // AF_NETLINK (inert)
                 _ => Err(EAFNOSUPPORT),
             }),
@@ -1914,6 +1928,18 @@ impl Process {
                 b.extend((y as u32).to_le_bytes());
                 self.write_bytes(a[3], &b).map(|_| 0)
             })()),
+            nr::BIND | nr::LISTEN | nr::CONNECT | nr::ACCEPT | nr::ACCEPT4 | nr::GETSOCKNAME | nr::GETPEERNAME | nr::SENDTO | nr::SENDMSG | nr::RECVFROM | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT
+                if self.vfs.inet_of(fd).is_some() =>
+            {
+                // Nothing ever arrives: a blocking accept or receive waits
+                // (until a signal); a non-blocking one finds nothing.
+                let waits = matches!(n, nr::ACCEPT | nr::ACCEPT4 | nr::RECVFROM | nr::RECVMSG);
+                let nb = self.vfs.fd(fd).is_ok_and(|f| f.flags & crate::vfs::O_NONBLOCK != 0) || (n != nr::ACCEPT && n != nr::ACCEPT4 && a[3] & 0x40 != 0); // MSG_DONTWAIT
+                if waits && !nb {
+                    return self.block(Block::Poll { waits: Vec::new(), deadline: None });
+                }
+                r(self.inet_call(n, fd, a))
+            }
             nr::BIND => r((|| {
                 if self.read_bytes(a[1], 2)? == [16, 0] {
                     return self.vfs.fd(fd).map(|_| 0); // netlink: nothing to name
@@ -3218,6 +3244,64 @@ impl Process {
         self.write_bytes(a[3], &val[..val.len().min(cap)])?;
         self.write_bytes(a[4], &(val.len().min(cap) as u32).to_le_bytes())?;
         Ok(0)
+    }
+
+    /// A socket call on an internet socket. With no network, sockets can
+    /// be bound and configured but reach nothing; raw sockets carry
+    /// netfilter's table interface (`iptables`).
+    fn inet_call(&mut self, n: u64, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
+        const ENETUNREACH: i64 = 101;
+        const SOL_IP: u64 = 0;
+        const SOL_IPV6: u64 = 41;
+        let (family, stype) = self.vfs.inet_of(fd).ok_or(EBADF)?;
+        let v6 = family == 10;
+        let nf_level = if v6 { SOL_IPV6 } else { SOL_IP };
+        match n {
+            nr::BIND | nr::LISTEN | nr::SHUTDOWN => Ok(0),
+            nr::CONNECT | nr::SENDTO | nr::SENDMSG => Err(ENETUNREACH),
+            nr::ACCEPT | nr::ACCEPT4 | nr::RECVFROM | nr::RECVMSG => Err(EAGAIN),
+            nr::GETSOCKNAME | nr::GETPEERNAME => {
+                if n == nr::GETPEERNAME {
+                    return Err(ENOTCONN);
+                }
+                // The unspecified address, port 0.
+                let mut sa = vec![0u8; if v6 { 28 } else { 16 }];
+                sa[0..2].copy_from_slice(&(family as u16).to_le_bytes());
+                let cap = self.read_u32(a[2])? as usize;
+                self.write_bytes(a[1], &sa[..sa.len().min(cap)])?;
+                self.write_bytes(a[2], &(sa.len() as u32).to_le_bytes())?;
+                Ok(0)
+            }
+            nr::SETSOCKOPT if a[1] == nf_level && stype == 3 && a[2] == crate::netfilter::SO_SET_REPLACE => {
+                let req = self.read_bytes(a[3], a[4].min(64 << 20))?;
+                let (counters, num) = self.vfs.netfilter.borrow_mut().replace(v6, &req)?;
+                // The old table's counters go back to userspace (all zero).
+                if counters != 0 {
+                    self.write_bytes(counters, &vec![0u8; num as usize * 16])?;
+                }
+                Ok(0)
+            }
+            nr::SETSOCKOPT => Ok(0),
+            nr::GETSOCKOPT if a[1] == nf_level && stype == 3 && (64..=67).contains(&a[2]) => {
+                let len = self.read_u32(a[4])? as u64;
+                let req = self.read_bytes(a[3], len.min(64 << 20))?;
+                let ans = self.vfs.netfilter.borrow().get(v6, a[2], &req)?;
+                if ans.len() as u64 > len {
+                    return Err(EINVAL);
+                }
+                self.write_bytes(a[3], &ans)?;
+                self.write_bytes(a[4], &(ans.len() as u32).to_le_bytes())?;
+                Ok(0)
+            }
+            _ => {
+                // SO_TYPE, and 0 for the rest (SO_ERROR included).
+                let val = if (a[1], a[2]) == (1, 3) { stype as i32 } else { 0 };
+                let cap = self.read_u32(a[4])? as usize;
+                self.write_bytes(a[3], &val.to_le_bytes()[..4.min(cap)])?;
+                self.write_bytes(a[4], &(4.min(cap) as u32).to_le_bytes())?;
+                Ok(0)
+            }
+        }
     }
 
     /// `waitid(idtype, id, infop, options)`: like wait4, with a siginfo

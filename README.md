@@ -14,9 +14,10 @@ A high-performance Android emulator written from scratch in Rust.
 > boot stages through `boot` and starts some 60 of Android's services itself
 > (`logd`, `servicemanager`, `vold`, `keystore2`, `bpfloader`, `statsd`,
 > `audioserver`, `surfaceflinger`, `adbd`, the hardware services) and
-> `zygote`. `netd` needs internet sockets and netfilter, which HyperFluid
-> doesn't have yet, so it keeps restarting and takes `zygote` with it;
-> Android's UI does not start yet.
+> `zygote`; `netd` builds its firewall with Android's own `iptables`.
+> `surfaceflinger` needs an OpenGL ES driver, and the image's drivers all
+> need the host GPU, so it stops and takes `zygote` with it: Android's UI
+> does not start yet.
 
 ## Why from scratch
 
@@ -27,7 +28,7 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps and cgroups work; Android's `init` boots through `boot` and starts `zygote`; networking for `netd`, then ART and `system_server`, next)*
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps, cgroups and netfilter tables work; Android's `init` boots through `boot` and starts `zygote` and `netd`; graphics for `surfaceflinger`, then ART and `system_server`, next)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -151,6 +152,15 @@ What HyperFluid adds for it:
   membership is real: a pid written to `cgroup.procs` moves the process,
   children inherit their parent's groups, and reading `cgroup.procs` lists
   the live members, which is how `libprocessgroup` stops a service.
+- **Netfilter tables**: Android's `iptables` and `ip6tables` (legacy) read
+  and replace whole tables through socket options on a raw socket
+  (`IPT_SO_GET_INFO`, `IPT_SO_GET_ENTRIES`, `IPT_SO_SET_REPLACE`). Each
+  table starts as the kernel's built-in chains with an ACCEPT policy and is
+  kept as userspace last wrote it; rules are stored, not applied.
+- **Internet sockets without a network**: `AF_INET` and `AF_INET6` sockets
+  can be created, bound and configured. Connecting or sending finds no
+  route (`ENETUNREACH`), and accepting or receiving waits (or gives
+  `EAGAIN`). `flock` always succeeds.
   `mount`, `pivot_root`, namespaces, users, groups, limits and priorities are
   accepted and not modeled; `reboot` ends the run.
 - **SELinux labels without a policy**: `getxattr("security.selinux")` gives

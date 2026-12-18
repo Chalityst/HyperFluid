@@ -8,6 +8,8 @@
 //! - [`linux`]: Linux user-mode process: syscalls, threads, futexes, dynamic-linker loading
 //! - [`vfs`]: guest filesystem and file descriptors
 //! - [`asm`]: small encoder used by tests and benchmarks
+//! - [`bpf`], [`cgroup`], [`netfilter`]: kernel interfaces Android's boot uses
+//! - [`inflate`]: DEFLATE, for compressed APEX packages
 
 pub mod asm;
 pub mod bits;
@@ -23,6 +25,7 @@ pub mod linux;
 pub mod logd;
 pub mod machine;
 pub mod memory;
+pub mod netfilter;
 pub mod props;
 pub mod signal;
 pub mod simd;

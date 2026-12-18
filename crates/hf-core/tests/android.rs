@@ -77,6 +77,21 @@ fn properties_and_service_manager() {
 }
 
 #[test]
+fn iptables_through_netfilter() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
+        return;
+    };
+    // Android's iptables (legacy) reads and replaces whole tables through
+    // netfilter's socket options; a chain written by iptables-restore reads
+    // back with iptables -S, and IPv6 has tables of its own.
+    let script = "printf '*filter\\n:hf_test - [0:0]\\n-A INPUT -j hf_test\\nCOMMIT\\n' | iptables-restore --noflush -w && \
+                  iptables -w -S | grep hf_test; ip6tables -w -S | grep -c hf_test; true";
+    let (r, out) = run(&root, "/system/bin/sh", &["-c", script]);
+    assert_eq!((r, out.as_str()), (Outcome::Exited(0), "-N hf_test\n-A INPUT -j hf_test\n0\n"));
+}
+
+#[test]
 fn init_boots_and_starts_services() {
     let Some(root) = root() else {
         eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
@@ -109,6 +124,7 @@ fn init_boots_and_starts_services() {
         "/system/bin/surfaceflinger",
         "/system/bin/app_process64", // zygote
         "/apex/com.android.adbd/bin/adbd",
+        "/system/bin/netd",
     ] {
         assert!(running(exe), "{exe} not running: {procs:?}");
     }
