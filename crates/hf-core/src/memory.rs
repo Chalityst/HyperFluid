@@ -424,6 +424,12 @@ impl Memory {
     }
 
     /// Whether all of `[addr, addr + len)` is mapped.
+    /// Is no part of `[addr, addr+len)` mapped?
+    pub fn is_free(&self, addr: u64, len: u64) -> bool {
+        let (addr, end) = (addr & TAG_MASK, (addr & TAG_MASK).saturating_add(len));
+        self.space.borrow().vmas.range(..end).next_back().is_none_or(|(_, v)| v.end <= addr)
+    }
+
     pub fn is_mapped(&self, addr: u64, len: u64) -> bool {
         let (addr, end) = (addr & TAG_MASK, (addr & TAG_MASK) + len);
         let s = self.space.borrow();

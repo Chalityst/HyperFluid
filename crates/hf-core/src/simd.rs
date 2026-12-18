@@ -1367,13 +1367,17 @@ impl Machine {
             self.cpu.vr[rd as usize] = r;
             return Ok(());
         }
-        // SADDLP/UADDLP.
-        if opc == 0b00010 {
+        // SADDLP/UADDLP, and SADALP/UADALP (which add to the destination).
+        if opc == 0b00010 || opc == 0b00110 {
+            if size == 3 {
+                return Err(self.und(pc));
+            }
             let w = size + 1;
             let mut r = 0u128;
             for i in 0..lanes(q, w) {
                 let f = |x: u64| if u { x as i128 } else { sx(x, size) as i128 };
-                set_elem(&mut r, w, i, (f(elem(n, size, 2 * i)) + f(elem(n, size, 2 * i + 1))) as u64);
+                let acc = if opc == 0b00110 { elem(d, w, i) as i128 } else { 0 };
+                set_elem(&mut r, w, i, (acc + f(elem(n, size, 2 * i)) + f(elem(n, size, 2 * i + 1))) as u64);
             }
             self.cpu.vr[rd as usize] = r;
             return Ok(());

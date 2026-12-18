@@ -17,7 +17,9 @@ A high-performance Android emulator written from scratch in Rust.
 > `zygote`; `netd` builds its firewall with Android's own `iptables`.
 > `surfaceflinger` needs an OpenGL ES driver, and the image's drivers all
 > need the host GPU, so it stops and takes `zygote` with it: Android's UI
-> does not start yet.
+> does not start yet. **Java runs**: Android's runtime (ART) starts through
+> `app_process` with its precompiled boot image, and Android's own Java
+> tools (`xml2abx`, `abx2xml`) run on it.
 
 ## Why from scratch
 
@@ -28,7 +30,7 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps, cgroups and netfilter tables work; Android's `init` boots through `boot` and starts `zygote` and `netd`; graphics for `surfaceflinger`, then ART and `system_server`, next)*
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps, cgroups and netfilter tables work; Android's `init` boots through `boot` and starts `zygote` and `netd`; ART runs Java; graphics for `surfaceflinger`, then `system_server`, next)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -123,6 +125,16 @@ for its services with Android's `service` tool:
 ```sh
 hf run --root /path/to/android-root /system/bin/sh -- -c 'servicemanager & sleep 1; service list'
 ```
+
+Another runs Java: `app_process` starts ART with the boot image (its
+precompiled ARM64 code runs on HyperFluid's CPU core) and Android's JNI
+natives, and Android's `xml2abx`/`abx2xml` tools convert XML to Android
+Binary XML and back. It uses the boot class path the boot test's run of
+`init` generates. What ART needed: `mmap` address hints honored for free
+ranges (ART maps its boot image at the address it was compiled for),
+`membarrier`, `rt_sigtimedwait` (its signal catcher thread),
+`/proc/self/stat`, the `SADALP`/`UADALP` instructions, and CRC32/PMULL
+advertised in `AT_HWCAP`.
 
 A third boots Android's own `init` (second stage) and checks that the
 services it starts are running, `zygote` among them:

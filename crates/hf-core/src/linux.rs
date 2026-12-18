@@ -160,6 +160,7 @@ mod nr {
     pub const RT_SIGSUSPEND: u64 = 133;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGPENDING: u64 = 136;
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
     pub const RT_SIGRETURN: u64 = 139;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
@@ -234,6 +235,8 @@ mod auxv {
     pub const AT_EXECFN: u64 = 31;
     pub const HWCAP_FP: u64 = 1 << 0;
     pub const HWCAP_ASIMD: u64 = 1 << 1;
+    pub const HWCAP_PMULL: u64 = 1 << 4;
+    pub const HWCAP_CRC32: u64 = 1 << 7;
 }
 
 mod clone_flags {
@@ -288,6 +291,8 @@ enum Block {
     Child(i64),
     /// `rt_sigsuspend`: any caught signal.
     Signal,
+    /// `rt_sigtimedwait`: a pending signal in the set, or the deadline.
+    SigWait { set: u64, deadline: Option<u64> },
     /// `ppoll`/`pselect6`/`epoll_pwait`: any of these, or the deadline.
     Poll { waits: Vec<Wait>, deadline: Option<u64> },
 }
@@ -479,6 +484,9 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
     b
 }
 
+/// The lowest address a mapping may have (`vm.mmap_min_addr`).
+const MMAP_MIN_ADDR: u64 = 32768;
+
 /// HyperFluid's board properties: added to the ODM partition's, which init
 /// loads after the vendor partition's, so they override the device's.
 const ODM_BUILD_PROP: &str = "/odm/etc/build.prop";
@@ -666,7 +674,7 @@ impl Process {
             (AT_GID, 0),
             (AT_EGID, 0),
             (AT_PLATFORM, platform),
-            (AT_HWCAP, HWCAP_FP | HWCAP_ASIMD),
+            (AT_HWCAP, HWCAP_FP | HWCAP_ASIMD | HWCAP_PMULL | HWCAP_CRC32),
             (AT_CLKTCK, 100),
             (AT_SECURE, 0),
             (AT_RANDOM, random_at),
@@ -826,7 +834,7 @@ impl Process {
     fn block_ready(&self, waiter: u64, b: &Block) -> bool {
         match b {
             Block::Io(w) => w.is_ready(),
-            Block::Signal | Block::Sleep(_) => false,
+            Block::Signal | Block::Sleep(_) | Block::SigWait { .. } => false,
             Block::Poll { waits, .. } => waits.iter().any(Wait::is_ready),
             Block::Child(want) => {
                 let all = std::iter::once((self.pid, self.ppid, self.ended.is_some()))
@@ -869,6 +877,8 @@ impl Process {
                 let sig = deliverable(th, sigpend, sigact);
                 let wake = match (&th.state, sig) {
                     (TState::Blocked(b), _) if self.block_ready(pid, b) => Some(Wake::Rerun),
+                    (TState::Blocked(Block::SigWait { set, .. }), _) if (th.pending | sigpend) & set != 0 => Some(Wake::Rerun),
+                    (TState::Blocked(Block::SigWait { deadline, .. }), _) if due(deadline) => Some(Wake::Ret(-EAGAIN)),
                     (TState::Blocked(Block::Sleep(d)), _) if now >= *d => Some(Wake::Ret(0)),
                     (TState::Blocked(Block::Poll { deadline, .. }), _) if due(deadline) => Some(Wake::RerunTimedOut),
                     (TState::Futex { deadline, .. }, _) if due(deadline) => Some(Wake::Ret(-ETIMEDOUT)),
@@ -923,6 +933,7 @@ impl Process {
                 match &th.state {
                     TState::Futex { deadline, .. } => see(*deadline),
                     TState::Blocked(Block::Sleep(d)) => see(Some(*d)),
+                    TState::Blocked(Block::SigWait { deadline, .. }) => see(*deadline),
                     TState::Blocked(Block::Poll { waits, deadline }) => {
                         see(*deadline);
                         waits.iter().for_each(|w| see(w.ready.deadline()));
@@ -1660,6 +1671,40 @@ impl Process {
                 let p = (self.threads[self.cur].pending | self.sigpend) & self.cur_mask();
                 r(self.write_bytes(a[0], &p.to_le_bytes()).map(|_| 0))
             }
+            nr::RT_SIGTIMEDWAIT => {
+                // Take a pending signal of the set (without running its
+                // handler), or wait for one.
+                let set = match self.m.mem.read(a[0], 3) {
+                    Ok(s) => s & !UNBLOCKABLE,
+                    Err(_) => return Flow::Ret(-EFAULT),
+                };
+                let th = &self.threads[self.cur];
+                let pend = (th.pending | self.sigpend) & set;
+                if pend != 0 {
+                    let sig = pend.trailing_zeros() as usize + 1;
+                    if self.threads[self.cur].pending & bit(sig) != 0 {
+                        self.threads[self.cur].pending &= !bit(sig);
+                    } else {
+                        self.sigpend &= !bit(sig);
+                    }
+                    if a[1] != 0 {
+                        let mut info = [0u8; 128];
+                        info[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                        if let Err(e) = self.write_bytes(a[1], &info) {
+                            return Flow::Ret(-e);
+                        }
+                    }
+                    return Flow::Ret(sig as i64);
+                }
+                match self.read_timespec(a[2]) {
+                    Ok(Some(0)) => Flow::Ret(-EAGAIN),
+                    Ok(t) => {
+                        let deadline = t.map(|ns| self.clock.get().saturating_add(ns));
+                        self.block(Block::SigWait { set, deadline })
+                    }
+                    Err(e) => Flow::Ret(-e),
+                }
+            }
             nr::RT_SIGSUSPEND => match self.m.mem.read(a[0], 3) {
                 Ok(set) => {
                     let th = &mut self.threads[self.cur];
@@ -1848,6 +1893,12 @@ impl Process {
             // Advisory locks always succeed: what they guard (iptables'
             // xtables.lock) has nothing to race on here.
             nr::FLOCK => r(self.vfs.fd(fd).map(|_| 0)),
+            // One CPU runs every thread: a barrier across threads already
+            // holds. QUERY reports the commands that are "supported".
+            nr::MEMBARRIER => Flow::Ret(match a[0] {
+                0 => 1 | 8 | 16 | 32 | 64, // GLOBAL, PRIVATE_EXPEDITED (+REGISTER), SYNC_CORE (+REGISTER)
+                _ => 0,
+            }),
             nr::GETRUSAGE => {
                 // struct rusage: user and system time, the rest zero.
                 let mut b = [0u8; 144];
@@ -2118,7 +2169,7 @@ impl Process {
                 self.free_mmap(addr, len);
                 Flow::Ret(0)
             }
-            nr::STATX | nr::RSEQ | nr::MEMBARRIER => Flow::Ret(-ENOSYS),
+            nr::STATX | nr::RSEQ => Flow::Ret(-ENOSYS),
             _ => Flow::Ret(-ENOSYS),
         }
     }
@@ -2135,6 +2186,11 @@ impl Process {
             if addr % PAGE != 0 {
                 return Err(EINVAL);
             }
+            self.take_fixed(addr, len);
+            addr
+        } else if addr != 0 && addr % PAGE == 0 && addr >= MMAP_MIN_ADDR && addr.checked_add(len).is_some_and(|e| e <= ADDR_TOP) && self.m.mem.is_free(addr, len) {
+            // A hint for a free range is honored, as on Linux (ART maps its
+            // boot image at the address it was compiled for).
             self.take_fixed(addr, len);
             addr
         } else {
@@ -2488,6 +2544,24 @@ impl Process {
                 Some(s.into_bytes())
             }
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
+            "stat" => {
+                // pid (comm) state ppid ... with startstack (field 28) in the
+                // main thread's stack, where bionic looks for it.
+                let comm: String = self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect();
+                let ticks = self.m.retired * NS_PER_INSN / 10_000_000;
+                let mut f = vec!["0".to_string(); 52];
+                f[0] = self.pid.to_string();
+                f[1] = format!("({comm})");
+                f[2] = "R".into();
+                f[3] = self.ppid.to_string();
+                f[4] = self.pid.to_string();
+                f[5] = self.pid.to_string();
+                f[13] = ticks.to_string();
+                f[17] = "20".into();
+                f[19] = self.threads.len().to_string();
+                f[27] = (ADDR_TOP - PAGE).to_string();
+                Some((f.join(" ") + "\n").into_bytes())
+            }
             "mounts" => self.proc_file("/proc/mounts"),
             w if w.starts_with("ns/") => Some(Vec::new()),
             "mountinfo" => Some(

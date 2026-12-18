@@ -77,6 +77,41 @@ fn properties_and_service_manager() {
 }
 
 #[test]
+fn java_through_art() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
+        return;
+    };
+    // Android's Java runtime: app_process starts ART with the precompiled
+    // boot image (ARM64 code run by HyperFluid's CPU core) and Android's
+    // JNI natives, and runs the abx tool's Java code: XML to Android Binary
+    // XML and back. The boot class path is the one the boot generates
+    // (derive_classpath), as on a device.
+    let env = std::fs::read_to_string(root.join("data/system/environ/classpath")).unwrap_or_default();
+    let var = |name: &str| env.lines().find_map(|l| l.strip_prefix(&format!("export {name} "))).unwrap_or("").trim().to_string();
+    if var("BOOTCLASSPATH").is_empty() {
+        eprintln!("skipped: boot the image once first (init_boots_and_starts_services writes the class path)");
+        return;
+    }
+    let _ = std::fs::create_dir_all(root.join("data/local/tmp"));
+    let script = format!(
+        "export ANDROID_DATA=/data ANDROID_ROOT=/system ANDROID_ART_ROOT=/apex/com.android.art ANDROID_I18N_ROOT=/apex/com.android.i18n \
+         ANDROID_TZDATA_ROOT=/apex/com.android.tzdata BOOTCLASSPATH={} DEX2OATBOOTCLASSPATH={}; cd /data/local/tmp && \
+         echo '<hf><java runs=\"true\">hello</java></hf>' > hf.xml && xml2abx hf.xml hf.abx && abx2xml hf.abx - 2>/dev/null",
+        var("BOOTCLASSPATH"),
+        var("DEX2OATBOOTCLASSPATH")
+    );
+    let bin = std::fs::read(root.join("system/bin/sh")).unwrap();
+    let mut p = Process::from_elf(&bin, &["/system/bin/sh", "-c", &script], &[], DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
+    let mut out = Vec::new();
+    let r = p.run(&mut out, 4_000_000_000).unwrap_or_else(|f| panic!("faulted: {f}"));
+    // (Android's XML serializer indents with \r\n.)
+    let out = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    assert_eq!(r, Outcome::Exited(0), "status {r:?}: {out}");
+    assert!(out.contains("<hf>\n  <java runs=\"true\">hello</java>\n</hf>"), "{out:?}");
+}
+
+#[test]
 fn iptables_through_netfilter() {
     let Some(root) = root() else {
         eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
