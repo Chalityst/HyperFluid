@@ -25,6 +25,7 @@ pub mod linux;
 pub mod logd;
 pub mod machine;
 pub mod memory;
+pub mod gpu;
 pub mod netfilter;
 pub mod props;
 pub mod signal;

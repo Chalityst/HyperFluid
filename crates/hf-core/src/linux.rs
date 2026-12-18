@@ -498,6 +498,12 @@ ro.apex.updatable=false
 # /data is a plain host directory: no file-based encryption to unlock
 # (vold would set this when mounting /data; zygote starts on it).
 ro.crypto.state=unencrypted
+# Graphics go to HyperFluid's host renderer through the goldfish pipe:
+# the image's emulation GL driver, OpenGL ES 3.0, the display's density.
+ro.hardware.egl=emulation
+ro.opengles.version=196608
+ro.sf.lcd_density=320
+ro.boot.qemu.gltransport=pipe
 ";
 
 /// Where SELinux's filesystem is "mounted" (see `proc_file`).

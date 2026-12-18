@@ -154,6 +154,8 @@ pub enum Node {
     Shm(ShmRef, Rc<Cell<u64>>),
     /// An open binder device.
     Binder(Rc<crate::binder::BinderFile>),
+    /// A goldfish pipe to the host's graphics (see [`crate::gpu`]).
+    Gpu(crate::gpu::ConnRef),
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -235,6 +237,8 @@ pub struct Vfs {
     pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
     /// Netfilter's tables (see [`crate::netfilter`]).
     pub netfilter: Rc<RefCell<crate::netfilter::Tables>>,
+    /// The host renderer's state (see [`crate::gpu`]).
+    pub gpu: crate::gpu::HostRef,
     /// (A bound datagram socket's entry is kept here: it stays reachable
     /// until the name is unlinked.)
     socket_files: Rc<RefCell<HashMap<String, Option<ListenerRef>>>>,
@@ -254,6 +258,11 @@ pub fn normalize(base: &str, path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// The goldfish pipe device (by its current and older names).
+fn is_gpu_pipe(path: &str) -> bool {
+    matches!(path, "/dev/goldfish_pipe_dprctd" | "/dev/goldfish_pipe" | "/dev/qemu_pipe")
 }
 
 fn device(path: &str) -> Option<Dev> {
@@ -468,6 +477,7 @@ impl Vfs {
             bpf_pins: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
+            gpu: Default::default(),
             links: Rc::new(RefCell::new({
                 // (a table from an older run may hold links under /dev)
                 let mut l = load_links(root_dir.as_deref());
@@ -626,6 +636,10 @@ impl Vfs {
             let node = Node::Shm(p.borrow().area(), Rc::new(Cell::new(0)));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
+        if is_gpu_pipe(&gpath) {
+            let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
         if gpath == "/dev/ashmem" {
             // Android shared memory: a fresh region, sized by ioctl.
             let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
@@ -696,6 +710,7 @@ impl Vfs {
             Node::Bpf(o) => Node::Bpf(o.clone()),
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
+            Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
@@ -724,6 +739,7 @@ impl Vfs {
             bpf_pins: self.bpf_pins.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
+            gpu: self.gpu.clone(),
             links: self.links.clone(),
         })
     }
@@ -745,6 +761,7 @@ impl Vfs {
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
+            Node::Gpu(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -853,6 +870,7 @@ impl Vfs {
             Node::Signal(s) => s.borrow_mut().read(buf, nb),
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
+            Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -941,6 +959,7 @@ impl Vfs {
                 *b.borrow_mut() = f(data);
                 Ok(WriteTo::Done(data.len() as i64))
             }
+            Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
                 Self::shm_write(s, at, data)?;
@@ -1023,7 +1042,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || real == "/dev/ashmem" {
+        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
         }
         if self.socket_files.borrow().contains_key(&real) {
