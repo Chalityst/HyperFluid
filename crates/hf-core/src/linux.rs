@@ -73,6 +73,34 @@ mod nr {
     pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
     pub const STATFS: u64 = 43;
+    pub const SETXATTR: u64 = 5;
+    pub const UMOUNT2: u64 = 39;
+    pub const MOUNT: u64 = 40;
+    pub const PIVOT_ROOT: u64 = 41;
+    pub const REBOOT: u64 = 142;
+    pub const SIGNALFD4: u64 = 74;
+    pub const UNSHARE: u64 = 97;
+    pub const WAITID: u64 = 95;
+    pub const PERSONALITY: u64 = 92;
+    pub const IOPRIO_SET: u64 = 30;
+    pub const IOPRIO_GET: u64 = 31;
+    pub const SETPRIORITY: u64 = 140;
+    pub const GETPRIORITY: u64 = 141;
+    pub const SETREGID: u64 = 143;
+    pub const SETGID: u64 = 144;
+    pub const SETREUID: u64 = 145;
+    pub const SETUID: u64 = 146;
+    pub const SETRESUID: u64 = 147;
+    pub const GETRESUID: u64 = 148;
+    pub const SETRESGID: u64 = 149;
+    pub const GETRESGID: u64 = 150;
+    pub const SETFSUID: u64 = 151;
+    pub const SETFSGID: u64 = 152;
+    pub const GETGROUPS: u64 = 158;
+    pub const SETGROUPS: u64 = 159;
+    pub const SETRLIMIT: u64 = 164;
+    pub const SETNS: u64 = 268;
+    pub const REMOVEXATTR_LAST: u64 = 16;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
     pub const FCHOWNAT: u64 = 54;
@@ -392,6 +420,9 @@ pub struct Process {
     pub trace: bool,
     /// RAM size reported to the guest.
     ram: u64,
+    /// Instructions the current thread has run in its slice, syscalls
+    /// included: a thread that keeps making syscalls is still preempted.
+    slice_used: u64,
 }
 
 /// The signal return trampoline (`mov x8, #139; svc #0`: rt_sigreturn),
@@ -402,6 +433,58 @@ const SIGTRAMP_CODE: [u32; 2] = [0xd280_1168, 0xd400_0001];
 fn sigtramp_addr(m: &Machine) -> u64 {
     (m.mem.base() + m.mem.len() as u64).saturating_sub(STACK_SIZE + PAGE) & !(PAGE - 1)
 }
+
+/// The guest's filesystems, as `/proc/mounts` lists them: (source, mount
+/// point, type, options).
+const MOUNTS: &[(&str, &str, &str, &str)] = &[
+    ("/dev/root", "/", "ext4", "ro,seclabel,relatime"),
+    ("tmpfs", "/dev", "tmpfs", "rw,seclabel,nosuid,relatime,mode=755"),
+    ("devpts", "/dev/pts", "devpts", "rw,seclabel,relatime,mode=600"),
+    ("proc", "/proc", "proc", "rw,relatime"),
+    ("sysfs", "/sys", "sysfs", "rw,seclabel,relatime"),
+    ("selinuxfs", "/sys/fs/selinux", "selinuxfs", "rw,relatime"),
+    ("tmpfs", "/apex", "tmpfs", "rw,seclabel,nosuid,nodev,noexec,relatime,mode=755"),
+    ("tmpfs", "/linkerconfig", "tmpfs", "rw,seclabel,nosuid,nodev,noexec,relatime,mode=755"),
+];
+
+/// A file's SELinux label: with no policy loaded there are no real labels,
+/// so programs get `<name>_exec` (the convention Android's policy uses) and
+/// everything else `system_file`.
+fn file_label(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or("");
+    if path.contains("/bin/") && !name.is_empty() {
+        let t: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        format!("u:object_r:{t}_exec:s0")
+    } else {
+        "u:object_r:system_file:s0".into()
+    }
+}
+
+/// selinuxfs `create`: "scon tcon class" -> the context of a new object.
+/// A program labeled `X_exec` runs in domain `X` (Android's convention);
+/// anything else inherits the creator's context.
+fn selinux_create(req: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(req);
+    let mut it = s.split_whitespace();
+    let (scon, tcon) = (it.next().unwrap_or("u:r:su:s0"), it.next().unwrap_or(""));
+    let out = match tcon.strip_prefix("u:object_r:").and_then(|t| t.strip_suffix("_exec:s0")) {
+        Some(domain) => format!("u:r:{domain}:s0"),
+        None => scon.to_string(),
+    };
+    let mut b = out.into_bytes();
+    b.push(0);
+    b
+}
+
+/// HyperFluid's board properties: added to the ODM partition's, which init
+/// loads after the vendor partition's, so they override the device's.
+const ODM_BUILD_PROP: &str = "/odm/etc/build.prop";
+const ODM_PROPS: &str = "\
+# HyperFluid board properties.
+# The APEXes are already extracted under /apex: there are no loop or
+# device-mapper devices to mount the .apex images with.
+ro.apex.updatable=false
+";
 
 /// Where SELinux's filesystem is "mounted" (see `proc_file`).
 const SELINUXFS: &str = "/sys/fs/selinux";
@@ -449,7 +532,22 @@ impl Process {
             retired_other: 0,
             trace: false,
             ram,
+            slice_used: 0,
         }
+    }
+
+    /// `ps`: each running process's pid, program, instructions retired,
+    /// how many of its threads can run, and where its last thread to run
+    /// is (pc and return address).
+    pub fn ps(&self) -> Vec<(u64, String, u64, usize, String)> {
+        let runnable = |ts: &[Thread]| ts.iter().filter(|t| matches!(t.state, TState::Runnable)).count();
+        let at = |m: &Machine| format!("{} <- {}", m.mem.symbolize(m.cpu.pc), m.mem.symbolize(m.cpu.x[30]));
+        let mut v: Vec<_> = self.procs.iter().filter(|p| p.ended.is_none()).map(|p| (p.pid, p.exe.clone(), p.m.retired, runnable(&p.threads), at(&p.m))).collect();
+        if self.ended.is_none() {
+            v.push((self.pid, self.exe.clone(), self.m.retired, runnable(&self.threads), at(&self.m)));
+        }
+        v.sort();
+        v
     }
 
     /// Guest instructions retired so far, over all processes.
@@ -500,6 +598,15 @@ impl Process {
         m.mem.map_anon(ADDR_TOP - STACK_SIZE, STACK_SIZE, PROT_R | PROT_W);
         let mut p = Self::with_layout(m, e.end, root, ram as u64);
         p.exe = args.first().map_or("/proc/self/exe".into(), |a| crate::vfs::normalize("/", a));
+        if p.exe == "/system/bin/init" {
+            // Android's init: process 1, and it runs the property service
+            // and starts logd itself, so HyperFluid's stand-ins step aside.
+            p.pid = 1;
+            p.ppid = 0;
+            p.threads[0].tid = 1;
+            p.vfs.props = None;
+            p.vfs.logd = None;
+        }
         let mut entry = e.entry;
         let mut interp_base = 0;
         if let Some(path) = &e.interp {
@@ -849,6 +956,7 @@ impl Process {
     /// process's threads, then the other processes in pid order).
     /// Returns false if nothing can run.
     fn schedule(&mut self) -> bool {
+        self.slice_used = 0;
         loop {
             self.fire_alarms();
             if self.halt.is_some() {
@@ -927,6 +1035,13 @@ impl Process {
         if let Some(p) = self.procs.iter_mut().find(|p| p.pid == parent && p.ended.is_none()) {
             if p.sigact[SIGCHLD].caught() {
                 p.sigpend |= bit(SIGCHLD);
+            } else {
+                // A parent reading SIGCHLD from a signalfd (Android's init).
+                let (code, status) = match how {
+                    Term::Code(c) => (1, c), // CLD_EXITED
+                    Term::Sig(s) => (2, s),  // CLD_KILLED
+                };
+                p.vfs.signalfd_post(SIGCHLD, code, self.pid as u32, status);
             }
         }
         for t in &mut self.threads {
@@ -1055,8 +1170,9 @@ impl Process {
                 None => {
                     // Slices also let timers and alarms fire on time.
                     let start = self.m.retired;
-                    let res = self.m.run(budget.min(SLICE));
+                    let res = self.m.run(budget.min(SLICE - self.slice_used.min(SLICE - 1)));
                     let ran = self.m.retired - start;
+                    self.slice_used += ran;
                     budget = budget.saturating_sub(ran);
                     self.clock.set(self.clock.get() + ran * NS_PER_INSN);
                     match res {
@@ -1075,6 +1191,14 @@ impl Process {
                     }
                 }
             };
+            if self.slice_used >= SLICE && matches!(flow, Flow::Ret(_) | Flow::Keep) {
+                // The slice ran out across syscalls: let others run.
+                if let Flow::Ret(r) = flow {
+                    self.m.cpu.x[0] = r as u64;
+                }
+                self.schedule();
+                continue;
+            }
             match flow {
                 Flow::Ret(r) => self.m.cpu.x[0] = r as u64,
                 Flow::Keep => {}
@@ -1165,6 +1289,7 @@ impl Process {
     fn fault(&mut self, f: Fault) -> Option<Flow> {
         if self.trace {
             eprintln!("[strace {}] fault: {f}", self.tid());
+            self.backtrace("fault");
         }
         let (sig, pc, addr) = match f {
             Fault::Unmapped { addr, pc } => (SIGSEGV, pc, addr),
@@ -1328,7 +1453,17 @@ impl Process {
             })()),
             nr::OPENAT => r((|| {
                 let path = self.read_cstr(a[1])?;
+                if self.trace {
+                    eprintln!("[strace {}]   path {path:?}", self.tid());
+                }
                 let g = self.exe_path(self.vfs.resolve(fd, &path)?);
+                if g.starts_with("/proc/") && g.contains("/attr/") && a[2] & 3 != 0 {
+                    // Setting a SELinux context (exec, fscreate, ...): accepted, not kept.
+                    return self.vfs.open(AT_FDCWD, "/dev/null", a[2]);
+                }
+                if g == format!("{SELINUXFS}/create") {
+                    return self.vfs.open_txn(&g, selinux_create, a[2]);
+                }
                 if let Some(data) = self.proc_file(&g) {
                     return self.vfs.open_bytes(&g, &data, a[2]);
                 }
@@ -1393,6 +1528,9 @@ impl Process {
             nr::FACCESSAT | nr::FACCESSAT2 => r((|| {
                 let path = self.read_cstr(a[1])?;
                 let g = self.exe_path(self.vfs.resolve(fd, &path)?);
+                if g == ODM_BUILD_PROP && self.vfs.root.is_some() {
+                    return Ok(0);
+                }
                 self.vfs.stat_path(&g).map(|_| 0)
             })()),
             nr::READLINKAT => r((|| {
@@ -1550,6 +1688,13 @@ impl Process {
             nr::PRCTL => Flow::Ret(match a[0] {
                 55 => 0, // PR_SET_TAGGED_ADDR_CTRL: tagged pointers are always accepted
                 56 => 1, // PR_GET_TAGGED_ADDR_CTRL: PR_TAGGED_ADDR_ENABLE
+                // Capabilities: root holds all of them, 0..=CAP_LAST_CAP (40).
+                23 => if a[1] <= 40 { 1 } else { -EINVAL }, // PR_CAPBSET_READ
+                24 => if a[1] <= 40 { 0 } else { -EINVAL }, // PR_CAPBSET_DROP
+                47 => match a[1] {
+                    1 => if a[2] <= 40 { 0 } else { -EINVAL }, // PR_CAP_AMBIENT_IS_SET
+                    _ => 0,
+                },
                 _ => 0,
             }),
             nr::SET_ROBUST_LIST => Flow::Ret(0),
@@ -1631,6 +1776,59 @@ impl Process {
                 Ok(0)
             })()),
             nr::CAPSET => Flow::Ret(0),
+            // Extended attributes (SELinux labels): accepted and not kept;
+            // reads find none (ENODATA), as with no policy loaded.
+            nr::SETXATTR..=nr::REMOVEXATTR_LAST => r((|| match n - nr::SETXATTR {
+                0..=2 => Ok(0), // set
+                3..=5 => {
+                    // get: only the SELinux label exists (see `file_label`).
+                    if self.read_cstr(a[1])? != "security.selinux" {
+                        return Err(61); // ENODATA
+                    }
+                    let path = if n - nr::SETXATTR == 5 { self.vfs.fd(fd)?.path.clone() } else { self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)? };
+                    let mut label = file_label(&path).into_bytes();
+                    label.push(0);
+                    if a[3] != 0 {
+                        if (a[3] as usize) < label.len() {
+                            return Err(34); // ERANGE
+                        }
+                        self.write_bytes(a[2], &label)?;
+                    }
+                    Ok(label.len() as i64)
+                }
+                6..=8 => Ok(0), // list: empty
+                _ => Err(61),   // remove: ENODATA
+            })()),
+            // Filesystems are what the guest root holds: mounting (tmpfs
+            // over /apex, cgroups, ...) is accepted and changes nothing.
+            nr::MOUNT | nr::UMOUNT2 | nr::PIVOT_ROOT => Flow::Ret(0),
+            // Namespaces: there is one of each, so entering or leaving is a no-op.
+            nr::UNSHARE | nr::SETNS => Flow::Ret(0),
+            nr::WAITID => self.waitid(a),
+            // Users, groups, limits, priorities: everything runs as root
+            // with no limits, so changes are accepted and not kept.
+            nr::SETREGID | nr::SETGID | nr::SETREUID | nr::SETUID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Flow::Ret(0),
+            nr::SETFSUID | nr::SETFSGID | nr::GETGROUPS | nr::SETRLIMIT | nr::SETPRIORITY | nr::IOPRIO_SET => Flow::Ret(0),
+            nr::GETPRIORITY => Flow::Ret(20), // nice 0
+            nr::IOPRIO_GET => Flow::Ret(4),   // best effort, level 4
+            nr::PERSONALITY => Flow::Ret(0),  // PER_LINUX
+            nr::GETRESUID | nr::GETRESGID => r((|| {
+                for p in &a[..3] {
+                    self.write_bytes(*p, &0u32.to_le_bytes())?;
+                }
+                Ok(0)
+            })()),
+            nr::SIGNALFD4 => r((|| {
+                let mask = self.read_bytes(a[1], 8)?;
+                let mask = u64::from_le_bytes(mask.try_into().unwrap()) & !(bit(SIGKILL) | bit(19)); // not SIGKILL/SIGSTOP
+                self.vfs.signalfd(fd, mask, a[3])
+            })()),
+            nr::REBOOT => {
+                // reboot(magic, magic2, cmd, arg): the device stops.
+                let why = if a[3] != 0 { self.read_cstr(a[3]).unwrap_or_default() } else { String::new() };
+                eprintln!("[hf] the guest asked to reboot/power off (cmd {:#x}) {why}", a[2]);
+                Flow::Exit(0)
+            }
             nr::STATFS | nr::FSTATFS => r((|| {
                 let mut magic = 0xef53; // ext4
                 if n == nr::STATFS {
@@ -1928,9 +2126,17 @@ impl Process {
             }
             return Ok(at as i64);
         }
+        if flags & MAP_ANONYMOUS == 0 && shared {
+            // Shared file mapping: the file's page-cache pages, shared by
+            // every process that maps the file (init's property areas).
+            let obj = self.vfs.file_pages(fd)?;
+            self.m.mem.map_shared(at, len, prot, obj, off);
+            let path = self.vfs.fd(fd)?.path.clone();
+            self.m.mem.name(at, len, &path, off);
+            return Ok(at as i64);
+        }
         if flags & MAP_ANONYMOUS == 0 {
-            // File mapping: copy the contents in. Writes are not reflected back
-            // to the file (MAP_SHARED write-back comes later).
+            // Private file mapping: a copy of the contents.
             let f = self.vfs.fd(fd)?;
             if !matches!(f.node, crate::vfs::Node::File(_)) {
                 return Err(ENODEV);
@@ -2037,6 +2243,15 @@ impl Process {
     /// Generated files: `/proc` of this process (`maps`, `cmdline`, the
     /// SELinux context) and a permissive selinuxfs with no policy loaded.
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
+        if g == ODM_BUILD_PROP && self.vfs.root.is_some() {
+            // The image's own ODM properties (if any), then HyperFluid's.
+            let mut b = self.vfs.read_file(g).unwrap_or_default();
+            if !b.is_empty() && !b.ends_with(b"\n") {
+                b.push(b'\n');
+            }
+            b.extend_from_slice(ODM_PROPS.as_bytes());
+            return Some(b);
+        }
         if let Some(f) = g.strip_prefix(SELINUXFS).and_then(|f| f.strip_prefix('/')) {
             return match f {
                 // struct selinux_status_t: version 1, sequence, enforcing
@@ -2051,6 +2266,9 @@ impl Process {
                 "policyvers" => Some(b"33".to_vec()),
                 _ => None,
             };
+        }
+        if g == "/proc/mounts" {
+            return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
         }
         let rest = g.strip_prefix("/proc/")?;
         let (who, what) = rest.split_once('/')?;
@@ -2082,6 +2300,16 @@ impl Process {
                 Some(s.into_bytes())
             }
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
+            "mounts" => self.proc_file("/proc/mounts"),
+            w if w.starts_with("ns/") => Some(Vec::new()),
+            "mountinfo" => Some(
+                MOUNTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (dev, at, fs, opt))| format!("{} {} 0:{} / {at} {opt} - {fs} {dev} {opt}\n", 20 + i, if i == 0 { 1 } else { 20 }, i + 1))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
             // The SELinux context (there is no policy: everything is allowed).
             "attr/current" => Some(b"u:r:su:s0\0".to_vec()),
             _ => None,
@@ -2127,6 +2355,10 @@ impl Process {
         if !me {
             return None;
         }
+        if let Some(ns) = what.strip_prefix("ns/") {
+            // One namespace of each kind, shared by every process.
+            return Some(Ok(format!("{ns}:[4026531840]")));
+        }
         if what == "exe" {
             return Some(Ok(self.exe.clone()));
         }
@@ -2137,6 +2369,7 @@ impl Process {
             crate::vfs::Node::Stdin | crate::vfs::Node::Stdout | crate::vfs::Node::Stderr => "/dev/pts/0".into(),
             crate::vfs::Node::Event(_) => "anon_inode:[eventfd]".into(),
             crate::vfs::Node::Timer(_) => "anon_inode:[timerfd]".into(),
+            crate::vfs::Node::Signal(_) => "anon_inode:[signalfd]".into(),
             crate::vfs::Node::Epoll(_) => "anon_inode:[eventpoll]".into(),
             _ => f.path.clone(),
         }))
@@ -2348,6 +2581,13 @@ impl Process {
         };
         if sig == 0 {
             return Flow::Ret(0);
+        }
+        let vfs = match target {
+            None => &self.vfs,
+            Some(k) => &self.procs[k].vfs,
+        };
+        if sig != SIGKILL && vfs.signalfd_post(sig, 0, self.pid as u32, 0) {
+            return Flow::Ret(0); // SI_USER, read from the signalfd
         }
         let act = match target {
             None => self.sigact[sig],
@@ -2576,8 +2816,11 @@ impl Process {
         if fd == epfd {
             return Err(EINVAL);
         }
-        // Regular files and directories can't be watched (always ready).
-        if matches!(self.vfs.fd(fd)?.node, crate::vfs::Node::File(_) | crate::vfs::Node::Shm(..) | crate::vfs::Node::Dir(..)) {
+        // Regular files and directories can't be watched (always ready);
+        // /proc files can (init watches /proc/mounts for EPOLLPRI, which
+        // never comes: nothing is ever mounted).
+        let f = self.vfs.fd(fd)?;
+        if matches!(f.node, crate::vfs::Node::File(_) | crate::vfs::Node::Shm(..) | crate::vfs::Node::Dir(..)) && !f.path.starts_with("/proc/") {
             return Err(EPERM);
         }
         let ready = self.vfs.ready_of(fd)?;
@@ -2812,6 +3055,48 @@ impl Process {
         self.write_bytes(a[3], &val[..val.len().min(cap)])?;
         self.write_bytes(a[4], &(val.len().min(cap) as u32).to_le_bytes())?;
         Ok(0)
+    }
+
+    /// `waitid(idtype, id, infop, options)`: like wait4, with a siginfo
+    /// result and `WNOWAIT` (leave the child to be reaped later).
+    fn waitid(&mut self, a: [u64; 6]) -> Flow {
+        const WNOHANG: u64 = 1;
+        const WNOWAIT: u64 = 0x0100_0000;
+        let want: i64 = match a[0] {
+            0 | 2 => -1, // P_ALL, P_PGID (groups are not modeled)
+            1 => a[1] as i32 as i64,
+            _ => return Flow::Ret(-EINVAL),
+        };
+        let me = self.pid;
+        let mine = |p: &Parked| p.ppid == me && (want < 0 || p.pid == want as u64);
+        if !self.procs.iter().any(mine) {
+            return Flow::Ret(-ECHILD);
+        }
+        let Some(k) = self.procs.iter().position(|p| mine(p) && p.ended.is_some()) else {
+            if a[3] & WNOHANG != 0 {
+                let _ = self.write_bytes(a[2], &[0; 128]); // si_pid 0: nothing yet
+                return Flow::Ret(0);
+            }
+            return self.block(Block::Child(want));
+        };
+        let (pid, how) = (self.procs[k].pid, self.procs[k].ended.unwrap());
+        let (code, status) = match how {
+            Term::Code(c) => (1i32, c), // CLD_EXITED
+            Term::Sig(s) => (2, s),     // CLD_KILLED
+        };
+        let mut info = [0u8; 128];
+        info[0..4].copy_from_slice(&(SIGCHLD as u32).to_le_bytes());
+        info[8..12].copy_from_slice(&code.to_le_bytes());
+        info[16..20].copy_from_slice(&(pid as u32).to_le_bytes());
+        info[24..28].copy_from_slice(&status.to_le_bytes());
+        if let Err(e) = self.write_bytes(a[2], &info) {
+            return Flow::Ret(-e);
+        }
+        if a[3] & WNOWAIT == 0 {
+            let p = self.procs.remove(k);
+            self.retired_other += p.m.retired;
+        }
+        Flow::Ret(0)
     }
 
     fn wait4(&mut self, a: [u64; 6]) -> Flow {

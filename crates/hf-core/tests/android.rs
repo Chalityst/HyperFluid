@@ -75,3 +75,35 @@ fn properties_and_service_manager() {
     assert_eq!(r, Outcome::Exited(0), "{out}");
     assert_eq!(out, "Found 1 services:\n0\tmanager: [android.os.IServiceManager]\nService manager: found\n");
 }
+
+#[test]
+fn init_boots_and_starts_services() {
+    let Some(root) = root() else {
+        eprintln!("skipped: set HF_ANDROID_ROOT (see guest/fetch-android.sh)");
+        return;
+    };
+    // Android's own init (second stage): it loads properties, parses the
+    // .rc files and runs early-init, init, early-fs, fs, post-fs and
+    // post-fs-data, starting services the way it does on a device. It
+    // keeps running, so the run stops at a budget (before bpfloader, which
+    // needs the bpf() syscall).
+    let bin = std::fs::read(root.join("system/bin/init")).unwrap();
+    let mut p = Process::from_elf(&bin, &["/system/bin/init", "second_stage"], &[], DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
+    let mut out = Vec::new();
+    let r = p.run(&mut out, 800_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
+    assert_eq!(r, Outcome::Stopped(hf_core::Exit::Limit));
+    let procs: Vec<(u64, String)> = p.ps().into_iter().map(|(pid, exe, ..)| (pid, exe)).collect();
+    let running = |exe: &str| procs.iter().any(|(_, e)| e == exe);
+    assert!(procs.contains(&(1, "/system/bin/init".into())), "{procs:?}");
+    for exe in [
+        "/system/bin/ueventd",
+        "/system/bin/logd",
+        "/system/bin/lmkd",
+        "/system/bin/servicemanager",
+        "/system/bin/hwservicemanager",
+        "/system/bin/vold",
+        "/system/bin/tombstoned",
+    ] {
+        assert!(running(exe), "{exe} not running: {procs:?}");
+    }
+}

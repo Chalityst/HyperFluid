@@ -245,6 +245,10 @@ struct State {
     procs: HashMap<u64, Proc>,
     nodes: Vec<Node>,
     mgr: Option<NodeId>,
+    /// The thread sending the transaction being built: node reference
+    /// changes for its own objects go to that thread, so it takes its
+    /// holds before the call returns (and before it can drop the object).
+    sending: Option<ThreadId>,
 }
 
 /// One binder device (each has its own context manager).
@@ -281,6 +285,9 @@ impl Drop for BinderFile {
 
 /// Open binder device `path` (one of the three Android ones).
 pub fn open(hub: &Hub, path: &str) -> Option<Rc<BinderFile>> {
+    // The same devices through binderfs, where Android 14 mounts them.
+    let path = path.replacen("/dev/binderfs/", "/dev/", 1);
+    let path = path.as_str();
     if !matches!(path, "/dev/binder" | "/dev/hwbinder" | "/dev/vndbinder") {
         return None;
     }
@@ -553,9 +560,14 @@ impl State {
             cmds.push(br::DECREFS);
         }
         let (owner, ptr, cookie) = (node.owner, node.ptr, node.cookie);
+        let to_thread = self.sending.filter(|t| t.0 == owner);
         if let Some(p) = self.procs.get_mut(&owner) {
             for c in cmds {
-                p.todo.push_back(Work::NodeRef(c, ptr, cookie));
+                let w = Work::NodeRef(c, ptr, cookie);
+                match to_thread {
+                    Some(t) => p.thread(t.1).todo.push_back(w),
+                    None => p.todo.push_back(w),
+                }
             }
         }
     }
@@ -756,7 +768,9 @@ impl State {
         }
         let mut held: Vec<(u32, bool)> = Vec::new();
         let mut fds = Vec::new();
+        self.sending = Some(me);
         let r = self.translate(me.0, to, addr, &mut bytes, ds, (off_at, sg_at), sg_size as usize, mem, &mut held, &mut fds);
+        self.sending = None;
         if let Err(e) = r {
             for (h, strong) in held {
                 let _ = self.ref_change(to, h, -(strong as i32), -(!strong as i32));
@@ -983,8 +997,10 @@ mod tests {
         let tr = txn(0, 7, 0, (0, 24), (100, 8));
         let mem = Flat(m);
         ctx.write(client.proc, 2, bc::TRANSACTION, &tr, &mem).unwrap();
-        assert_eq!(cmds(&ctx, client.proc, 2), [br::TRANSACTION_COMPLETE]);
-        // The client process is asked to hold its object (a remote ref exists).
+        // The sending thread itself is asked to hold its object (a remote
+        // ref now exists) before the call completes, as on Linux: it could
+        // drop the object as soon as the call returns.
+        assert_eq!(cmds(&ctx, client.proc, 2), [br::INCREFS, br::ACQUIRE, br::TRANSACTION_COMPLETE]);
         let item = ctx.read(sm.proc, 1, 1024).unwrap();
         assert_eq!(u32_at(&item.head, 0), br::TRANSACTION);
         let (addr, bytes, _) = item.mem.unwrap();
@@ -1015,9 +1031,9 @@ mod tests {
         assert_eq!(cmds(&ctx, sm.proc, 1), [br::TRANSACTION_COMPLETE]);
         assert_eq!(cmds(&ctx, client.proc, 2), [br::REPLY]);
 
-        // Now a looper thread of the client picks up the refcount requests.
+        // (A looper thread of the client has nothing left to do.)
         ctx.write(client.proc, 3, bc::ENTER_LOOPER, &[], &none).unwrap();
-        assert_eq!(cmds(&ctx, client.proc, 3), [br::INCREFS, br::ACQUIRE]);
+        assert_eq!(cmds(&ctx, client.proc, 3), []);
 
         // servicemanager keeps a strong ref, frees the buffer, watches for death.
         ctx.write(sm.proc, 1, bc::ACQUIRE, &1u32.to_le_bytes(), &none).unwrap();

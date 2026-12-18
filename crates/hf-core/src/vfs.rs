@@ -136,6 +136,10 @@ pub enum Node {
     Sock(Sock),
     Event(Rc<RefCell<EventFd>>),
     Timer(Rc<RefCell<TimerFd>>),
+    Signal(Rc<RefCell<crate::ipc::SignalFd>>),
+    /// A kernel transaction file (selinuxfs `create`): each write computes
+    /// the answer the next read returns.
+    Txn(Rc<RefCell<Vec<u8>>>, fn(&[u8]) -> Vec<u8>),
     Epoll(Rc<RefCell<Epoll>>),
     /// Shared memory (memfd or `/dev/ashmem`), with its file position.
     Shm(ShmRef, Rc<Cell<u64>>),
@@ -188,7 +192,7 @@ impl Stat {
 }
 
 pub struct Vfs {
-    root: Option<PathBuf>,
+    pub root: Option<PathBuf>,
     pub cwd: String,
     fds: Vec<Option<Fd>>,
     rng: u64,
@@ -205,6 +209,19 @@ pub struct Vfs {
     pub props: Option<crate::props::ServiceRef>,
     /// Android's log daemon socket (with a guest root; shared).
     pub logd: Option<crate::logd::LogdRef>,
+    /// Guest directories backed by a fresh host directory for this run
+    /// (`/dev`, as the tmpfs it is on a device): (guest path, directory).
+    mounts: Rc<Vec<(String, Rc<TempDir>)>>,
+    /// Paths of Unix sockets bound to a file name (the host file is empty;
+    /// `stat` reports a socket).
+    /// The page cache: the memory behind `MAP_SHARED` mappings of regular
+    /// files, one object per host file while any mapping of it is alive,
+    /// so that every process mapping the file sees the same pages. (The
+    /// pages are not written back to the host file.)
+    page_cache: Rc<RefCell<HashMap<PathBuf, std::rc::Weak<RefCell<crate::memory::Shm>>>>>,
+    /// (A bound datagram socket's entry is kept here: it stays reachable
+    /// until the name is unlinked.)
+    socket_files: Rc<RefCell<HashMap<String, Option<ListenerRef>>>>,
 }
 
 /// Normalize a guest path: absolute, no `.`/`..`/empty components.
@@ -248,6 +265,82 @@ pub type Links = Rc<RefCell<std::collections::BTreeMap<String, String>>>;
 /// levels under it (paths there are relative to that directory, as
 /// `hf image extract` writes them for each partition or APEX).
 pub const SYMLINK_TABLE: &str = ".symlinks";
+
+/// Characters a Windows file name can't hold. In host names they become
+/// private-use characters U+F000 + the character (as WSL and Cygwin do),
+/// so guest names like `u:object_r:default_prop:s0` can still be stored.
+const HOST_RESERVED: &[char] = &[':', '*', '?', '"', '<', '>', '|', '\\'];
+
+/// A guest file name as the host stores it.
+fn host_name(c: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) || !c.contains(HOST_RESERVED) {
+        return c.into();
+    }
+    c.chars().map(|ch| if HOST_RESERVED.contains(&ch) { char::from_u32(0xf000 + ch as u32).unwrap() } else { ch }).collect::<String>().into()
+}
+
+/// A host file name as the guest sees it (undoing [`host_name`]).
+fn guest_name(h: &str) -> String {
+    h.chars()
+        .map(|ch| match ch as u32 {
+            v @ 0xf000..=0xf07f if HOST_RESERVED.contains(&char::from_u32(v - 0xf000).unwrap()) => char::from_u32(v - 0xf000).unwrap(),
+            _ => ch,
+        })
+        .collect()
+}
+
+/// Kernel tunables (`/proc/sys`) with Linux's defaults. They are plain
+/// files for the run: what the guest writes, it reads back; tunables not
+/// listed are created when first written (as init.rc does).
+const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
+    ("kernel/kptr_restrict", "0"),
+    ("kernel/dmesg_restrict", "0"),
+    ("kernel/randomize_va_space", "2"),
+    ("kernel/perf_event_paranoid", "2"),
+    ("kernel/panic_on_oops", "1"),
+    ("kernel/hostname", "localhost"),
+    ("kernel/osrelease", "6.6.0-hyperfluid"),
+    ("kernel/pid_max", "32768"),
+    ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-hyperfluid01"),
+    ("kernel/random/entropy_avail", "256"),
+    ("kernel/core_pattern", "core"),
+    ("kernel/sched_child_runs_first", "0"),
+    ("kernel/unprivileged_bpf_disabled", "0"),
+    ("net/core/bpf_jit_enable", "1"),
+    ("net/core/bpf_jit_harden", "0"),
+    ("net/core/bpf_jit_kallsyms", "0"),
+    ("net/core/bpf_jit_limit", "264241152"),
+    ("vm/mmap_min_addr", "32768"),
+    ("vm/overcommit_memory", "0"),
+    ("vm/max_map_count", "65530"),
+    ("vm/mmap_rnd_bits", "18"),
+    ("fs/protected_symlinks", "1"),
+    ("fs/protected_hardlinks", "1"),
+    ("fs/suid_dumpable", "0"),
+    ("net/core/somaxconn", "4096"),
+];
+
+type ListenerRef = Rc<RefCell<crate::ipc::Listener>>;
+
+/// A directory that exists for one run (a `tmpfs` mount), removed after.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> std::io::Result<TempDir> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!("hf-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p)?;
+        Ok(TempDir(p))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn load_links(root: Option<&Path>) -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
@@ -294,6 +387,37 @@ impl Vfs {
         let sockets: Registry = Rc::new(RefCell::new(HashMap::new()));
         let props = root.as_deref().map(|r| crate::props::Service::from_root(r, &sockets));
         let logd = root.as_ref().map(|_| crate::logd::Logd::start(&sockets));
+        let mounts = root.as_ref().and_then(|_| TempDir::new("dev").ok()).map(|d| {
+            // What init's first stage creates in /dev.
+            for sub in ["socket", "pts", "block"] {
+                let _ = fs::create_dir(d.0.join(sub));
+            }
+            let mut m = vec![("/dev".to_string(), Rc::new(d))];
+            if let Ok(sys) = TempDir::new("sysctl") {
+                for (path, value) in SYSCTL_DEFAULTS {
+                    let p = sys.0.join(path);
+                    let _ = fs::create_dir_all(p.parent().unwrap());
+                    let _ = fs::write(p, format!("{value}\n"));
+                }
+                m.push(("/proc/sys".to_string(), Rc::new(sys)));
+            }
+            // The BPF filesystem, where programs and maps are pinned.
+            if let Ok(bpf) = TempDir::new("bpf") {
+                m.push(("/sys/fs/bpf".to_string(), Rc::new(bpf)));
+            }
+            // The in-kernel low memory killer's tunables: with them lmkd
+            // just hands its levels to the "kernel" instead of needing
+            // PSI pressure events.
+            if let Ok(lmk) = TempDir::new("lmk") {
+                let p = lmk.0.join("parameters");
+                let _ = fs::create_dir(&p);
+                let _ = fs::write(p.join("minfree"), "18432,23040,27648,32256,55296,80640\n");
+                let _ = fs::write(p.join("adj"), "0,100,200,250,900,950\n");
+                m.push(("/sys/module/lowmemorykiller".to_string(), Rc::new(lmk)));
+            }
+            m
+        });
+        let mounts = mounts.unwrap_or_default();
         Self {
             root,
             cwd: "/".into(),
@@ -304,7 +428,15 @@ impl Vfs {
             binder: Default::default(),
             props,
             logd,
-            links: Rc::new(RefCell::new(load_links(root_dir.as_deref()))),
+            mounts: Rc::new(mounts),
+            socket_files: Default::default(),
+            page_cache: Default::default(),
+            links: Rc::new(RefCell::new({
+                // (a table from an older run may hold links under /dev)
+                let mut l = load_links(root_dir.as_deref());
+                l.retain(|p, _| !(p.starts_with("/dev/") || p.starts_with("/proc/sys/")));
+                l
+            })),
         }
     }
 
@@ -312,22 +444,32 @@ impl Vfs {
         self.root.as_deref()
     }
 
+    /// Is `g` inside one of the per-run mounts?
+    fn in_mount(&self, g: &str) -> bool {
+        self.mounts.iter().any(|(m, _)| g == m || g.starts_with(&format!("{m}/")))
+    }
+
     /// Host path for a guest path with no symlinks left in it (see [`Vfs::walk`]).
     ///
     /// Each guest component must be one plain file name to the host too.
     /// Otherwise pushing it could leave the root: on Windows `C:` or `\\x`
     /// replaces the whole path, `a\..\..` climbs, and `a:b` names a data
-    /// stream. Such names simply don't exist in the guest (ENOENT).
+    /// stream. Those characters are escaped first (see [`host_name`]); any
+    /// name still not plain doesn't exist in the guest (ENOENT).
     fn map(&self, real: &str) -> Result<PathBuf, i64> {
         use std::path::Component;
-        let mut p = self.root.clone().ok_or(ENOENT)?;
-        for c in real.split('/').filter(|c| !c.is_empty()) {
-            let mut comps = Path::new(c).components();
-            let plain = matches!(comps.next(), Some(Component::Normal(n)) if n == c) && comps.next().is_none();
-            if !plain || (cfg!(windows) && c.contains([':', '\\'])) {
+        let (mut p, rest) = match self.mounts.iter().find(|(m, _)| real == m || real.starts_with(&format!("{m}/"))) {
+            Some((m, dir)) => (dir.0.clone(), &real[m.len()..]),
+            None => (self.root.clone().ok_or(ENOENT)?, real),
+        };
+        for c in rest.split('/').filter(|c| !c.is_empty()) {
+            let c = host_name(c);
+            let mut comps = Path::new(c.as_ref()).components();
+            let plain = matches!(comps.next(), Some(Component::Normal(n)) if n == c.as_ref()) && comps.next().is_none();
+            if !plain {
                 return Err(ENOENT);
             }
-            p.push(c);
+            p.push(c.as_ref());
         }
         Ok(p)
     }
@@ -502,7 +644,9 @@ impl Vfs {
             Node::Pipe(e) => Node::Pipe(e.clone()),
             Node::Sock(s) => Node::Sock(s.clone()),
             Node::Event(e) => Node::Event(e.clone()),
+            Node::Txn(b, f) => Node::Txn(b.clone(), *f),
             Node::Timer(t) => Node::Timer(t.clone()),
+            Node::Signal(s) => Node::Signal(s.clone()),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
@@ -525,6 +669,9 @@ impl Vfs {
             binder: self.binder.clone(),
             props: self.props.clone(),
             logd: self.logd.clone(),
+            mounts: self.mounts.clone(),
+            socket_files: self.socket_files.clone(),
+            page_cache: self.page_cache.clone(),
             links: self.links.clone(),
         })
     }
@@ -544,7 +691,9 @@ impl Vfs {
             Node::Pipe(e) => e.ready(),
             Node::Sock(s) => s.ready(),
             Node::Event(e) => Ready::Event(e.clone()),
+            Node::Txn(..) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
+            Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
             Node::Binder(b) => Ready::Binder(b.ctx.clone(), b.proc, None),
             Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::Shm(..) | Node::File(_) | Node::Dir(..) => Ready::Always,
@@ -640,7 +789,15 @@ impl Vfs {
             Node::Pipe(e) => e.read(buf, nb),
             Node::Sock(s) => s.read(buf, nb),
             Node::Event(e) => e.borrow_mut().read(buf, nb),
+            Node::Txn(b, _) => {
+                let mut b = b.borrow_mut();
+                let n = b.len().min(buf.len());
+                buf[..n].copy_from_slice(&b[..n]);
+                b.drain(..n);
+                Ok(n)
+            }
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
+            Node::Signal(s) => s.borrow_mut().read(buf, nb),
             Node::Epoll(_) | Node::Binder(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
@@ -688,7 +845,7 @@ impl Vfs {
         let done = |r: Result<usize, i64>| r.map(|n| WriteTo::Done(n as i64));
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
-            Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) => Err(EBADF),
+            Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
             Node::Binder(_) => Err(EINVAL),
             Node::Dev(d) => {
                 if *d == Dev::Kmsg {
@@ -696,7 +853,12 @@ impl Vfs {
                     let s = String::from_utf8_lossy(data);
                     let s = s.trim_end();
                     let s = s.strip_prefix('<').and_then(|r| r.split_once('>')).map_or(s, |(_, t)| t);
-                    eprintln!("[kmsg] {s}");
+                    // libselinux reports each unknown class on every check
+                    // (no policy is loaded): once per class is enough.
+                    thread_local!(static SEEN: RefCell<std::collections::HashSet<String>> = RefCell::default());
+                    if !(s.contains("Unknown class ") && !SEEN.with(|h| h.borrow_mut().insert(s.to_string()))) {
+                        eprintln!("[kmsg] {s}");
+                    }
                 }
                 Ok(WriteTo::Done(data.len() as i64))
             }
@@ -704,6 +866,10 @@ impl Vfs {
             Node::Pipe(e) => done(e.write(data, nb)),
             Node::Sock(s) => done(s.write(data, nb)),
             Node::Event(e) => done(e.borrow_mut().write(data, nb)),
+            Node::Txn(b, f) => {
+                *b.borrow_mut() = f(data);
+                Ok(WriteTo::Done(data.len() as i64))
+            }
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
                 Self::shm_write(s, at, data)?;
@@ -785,8 +951,13 @@ impl Vfs {
 
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
-        if device(&real).is_some() || matches!(real.as_str(), "/dev/binder" | "/dev/hwbinder" | "/dev/vndbinder" | "/dev/ashmem") {
+        let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
+        if device(&real).is_some() || binder || real == "/dev/ashmem" {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
+        }
+        if self.socket_files.borrow().contains_key(&real) {
+            Self::stat_host(&real, &self.map(&real)?)?;
+            return Ok(Stat { ino: ino(&real), mode: S_IFSOCK | 0o666, size: 0, mtime: 0, rdev: 0 });
         }
         if real == crate::props::AREA_PATH && self.props.is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFREG | 0o444, size: 128 * 1024, mtime: 0, rdev: 0 });
@@ -852,7 +1023,8 @@ impl Vfs {
 
     fn save_links(&self) -> Result<(), i64> {
         let Some(root) = &self.root else { return Ok(()) };
-        let text: String = self.links.borrow().iter().map(|(p, t)| format!("{p} -> {t}\n")).collect();
+        // Links inside per-run mounts (/dev) last only for the run.
+        let text: String = self.links.borrow().iter().filter(|(p, _)| !self.in_mount(p)).map(|(p, t)| format!("{p} -> {t}\n")).collect();
         fs::write(root.join(SYMLINK_TABLE), text).map_err(|e| io_errno(&e))
     }
 
@@ -869,13 +1041,16 @@ impl Vfs {
             Node::Sock(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00 }),
-            Node::Event(_) | Node::Timer(_) | Node::Epoll(_) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
+            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }
             Node::Shm(s, _) => {
-                // (bionic refuses a property area others could write)
-                let perm = if f.path == crate::props::AREA_PATH { 0o444 } else { 0o777 };
+                // Read-only: the property area (bionic refuses one others
+                // could write) and generated files (init refuses writable
+                // property files).
+                let sealed = s.borrow().seals & F_SEAL_WRITE != 0 && !f.path.starts_with("/memfd:");
+                let perm = if f.path == crate::props::AREA_PATH || sealed { 0o444 } else { 0o777 };
                 Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0 })
             }
             Node::File(h) => {
@@ -908,7 +1083,7 @@ impl Vfs {
                     .map_err(|e| io_errno(&e))?
                     .filter_map(|e| e.ok())
                     .map(|e| {
-                        let name = e.file_name().to_string_lossy().into_owned();
+                        let name = guest_name(&e.file_name().to_string_lossy());
                         let dt = match e.metadata() {
                             Ok(m) if is_link(&m) => 10, // DT_LNK
                             Ok(m) if m.is_dir() => 4,
@@ -960,6 +1135,7 @@ impl Vfs {
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
         let real = self.walk(gpath, false)?;
+        self.socket_files.borrow_mut().remove(&real);
         if self.links.borrow().contains_key(&real) {
             if dir {
                 return Err(ENOTDIR);
@@ -1006,6 +1182,40 @@ impl Vfs {
     pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
         const EFD_SEMAPHORE: u64 = 1;
         self.install_node(Node::Event(EventFd::new(initial, flags & EFD_SEMAPHORE != 0)), "anon_inode:[eventfd]", flags)
+    }
+
+    /// Open a transaction file (see [`Node::Txn`]).
+    pub fn open_txn(&mut self, gpath: &str, answer: fn(&[u8]) -> Vec<u8>, flags: u64) -> Result<i64, i64> {
+        let node = Node::Txn(Rc::new(RefCell::new(Vec::new())), answer);
+        self.install(Fd { node, path: gpath.into(), flags: O_RDWR, cloexec: flags & O_CLOEXEC != 0 }, 0)
+    }
+
+    /// `signalfd4`: a new one (`fd` -1), or a new mask for an existing one.
+    pub fn signalfd(&mut self, fd: i64, mask: u64, flags: u64) -> Result<i64, i64> {
+        if fd != -1 {
+            return match &self.fd(fd)?.node {
+                Node::Signal(s) => {
+                    s.borrow_mut().mask = mask;
+                    Ok(fd)
+                }
+                _ => Err(EINVAL),
+            };
+        }
+        self.install_node(Node::Signal(crate::ipc::SignalFd::new(mask)), "anon_inode:[signalfd]", flags)
+    }
+
+    /// Queue a signal on a signalfd of this process that takes it; false
+    /// if none does (it is then delivered the usual way).
+    pub fn signalfd_post(&self, sig: usize, code: i32, pid: u32, status: i32) -> bool {
+        for f in self.fds.iter().flatten() {
+            if let Node::Signal(s) = &f.node {
+                if s.borrow().mask & (1 << (sig - 1)) != 0 {
+                    s.borrow_mut().post(sig as u32, code, pid, status);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn timerfd(&mut self, realtime_offset: Option<u64>, flags: u64) -> Result<i64, i64> {
@@ -1074,13 +1284,25 @@ impl Vfs {
         if taken || (name.starts_with('/') && self.stat_path(name).is_ok()) {
             return Err(EADDRINUSE);
         }
-        match self.sock(fd)? {
-            Sock::Fresh { name: n @ None, .. } => {
-                *n = Some(name.to_string());
-                Ok(())
-            }
-            _ => Err(EINVAL),
+        if !matches!(self.sock(fd)?, Sock::Fresh { name: None, .. }) {
+            return Err(EINVAL);
         }
+        if name.starts_with('/') {
+            // Like Linux, a socket bound to a path is a file there (init
+            // then sets its owner and mode).
+            let host = self.host(name, false)?;
+            fs::File::create(&host).map_err(|e| io_errno(&e))?;
+            self.socket_files.borrow_mut().insert(name.to_string(), None);
+        }
+        let reg = self.sockets.clone();
+        let s = self.sock(fd)?;
+        if s.stype() == crate::ipc::SOCK_DGRAM {
+            let l = s.bind_dgram(&reg, name);
+            self.socket_files.borrow_mut().insert(name.to_string(), Some(l));
+        } else if let Sock::Fresh { name: n, .. } = s {
+            *n = Some(name.to_string());
+        }
+        Ok(())
     }
 
     pub fn accept(&mut self, fd: i64, flags: u64) -> Result<(i64, Option<String>), i64> {
@@ -1146,6 +1368,33 @@ impl Vfs {
 
     pub fn is_binder(&self, fd: i64) -> bool {
         self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Binder(_)))
+    }
+
+    /// The page-cache object for the regular file open as `fd` (see
+    /// `page_cache`), filled from the file when first mapped.
+    pub fn file_pages(&self, fd: i64) -> Result<ShmRef, i64> {
+        let f = self.fd(fd)?;
+        let Node::File(file) = &f.node else { return Err(ENODEV) };
+        let host = self.host(&f.path, true)?;
+        let mut cache = self.page_cache.borrow_mut();
+        if let Some(obj) = cache.get(&host).and_then(|w| w.upgrade()) {
+            return Ok(obj);
+        }
+        cache.retain(|_, w| w.strong_count() > 0);
+        let mut data = Vec::new();
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = file;
+            let here = file.stream_position().map_err(|e| io_errno(&e))?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| io_errno(&e))?;
+            let r = file.read_to_end(&mut data);
+            file.seek(SeekFrom::Start(here)).map_err(|e| io_errno(&e))?;
+            r.map_err(|e| io_errno(&e))?;
+        }
+        let obj = crate::memory::Shm::new(data.len(), &f.path);
+        obj.borrow_mut().write_at(0, &data);
+        cache.insert(host, Rc::downgrade(&obj));
+        Ok(obj)
     }
 
     pub fn is_shm(&self, fd: i64) -> bool {

@@ -252,6 +252,7 @@ pub enum Ready {
     Listen(Rc<RefCell<Listener>>),
     Event(Rc<RefCell<EventFd>>),
     Timer(Rc<RefCell<TimerFd>>),
+    Signal(Rc<RefCell<SignalFd>>),
     Epoll(Rc<RefCell<Epoll>>),
     /// A binder process (and the thread asking, for a blocking read).
     Binder(Rc<crate::binder::Ctx>, u64, Option<u64>),
@@ -297,6 +298,13 @@ impl Ready {
                 }
             }
             Ready::Event(e) => e.borrow().revents(),
+            Ready::Signal(s) => {
+                if s.borrow().queue.is_empty() {
+                    0
+                } else {
+                    POLLIN
+                }
+            }
             Ready::Timer(t) => {
                 if t.borrow().expirations() > 0 {
                     POLLIN
@@ -330,6 +338,7 @@ impl Ready {
             }
             Ready::Listen(l) => l.borrow().gen,
             Ready::Event(e) => e.borrow().gen,
+            Ready::Signal(s) => s.borrow().gen,
             Ready::Timer(t) => t.borrow().gen.wrapping_add(t.borrow().expirations()),
             Ready::Binder(c, ..) => c.gen(),
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
@@ -350,6 +359,7 @@ impl Ready {
             }
             (Ready::Listen(a), Ready::Listen(b)) => Rc::ptr_eq(a, b),
             (Ready::Event(a), Ready::Event(b)) => Rc::ptr_eq(a, b),
+            (Ready::Signal(a), Ready::Signal(b)) => Rc::ptr_eq(a, b),
             (Ready::Timer(a), Ready::Timer(b)) => Rc::ptr_eq(a, b),
             (Ready::Epoll(a), Ready::Epoll(b)) => Rc::ptr_eq(a, b),
             (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
@@ -430,6 +440,53 @@ impl EventFd {
 
     fn revents(&self) -> i16 {
         (if self.count > 0 { POLLIN } else { 0 }) | (if self.count < u64::MAX - 1 { POLLOUT } else { 0 })
+    }
+}
+
+// ------------------------------------------------------------------ signalfd
+
+/// `signalfd`: signals in `mask` sent to the process queue here instead of
+/// interrupting it, and are read as `struct signalfd_siginfo`.
+pub struct SignalFd {
+    pub mask: u64,
+    /// (signal, code, sender pid, status)
+    queue: VecDeque<(u32, i32, u32, i32)>,
+    gen: u64,
+}
+
+impl SignalFd {
+    pub fn new(mask: u64) -> Rc<RefCell<SignalFd>> {
+        Rc::new(RefCell::new(SignalFd { mask, queue: VecDeque::new(), gen: 0 }))
+    }
+
+    /// Queue `sig` (standard signals don't stack: one pending at a time).
+    pub fn post(&mut self, sig: u32, code: i32, pid: u32, status: i32) {
+        if sig >= 32 || !self.queue.iter().any(|q| q.0 == sig) {
+            self.queue.push_back((sig, code, pid, status));
+            self.gen += 1;
+        }
+    }
+
+    pub fn read(&mut self, buf: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+        if buf.len() < 128 {
+            return Err(EINVAL);
+        }
+        if self.queue.is_empty() {
+            return Err(would_block(nonblock));
+        }
+        let mut n = 0;
+        while n + 128 <= buf.len() {
+            let Some((sig, code, pid, status)) = self.queue.pop_front() else { break };
+            let b = &mut buf[n..n + 128];
+            b.fill(0);
+            b[0..4].copy_from_slice(&sig.to_le_bytes()); // ssi_signo
+            b[8..12].copy_from_slice(&code.to_le_bytes()); // ssi_code
+            b[12..16].copy_from_slice(&pid.to_le_bytes()); // ssi_pid
+            b[40..44].copy_from_slice(&status.to_le_bytes()); // ssi_status
+            n += 128;
+        }
+        self.gen += 1;
+        Ok(n)
     }
 }
 
@@ -606,6 +663,8 @@ pub struct Listener {
     pub stype: u32,
     pub name: String,
     gen: u64,
+    /// A bound datagram socket: senders write into its receive queue.
+    dgram: Option<PipeEnd>,
 }
 
 /// Bound names ("/guest/path", or "@abstract") of listening sockets, shared
@@ -624,7 +683,7 @@ impl Listener {
     /// A listener not created by a guest `listen` (services HyperFluid
     /// itself provides); publish it in a [`Registry`] to make it reachable.
     pub fn new(stype: u32, name: &str) -> Rc<RefCell<Listener>> {
-        Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.into(), gen: 0 }))
+        Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.into(), gen: 0, dgram: None }))
     }
 }
 
@@ -676,10 +735,21 @@ impl Sock {
         if stype == SOCK_DGRAM {
             return Err(EOPNOTSUPP);
         }
-        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.clone(), gen: 0 }));
+        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.clone(), gen: 0, dgram: None }));
         reg.borrow_mut().insert(name, Rc::downgrade(&l));
         *self = Sock::Listening(l);
         Ok(())
+    }
+
+    /// `bind` of a datagram socket: it gets a receive queue, published
+    /// under `name` so that sockets connecting to the name send into it
+    /// (logd's `/dev/socket/logdw`). The returned entry keeps it reachable.
+    pub fn bind_dgram(&mut self, reg: &Registry, name: &str) -> Rc<RefCell<Listener>> {
+        let q = Pipe::new(true);
+        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype: SOCK_DGRAM, name: name.into(), gen: 0, dgram: Some(PipeEnd::new(&q, true)) }));
+        reg.borrow_mut().insert(name.into(), Rc::downgrade(&l));
+        *self = Sock::Connected { stype: SOCK_DGRAM, rx: Some(PipeEnd::new(&q, false)), tx: None, name: Some(name.into()), peer: None };
+        l
     }
 
     /// `connect` to a listening name.
@@ -693,6 +763,11 @@ impl Sock {
         let mut l = l.borrow_mut();
         if l.stype != stype {
             return Err(EPROTOTYPE);
+        }
+        if let Some(q) = &l.dgram {
+            // To a bound datagram socket: send into its queue.
+            *self = Sock::Connected { stype, rx: None, tx: Some(q.clone()), name: self.name(), peer: Some(l.name.clone()) };
+            return Ok(());
         }
         let (client, server) = Sock::pair(stype, self.name(), Some(l.name.clone()));
         l.backlog.push_back(server);

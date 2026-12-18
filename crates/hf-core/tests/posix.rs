@@ -49,7 +49,7 @@ fn guest_cannot_escape_its_root() {
     for evil in [format!("/{host}"), format!("/..\\..\\{}", host.trim_start_matches(|c| c != '/')), "/a:b".into()] {
         assert!(vfs.read_file(&evil).is_err(), "{evil} reached the host");
         assert!(vfs.open(-100, &evil, 0).is_err(), "{evil} reached the host");
-        assert!(vfs.host_path(&evil).is_none(), "{evil} maps to a host path");
+        assert!(vfs.host_path(&evil).is_none_or(|p| p.starts_with(&root)), "{evil} maps outside the root");
     }
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&root);

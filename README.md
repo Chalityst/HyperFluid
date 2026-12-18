@@ -9,10 +9,12 @@ A high-performance Android emulator written from scratch in Rust.
 > musl's own dynamic linker. **Real Android 14 binaries run**: `toybox` and
 > the `mksh` shell from Google's AOSP ARM64 image, through Android's own
 > dynamic linker (`linker64`), bionic and the Scudo allocator, including
-> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. Android's core
-> services start: system properties (`getprop`/`setprop`), and
-> `servicemanager`, which Android's `service` tool reaches over the Binder
-> driver. It does not boot Android yet.
+> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. **Android's own
+> `init` boots**: it loads the properties, parses every `.rc` file, runs the
+> boot stages through `post-fs-data` and starts Android's services itself
+> (`ueventd`, `logd`, `lmkd`, `servicemanager`, `hwservicemanager`, `apexd`,
+> `vold`, keymint, `tombstoned` and more). The boot stops at `bpfloader`,
+> which needs the kernel's eBPF support; Android's UI does not start yet.
 
 ## Why from scratch
 
@@ -23,7 +25,7 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, a log daemon and servicemanager work)*
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver and system properties work; Android's `init` boots through `post-fs-data`; eBPF, then `zygote` and ART, next)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -118,6 +120,37 @@ for its services with Android's `service` tool:
 hf run --root /path/to/android-root /system/bin/sh -- -c 'servicemanager & sleep 1; service list'
 ```
 
+A third boots Android's own `init` (second stage) and checks that the
+services it starts are running:
+
+```sh
+hf run --ps --limit 800000000 --root /path/to/android-root /system/bin/init -- second_stage
+```
+
+`init` runs as pid 1 and does everything itself: it creates
+`/dev/__properties__` and serves `property_service`, starts `ueventd`,
+`apexd`, `logd`, the service managers, `vold` and the HALs, and waits for
+each one-shot service. `--ps` lists the processes still running when the run
+stops, with how many instructions each ran and where it is (`library+offset`).
+What HyperFluid adds for it:
+
+- **A per-run `/dev`, `/proc/sys` and `/sys/fs/bpf`** (fresh temporary
+  directories, like the tmpfs mounts of a real boot), with sysctl defaults.
+  `mount`, `pivot_root`, namespaces, users, groups, limits and priorities are
+  accepted and not modeled; `reboot` ends the run.
+- **SELinux labels without a policy**: `getxattr("security.selinux")` gives
+  programs `<name>_exec` and other files `system_file`, and selinuxfs
+  `create` maps `<name>_exec` to domain `<name>`, as Android's policy does.
+- **`signalfd` and `waitid`**, which `init` uses to reap its services.
+- **Shared file mappings**: `MAP_SHARED` mappings of a file share one set of
+  pages between processes (`init` writes the property areas through them).
+- **Bound datagram sockets** (`logd`'s `/dev/socket/logdw`), **binderfs**
+  device paths, the in-kernel low-memory-killer tunables `lmkd` falls back
+  to, and preemption that also counts instructions run between syscalls.
+- **Board properties**: HyperFluid's ODM properties (`ro.apex.updatable=false`,
+  since the APEXes are already extracted and there are no loop or
+  device-mapper devices) are added after the image's ODM `build.prop`.
+
 Android's allocator reserves about 8 GiB of address space at startup; with
 paged memory that costs nothing, and a program starts in about 0.25 s.
 
@@ -142,8 +175,8 @@ What HyperFluid provides in place of Android's `init` and kernel services
   `deny_unknown` at 0, libselinux allows every access check.
 - **`/proc/<pid>/maps`** (mappings remember the file they map),
   `/proc/self/cmdline`, and inert `AF_NETLINK` sockets.
-- With `--strace`, a program that aborts itself prints a frame-pointer
-  backtrace as `library+offset`.
+- With `--strace`, `openat` shows its path, and a program that aborts itself
+  or faults prints a frame-pointer backtrace as `library+offset`.
 
 ## Supported AArch64 subset
 

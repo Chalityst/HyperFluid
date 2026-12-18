@@ -9,7 +9,7 @@ const USAGE: &str = "\
 hyperfluid - AArch64 emulator (early prototype)
 
 USAGE:
-    hf run <program> [--root DIR] [--mem MiB] [--limit N] [--base ADDR] [--strace] [-- ARGS...]
+    hf run <program> [--root DIR] [--mem MiB] [--limit N] [--base ADDR] [--strace] [--ps] [-- ARGS...]
         Run an AArch64 Linux ELF executable (or a raw binary loaded
         at ADDR, default 0x400000) as a Linux user process.
         --root DIR makes a host folder the guest's `/` (files, and the dynamic
@@ -94,6 +94,12 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let t = Instant::now();
     let out = p.run(&mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
     report(out, p.instructions(), t.elapsed().as_secs_f64());
+    if args.iter().any(|a| a == "--ps") {
+        eprintln!("[hf]   PID  INSTRUCTIONS  RUNNABLE  PROGRAM");
+        for (pid, exe, n, run, at) in p.ps() {
+            eprintln!("[hf] {pid:5} {n:13} {run:9}  {exe}  @ {at}");
+        }
+    }
     Ok(match out {
         Outcome::Exited(c) => c,
         Outcome::Signaled(s) => 128 + s,
