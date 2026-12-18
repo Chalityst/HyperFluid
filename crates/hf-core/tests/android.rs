@@ -83,14 +83,14 @@ fn init_boots_and_starts_services() {
         return;
     };
     // Android's own init (second stage): it loads properties, parses the
-    // .rc files and runs early-init, init, early-fs, fs, post-fs and
-    // post-fs-data, starting services the way it does on a device. It
-    // keeps running, so the run stops at a budget (before bpfloader, which
-    // needs the bpf() syscall).
+    // .rc files and runs the boot stages through `boot`, starting services
+    // the way it does on a device: bpfloader loads the BPF programs, and
+    // zygote and surfaceflinger start. It keeps running, so the run stops
+    // at a budget.
     let bin = std::fs::read(root.join("system/bin/init")).unwrap();
     let mut p = Process::from_elf(&bin, &["/system/bin/init", "second_stage"], &[], DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
     let mut out = Vec::new();
-    let r = p.run(&mut out, 800_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
+    let r = p.run(&mut out, 2_500_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
     assert_eq!(r, Outcome::Stopped(hf_core::Exit::Limit));
     let procs: Vec<(u64, String)> = p.ps().into_iter().map(|(pid, exe, ..)| (pid, exe)).collect();
     let running = |exe: &str| procs.iter().any(|(_, e)| e == exe);
@@ -103,6 +103,12 @@ fn init_boots_and_starts_services() {
         "/system/bin/hwservicemanager",
         "/system/bin/vold",
         "/system/bin/tombstoned",
+        "/system/bin/keystore2",
+        "/apex/com.android.os.statsd/bin/statsd",
+        "/system/bin/audioserver",
+        "/system/bin/surfaceflinger",
+        "/system/bin/app_process64", // zygote
+        "/apex/com.android.adbd/bin/adbd",
     ] {
         assert!(running(exe), "{exe} not running: {procs:?}");
     }

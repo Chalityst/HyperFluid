@@ -79,6 +79,7 @@ mod nr {
     pub const PIVOT_ROOT: u64 = 41;
     pub const REBOOT: u64 = 142;
     pub const SIGNALFD4: u64 = 74;
+    pub const BPF: u64 = 280;
     pub const UNSHARE: u64 = 97;
     pub const WAITID: u64 = 95;
     pub const PERSONALITY: u64 = 92;
@@ -484,6 +485,9 @@ const ODM_PROPS: &str = "\
 # The APEXes are already extracted under /apex: there are no loop or
 # device-mapper devices to mount the .apex images with.
 ro.apex.updatable=false
+# /data is a plain host directory: no file-based encryption to unlock
+# (vold would set this when mounting /data; zygote starts on it).
+ro.crypto.state=unencrypted
 ";
 
 /// Where SELinux's filesystem is "mounted" (see `proc_file`).
@@ -1464,6 +1468,18 @@ impl Process {
                 if g == format!("{SELINUXFS}/create") {
                     return self.vfs.open_txn(&g, selinux_create, a[2]);
                 }
+                if let (Some(root), Some((dir, "cgroup.procs" | "tasks"))) = (crate::cgroup::root_of(&g), g.rsplit_once('/')) {
+                    // Group membership, kept for real (see crate::cgroup).
+                    self.vfs.stat_path(dir)?;
+                    if a[2] & 3 != 0 {
+                        return self.vfs.open_cgroup_procs(&g, root, dir, self.pid, a[2]);
+                    }
+                    let mut live: Vec<u64> = self.procs.iter().filter(|p| p.ended.is_none()).map(|p| p.pid).collect();
+                    live.push(self.pid);
+                    live.sort();
+                    let list: String = self.vfs.cgroups.borrow().in_group(root, dir, &live).iter().map(|p| format!("{p}\n")).collect();
+                    return self.vfs.open_bytes(&g, list.as_bytes(), a[2]);
+                }
                 if let Some(data) = self.proc_file(&g) {
                     return self.vfs.open_bytes(&g, &data, a[2]);
                 }
@@ -1528,8 +1544,8 @@ impl Process {
             nr::FACCESSAT | nr::FACCESSAT2 => r((|| {
                 let path = self.read_cstr(a[1])?;
                 let g = self.exe_path(self.vfs.resolve(fd, &path)?);
-                if g == ODM_BUILD_PROP && self.vfs.root.is_some() {
-                    return Ok(0);
+                if (g == ODM_BUILD_PROP && self.vfs.root.is_some()) || ((g.starts_with("/proc/") || g.starts_with(SELINUXFS)) && self.proc_file(&g).is_some()) {
+                    return Ok(0); // a generated file
                 }
                 self.vfs.stat_path(&g).map(|_| 0)
             })()),
@@ -1737,7 +1753,7 @@ impl Process {
                 if new != 0 {
                     let b = self.read_bytes(new, 32)?;
                     let (interval, value) = (tv(&b[0..16]), tv(&b[16..32]));
-                    self.alarm = (value > 0).then_some((now + value, interval));
+                    self.alarm = (value > 0).then_some((now.saturating_add(value), interval));
                 }
                 if old != 0 {
                     let (iv, left) = prev.map_or((0, 0), |(d, iv)| (iv, d.saturating_sub(now)));
@@ -1801,7 +1817,15 @@ impl Process {
             })()),
             // Filesystems are what the guest root holds: mounting (tmpfs
             // over /apex, cgroups, ...) is accepted and changes nothing.
-            nr::MOUNT | nr::UMOUNT2 | nr::PIVOT_ROOT => Flow::Ret(0),
+            nr::MOUNT => {
+                // Not modeled, except that a cgroup hierarchy's root gets
+                // its control files.
+                if let Ok(target) = self.read_cstr(a[1]) {
+                    self.vfs.cgroup_mounted(&target);
+                }
+                Flow::Ret(0)
+            }
+            nr::UMOUNT2 | nr::PIVOT_ROOT => Flow::Ret(0),
             // Namespaces: there is one of each, so entering or leaving is a no-op.
             nr::UNSHARE | nr::SETNS => Flow::Ret(0),
             nr::WAITID => self.waitid(a),
@@ -1818,6 +1842,7 @@ impl Process {
                 }
                 Ok(0)
             })()),
+            nr::BPF => r(self.bpf(a[0], a[1], a[2])),
             nr::SIGNALFD4 => r((|| {
                 let mask = self.read_bytes(a[1], 8)?;
                 let mask = u64::from_le_bytes(mask.try_into().unwrap()) & !(bit(SIGKILL) | bit(19)); // not SIGKILL/SIGSTOP
@@ -2089,6 +2114,17 @@ impl Process {
         } else {
             self.alloc_mmap(len).ok_or(ENOMEM)?
         };
+        if flags & MAP_ANONYMOUS == 0 {
+            if let Ok(crate::bpf::Obj::Map(m)) = self.vfs.bpf_obj(fd) {
+                // A ring buffer: its consumer and producer pages, then data.
+                let ring = m.borrow().ring.clone().ok_or(EINVAL)?;
+                if off + len > ring.borrow().len() as u64 + page_up(ring.borrow().len() as u64) {
+                    return Err(EINVAL);
+                }
+                self.m.mem.map_shared(at, len, prot, ring, off);
+                return Ok(at as i64);
+            }
+        }
         if flags & MAP_ANONYMOUS == 0 && self.vfs.is_binder(fd) {
             // The binder receive area: the driver copies transactions in.
             let b = self.vfs.binder(fd)?;
@@ -2148,6 +2184,125 @@ impl Process {
             self.m.mem.name(at, len, &path, off);
         }
         Ok(at as i64)
+    }
+
+    // ---------------------------------------------------------- bpf
+
+    /// `bpf(cmd, attr, size)`: maps, programs and pins (see [`crate::bpf`]).
+    fn bpf(&mut self, cmd: u64, attr: u64, size: u64) -> Result<i64, i64> {
+        use crate::bpf::{Map, Obj, Prog};
+        const MAP_CREATE: u64 = 0;
+        const MAP_LOOKUP_ELEM: u64 = 1;
+        const MAP_UPDATE_ELEM: u64 = 2;
+        const MAP_DELETE_ELEM: u64 = 3;
+        const MAP_GET_NEXT_KEY: u64 = 4;
+        const PROG_LOAD: u64 = 5;
+        const OBJ_PIN: u64 = 6;
+        const OBJ_GET: u64 = 7;
+        const PROG_ATTACH: u64 = 8;
+        const PROG_DETACH: u64 = 9;
+        const OBJ_GET_INFO_BY_FD: u64 = 15;
+        const PROG_QUERY: u64 = 16;
+        const RAW_TRACEPOINT_OPEN: u64 = 17;
+        const MAP_FREEZE: u64 = 22;
+        const LINK_CREATE: u64 = 28;
+        const BPF_F_CLOEXEC_ALWAYS: bool = true; // (new BPF fds are close-on-exec)
+        let size = size.min(256);
+        let mut at = self.read_bytes(attr, size)?;
+        at.resize(256, 0);
+        let u32_at = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(at[o..o + 8].try_into().unwrap());
+        let name_at = |o: usize| {
+            let mut n = [0u8; 16];
+            n.copy_from_slice(&at[o..o + 16]);
+            n
+        };
+        let map = |s: &Self, fd: u32| match s.vfs.bpf_obj(fd as i32 as i64)? {
+            Obj::Map(m) => Ok(m),
+            _ => Err(EINVAL),
+        };
+        match cmd {
+            MAP_CREATE => {
+                let m = Map::new(u32_at(0), u32_at(4), u32_at(8), u32_at(12), u32_at(16), name_at(28))?;
+                self.vfs.bpf_fd(Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m))), BPF_F_CLOEXEC_ALWAYS)
+            }
+            MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY => {
+                let m = map(self, u32_at(0))?;
+                let (ks, vs) = {
+                    let m = m.borrow();
+                    (m.key_size as u64, m.user_value_size() as u64)
+                };
+                let key = |s: &Self| s.read_bytes(u64_at(8), ks);
+                match cmd {
+                    MAP_LOOKUP_ELEM => {
+                        let v = m.borrow().lookup(&key(self)?)?;
+                        self.write_bytes(u64_at(16), &v)?;
+                    }
+                    MAP_UPDATE_ELEM => {
+                        let (k, v) = (key(self)?, self.read_bytes(u64_at(16), vs)?);
+                        m.borrow_mut().update(&k, &v, u64_at(24))?;
+                    }
+                    MAP_DELETE_ELEM => m.borrow_mut().delete(&key(self)?)?,
+                    _ => {
+                        let k = if u64_at(8) == 0 { None } else { Some(key(self)?) };
+                        let next = m.borrow().next_key(k.as_deref())?;
+                        self.write_bytes(u64_at(16), &next)?;
+                    }
+                }
+                Ok(0)
+            }
+            PROG_LOAD => {
+                let n = u32_at(4) as u64;
+                if n == 0 || n > 1_000_000 {
+                    return Err(EINVAL);
+                }
+                let insns = self.read_bytes(u64_at(8), n * 8)?;
+                let p = Prog::new(u32_at(0), &insns, name_at(48));
+                self.vfs.bpf_fd(Obj::Prog(std::rc::Rc::new(p)), BPF_F_CLOEXEC_ALWAYS)
+            }
+            OBJ_PIN => {
+                let path = self.read_cstr(u64_at(0))?;
+                self.vfs.bpf_pin(u32_at(8) as i32 as i64, &path).map(|_| 0)
+            }
+            OBJ_GET => {
+                let path = self.read_cstr(u64_at(0))?;
+                self.vfs.bpf_get(&path, BPF_F_CLOEXEC_ALWAYS)
+            }
+            OBJ_GET_INFO_BY_FD => {
+                let info = match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
+                    Obj::Map(m) => m.borrow().info(),
+                    Obj::Prog(p) | Obj::Link(p) => p.info(),
+                };
+                let n = (u32_at(4) as usize).min(info.len());
+                self.write_bytes(u64_at(8), &info[..n])?;
+                self.write_bytes(attr + 4, &(n as u32).to_le_bytes())?;
+                Ok(0)
+            }
+            PROG_ATTACH | PROG_DETACH => {
+                // attach_bpf_fd must be a program; the target isn't checked.
+                if cmd == PROG_ATTACH && !matches!(self.vfs.bpf_obj(u32_at(4) as i32 as i64)?, Obj::Prog(_)) {
+                    return Err(EINVAL);
+                }
+                Ok(0)
+            }
+            PROG_QUERY => {
+                // Nothing attached anywhere: prog_cnt 0.
+                self.write_bytes(attr + 32, &0u32.to_le_bytes())?;
+                Ok(0)
+            }
+            RAW_TRACEPOINT_OPEN | LINK_CREATE => {
+                let fd = if cmd == LINK_CREATE { u32_at(0) } else { u32_at(8) };
+                match self.vfs.bpf_obj(fd as i32 as i64)? {
+                    Obj::Prog(p) => self.vfs.bpf_fd(Obj::Link(p), BPF_F_CLOEXEC_ALWAYS),
+                    _ => Err(EINVAL),
+                }
+            }
+            MAP_FREEZE => {
+                map(self, u32_at(0))?.borrow_mut().freeze();
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     // ---------------------------------------------------------- binder
@@ -2267,12 +2422,19 @@ impl Process {
                 _ => None,
             };
         }
+        if g == "/proc/cgroups" {
+            return Some(crate::cgroup::PROC_CGROUPS.as_bytes().to_vec());
+        }
         if g == "/proc/mounts" {
             return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
         }
         let rest = g.strip_prefix("/proc/")?;
         let (who, what) = rest.split_once('/')?;
         let me = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(self.pid) || self.threads.iter().any(|t| t.tid.to_string() == who);
+        if what == "cgroup" {
+            let pid = if me { self.pid } else { who.parse::<u64>().ok().filter(|p| self.procs.iter().any(|q| q.ended.is_none() && q.pid == *p))? };
+            return Some(self.vfs.cgroups.borrow().proc_cgroup(pid).into_bytes());
+        }
         if what == "attr/current" && (me || self.procs.iter().any(|p| p.ended.is_none() && who.parse::<u64>().ok() == Some(p.pid))) {
             return Some(b"u:r:su:s0\0".to_vec());
         }
@@ -2475,7 +2637,7 @@ impl Process {
                 // CLOCK_REALTIME if FUTEX_CLOCK_REALTIME (256) is set.
                 let deadline = match self.read_timespec(a[3]) {
                     Ok(None) => None,
-                    Ok(Some(ns)) if op == WAIT => Some(self.clock.get() + ns),
+                    Ok(Some(ns)) if op == WAIT => Some(self.clock.get().saturating_add(ns)),
                     Ok(Some(ns)) => Some(ns.saturating_sub(self.clock_ns(if a[1] & 256 != 0 { 0 } else { 1 }) - self.clock.get())),
                     Err(e) => return Flow::Ret(-e),
                 };
@@ -2642,6 +2804,7 @@ impl Process {
         let cpu = m.cpu.clone();
         let mut thread = Thread::new(pid, cpu, clear_tid, self.cur_mask());
         thread.alt = self.threads[self.cur].alt;
+        self.vfs.cgroups.borrow_mut().fork(self.pid, pid);
         self.procs.push(Parked {
             pid,
             ppid: self.pid,
@@ -2700,7 +2863,7 @@ impl Process {
             Err(e) => return Flow::Ret(-e),
         };
         let now = self.clock.get();
-        let deadline = if absolute { ns.saturating_sub(self.clock_ns(clock) - now) } else { now + ns };
+        let deadline = if absolute { ns.saturating_sub(self.clock_ns(clock) - now) } else { now.saturating_add(ns) };
         if deadline <= now {
             return Flow::Yield(0);
         }
@@ -2739,7 +2902,7 @@ impl Process {
         if ready > 0 || timeout == Some(0) || timed_out {
             return Flow::Ret(ready);
         }
-        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get() + ns) })
+        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get().saturating_add(ns)) })
     }
 
     fn pselect6(&mut self, a: [u64; 6]) -> Flow {
@@ -2805,7 +2968,7 @@ impl Process {
             }
             return Flow::Ret(ready);
         }
-        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get() + ns) })
+        self.block(Block::Poll { waits, deadline: timeout.map(|ns| self.clock.get().saturating_add(ns)) })
     }
 
     // ---------------------------------------------------------- epoll, timerfd, sockets
@@ -2861,7 +3024,7 @@ impl Process {
         if timed_out || timeout == Some(0) {
             return Flow::Ret(0);
         }
-        let deadline = timeout.map(|ns| self.clock.get() + ns);
+        let deadline = timeout.map(|ns| self.clock.get().saturating_add(ns));
         self.block(Block::Poll { waits: vec![Wait { ready: crate::ipc::Ready::Epoll(ep), events: crate::vfs::POLLIN }], deadline })
     }
 

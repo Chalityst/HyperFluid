@@ -552,7 +552,7 @@ impl TimerFd {
         } else if absolute {
             Some(value.saturating_sub(self.realtime_offset.unwrap_or(0)))
         } else {
-            Some(now + value)
+            Some(now.saturating_add(value))
         };
         self.gen += 1;
         old

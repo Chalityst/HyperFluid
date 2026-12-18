@@ -137,6 +137,11 @@ pub enum Node {
     Event(Rc<RefCell<EventFd>>),
     Timer(Rc<RefCell<TimerFd>>),
     Signal(Rc<RefCell<crate::ipc::SignalFd>>),
+    /// A BPF map, program or link (see [`crate::bpf`]).
+    Bpf(crate::bpf::Obj),
+    /// A cgroup's `cgroup.procs` or `tasks` open for writing: each pid
+    /// written (0: the writer) joins the group (hierarchy, group, writer).
+    CgroupProcs(&'static str, String, u64),
     /// A kernel transaction file (selinuxfs `create`): each write computes
     /// the answer the next read returns.
     Txn(Rc<RefCell<Vec<u8>>>, fn(&[u8]) -> Vec<u8>),
@@ -219,6 +224,11 @@ pub struct Vfs {
     /// so that every process mapping the file sees the same pages. (The
     /// pages are not written back to the host file.)
     page_cache: Rc<RefCell<HashMap<PathBuf, std::rc::Weak<RefCell<crate::memory::Shm>>>>>,
+    /// BPF objects pinned in the BPF filesystem, by guest path (each also
+    /// has an empty host file there, for listings, stat and chmod).
+    bpf_pins: Rc<RefCell<HashMap<String, crate::bpf::Obj>>>,
+    /// Which cgroup each process is in (see [`crate::cgroup`]).
+    pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
     /// (A bound datagram socket's entry is kept here: it stays reachable
     /// until the name is unlinked.)
     socket_files: Rc<RefCell<HashMap<String, Option<ListenerRef>>>>,
@@ -318,6 +328,20 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("fs/protected_hardlinks", "1"),
     ("fs/suid_dumpable", "0"),
     ("net/core/somaxconn", "4096"),
+    ("net/ipv4/ip_forward", "0"),
+    ("net/ipv4/conf/all/forwarding", "0"),
+    ("net/ipv4/conf/default/forwarding", "0"),
+    ("net/ipv4/conf/lo/forwarding", "0"),
+    ("net/ipv4/neigh/default/base_reachable_time_ms", "30000"),
+    ("net/ipv4/neigh/lo/base_reachable_time_ms", "30000"),
+    ("net/ipv6/conf/all/forwarding", "0"),
+    ("net/ipv6/conf/all/disable_ipv6", "0"),
+    ("net/ipv6/conf/default/forwarding", "0"),
+    ("net/ipv6/conf/default/disable_ipv6", "0"),
+    ("net/ipv6/conf/lo/forwarding", "0"),
+    ("net/ipv6/conf/lo/disable_ipv6", "0"),
+    ("net/ipv6/neigh/default/base_reachable_time_ms", "30000"),
+    ("net/ipv6/neigh/lo/base_reachable_time_ms", "30000"),
 ];
 
 type ListenerRef = Rc<RefCell<crate::ipc::Listener>>;
@@ -401,6 +425,10 @@ impl Vfs {
                 }
                 m.push(("/proc/sys".to_string(), Rc::new(sys)));
             }
+            // The unified cgroup hierarchy (the others live in /dev).
+            if let Ok(cg) = TempDir::new("cgroup") {
+                m.push(("/sys/fs/cgroup".to_string(), Rc::new(cg)));
+            }
             // The BPF filesystem, where programs and maps are pinned.
             if let Ok(bpf) = TempDir::new("bpf") {
                 m.push(("/sys/fs/bpf".to_string(), Rc::new(bpf)));
@@ -431,6 +459,8 @@ impl Vfs {
             mounts: Rc::new(mounts),
             socket_files: Default::default(),
             page_cache: Default::default(),
+            bpf_pins: Default::default(),
+            cgroups: Default::default(),
             links: Rc::new(RefCell::new({
                 // (a table from an older run may hold links under /dev)
                 let mut l = load_links(root_dir.as_deref());
@@ -647,6 +677,8 @@ impl Vfs {
             Node::Txn(b, f) => Node::Txn(b.clone(), *f),
             Node::Timer(t) => Node::Timer(t.clone()),
             Node::Signal(s) => Node::Signal(s.clone()),
+            Node::Bpf(o) => Node::Bpf(o.clone()),
+            Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
@@ -672,6 +704,8 @@ impl Vfs {
             mounts: self.mounts.clone(),
             socket_files: self.socket_files.clone(),
             page_cache: self.page_cache.clone(),
+            bpf_pins: self.bpf_pins.clone(),
+            cgroups: self.cgroups.clone(),
             links: self.links.clone(),
         })
     }
@@ -691,7 +725,7 @@ impl Vfs {
             Node::Pipe(e) => e.ready(),
             Node::Sock(s) => s.ready(),
             Node::Event(e) => Ready::Event(e.clone()),
-            Node::Txn(..) => Ready::Always,
+            Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -798,7 +832,7 @@ impl Vfs {
             }
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
             Node::Signal(s) => s.borrow_mut().read(buf, nb),
-            Node::Epoll(_) | Node::Binder(_) => Err(EINVAL),
+            Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -837,6 +871,8 @@ impl Vfs {
 
     /// `write`, or `send` with MSG_DONTWAIT when `dontwait` is set.
     pub fn write_ext<'a>(&mut self, fd: i64, data: &'a [u8], dontwait: bool) -> Result<WriteTo<'a>, i64> {
+        let cgroups = self.cgroups.clone();
+        let own_logd = self.logd.is_some();
         let f = self.fd_mut(fd)?;
         if f.flags & O_ACCMODE == 0 && matches!(f.node, Node::File(_) | Node::Dev(_)) {
             return Err(EBADF);
@@ -846,7 +882,16 @@ impl Vfs {
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
-            Node::Binder(_) => Err(EINVAL),
+            Node::Binder(_) | Node::Bpf(_) => Err(EINVAL),
+            Node::CgroupProcs(root, dir, me) => {
+                let text = String::from_utf8_lossy(data);
+                let mut m = cgroups.borrow_mut();
+                for w in text.split_whitespace() {
+                    let pid: u64 = w.parse().map_err(|_| EINVAL)?;
+                    m.join(root, if pid == 0 { *me } else { pid }, dir);
+                }
+                Ok(WriteTo::Done(data.len() as i64))
+            }
             Node::Dev(d) => {
                 if *d == Dev::Kmsg {
                     // "<priority>text": print the text.
@@ -864,7 +909,12 @@ impl Vfs {
             }
             Node::Pipe(e) if !e.write => Err(EBADF),
             Node::Pipe(e) => done(e.write(data, nb)),
-            Node::Sock(s) => done(s.write(data, nb)),
+            Node::Sock(s) => {
+                if matches!(s, Sock::Connected { peer: Some(p), .. } if p == crate::logd::SOCKET_PATH) && !own_logd {
+                    crate::logd::echo(data);
+                }
+                done(s.write(data, nb))
+            }
             Node::Event(e) => done(e.borrow_mut().write(data, nb)),
             Node::Txn(b, f) => {
                 *b.borrow_mut() = f(data);
@@ -1041,7 +1091,7 @@ impl Vfs {
             Node::Sock(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00 }),
-            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
+            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
             }
@@ -1130,12 +1180,41 @@ impl Vfs {
     }
 
     pub fn mkdir(&self, gpath: &str) -> Result<(), i64> {
-        fs::create_dir(self.host(gpath, false)?).map_err(|e| io_errno(&e))
+        let host = self.host(gpath, false)?;
+        fs::create_dir(&host).map_err(|e| io_errno(&e))?;
+        // A new cgroup comes with its control files.
+        let real = self.walk(gpath, false)?;
+        if let Some(root) = crate::cgroup::root_of(&real) {
+            for (name, text) in crate::cgroup::control_files(root, real == root) {
+                let _ = fs::write(host.join(name), text);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make sure a cgroup hierarchy's root has its control files (the
+    /// mount point may already exist).
+    pub fn cgroup_mounted(&self, gpath: &str) {
+        let (Ok(real), Ok(host)) = (self.walk(gpath, true), self.host(gpath, true)) else { return };
+        if let Some(root) = crate::cgroup::root_of(&real).filter(|r| *r == real) {
+            for (name, text) in crate::cgroup::control_files(root, true) {
+                if !host.join(name).exists() {
+                    let _ = fs::write(host.join(name), text);
+                }
+            }
+        }
+    }
+
+    /// Open a cgroup's `cgroup.procs`/`tasks` for writing by process `pid`.
+    pub fn open_cgroup_procs(&mut self, gpath: &str, root: &'static str, dir: &str, pid: u64, flags: u64) -> Result<i64, i64> {
+        let node = Node::CgroupProcs(root, dir.to_string(), pid);
+        self.install(Fd { node, path: gpath.into(), flags: 1, cloexec: flags & O_CLOEXEC != 0 }, 0) // O_WRONLY
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
         let real = self.walk(gpath, false)?;
         self.socket_files.borrow_mut().remove(&real);
+        self.bpf_pins.borrow_mut().remove(&real);
         if self.links.borrow().contains_key(&real) {
             if dir {
                 return Err(ENOTDIR);
@@ -1149,6 +1228,16 @@ impl Vfs {
             if !md.is_dir() {
                 return Err(ENOTDIR);
             }
+            if crate::cgroup::root_of(&real).is_some_and(|r| r != real) {
+                // A cgroup holds only its control files (no subgroups).
+                let entries: Vec<_> = fs::read_dir(&h).map_err(|e| io_errno(&e))?.flatten().collect();
+                if entries.iter().any(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+                    return Err(EBUSY);
+                }
+                for e in entries {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
             fs::remove_dir(h)
         } else {
             if md.is_dir() {
@@ -1161,7 +1250,55 @@ impl Vfs {
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), i64> {
         let (a, b) = (self.host(from, false)?, self.host(to, false)?);
-        fs::rename(a, b).map_err(|e| io_errno(&e))
+        fs::rename(a, b).map_err(|e| io_errno(&e))?;
+        // A pinned BPF object moves with its name.
+        let (from, to) = (self.walk(from, false)?, self.walk(to, false)?);
+        let mut pins = self.bpf_pins.borrow_mut();
+        if let Some(o) = pins.remove(&from) {
+            pins.insert(to, o);
+        }
+        Ok(())
+    }
+
+    /// A new descriptor for a BPF object.
+    pub fn bpf_fd(&mut self, obj: crate::bpf::Obj, cloexec: bool) -> Result<i64, i64> {
+        let name = match obj {
+            crate::bpf::Obj::Map(_) => "anon_inode:bpf-map",
+            crate::bpf::Obj::Prog(_) => "anon_inode:bpf-prog",
+            crate::bpf::Obj::Link(_) => "anon_inode:bpf_link",
+        };
+        self.install_node(Node::Bpf(obj), name, if cloexec { O_CLOEXEC } else { 0 })
+    }
+
+    /// The BPF object open as `fd`.
+    pub fn bpf_obj(&self, fd: i64) -> Result<crate::bpf::Obj, i64> {
+        match &self.fd(fd)?.node {
+            Node::Bpf(o) => Ok(o.clone()),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// `BPF_OBJ_PIN`: name the object open as `fd` in the BPF filesystem.
+    pub fn bpf_pin(&self, fd: i64, gpath: &str) -> Result<(), i64> {
+        let obj = self.bpf_obj(fd)?;
+        let real = self.walk(gpath, false)?;
+        if !real.starts_with("/sys/fs/bpf/") {
+            return Err(EPERM);
+        }
+        let host = self.host(&real, false)?;
+        fs::OpenOptions::new().write(true).create_new(true).open(&host).map_err(|e| io_errno(&e))?;
+        self.bpf_pins.borrow_mut().insert(real, obj);
+        Ok(())
+    }
+
+    /// `BPF_OBJ_GET`: open a pinned object.
+    pub fn bpf_get(&mut self, gpath: &str, cloexec: bool) -> Result<i64, i64> {
+        let real = self.walk(gpath, true)?;
+        let obj = self.bpf_pins.borrow().get(&real).cloned();
+        match obj {
+            Some(o) => self.bpf_fd(o, cloexec),
+            None => Err(if self.stat_path(&real).is_ok() { EPERM } else { ENOENT }),
+        }
     }
 
     pub fn chdir(&mut self, gpath: &str) -> Result<(), i64> {

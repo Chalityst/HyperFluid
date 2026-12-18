@@ -16,7 +16,7 @@ USAGE:
         linker and libraries of dynamically linked programs). With --root,
         <program> may be a guest path such as /bin/busybox.
         --strace prints every syscall. Arguments after `--` go to the guest.
-    hf image <file> [--part NAME] [ls PATH | extract PATH DEST]
+    hf image <file> [--part NAME] [ls PATH | extract PATH DEST | decompress DEST]
         Look inside an Android disk image (GPT, ext4, sparse): list its
         partitions, list a directory, or copy a tree out to a host folder.
     hf bench [--iters N]
@@ -170,6 +170,12 @@ fn cmd_image(args: &[String]) -> Result<i32, String> {
                 let extra = if n.kind() == ext4::S_IFLNK { format!(" -> {}", String::from_utf8_lossy(&fs.read_file(&n).map_err(err)?)) } else { String::new() };
                 println!("{kind} {:>10}  {name}{extra}", n.size);
             }
+        }
+        ["decompress", dest] => {
+            // A compressed APEX (.capex) holds the plain .apex, deflated.
+            let apex = ext4::zip_member(&file, "original_apex").map_err(err)?.ok_or("not a compressed APEX (no original_apex)")?;
+            std::fs::write(dest, &apex).map_err(err)?;
+            println!("wrote {} bytes", apex.len());
         }
         ["extract", path, dest] => {
             let mut fs = ext4::open_image(&file, part).map_err(err)?;

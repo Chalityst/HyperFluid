@@ -2,8 +2,9 @@
 # Download Google's Android 14 ARM64 emulator system image (AOSP, no Google
 # apps; about 672 MiB) from the Android SDK repository, verify its SHA-1
 # against Google's catalog, and extract a guest root with `hf image`:
-# the system, system_ext, product and vendor partitions, plus every
-# uncompressed APEX package mounted under /apex as apexd would.
+# the system, system_ext, product and vendor partitions, plus every APEX
+# package (compressed .capex ones decompressed first) mounted under /apex
+# as apexd would.
 #
 # The image is distributed under the Android Software Development Kit
 # License Agreement; downloading it means accepting that license.
@@ -43,8 +44,13 @@ export MSYS_NO_PATHCONV=1
 for p in system_ext product vendor; do
   "$hf" image "$img" --part "$p" extract / "$dest/$p"
 done
-for a in "$dest"/system/apex/*.apex; do
-  b=$(basename "$a" .apex)
+for a in "$dest"/system/apex/*.apex "$dest"/system/apex/*.capex; do
+  b=$(basename "$a"); b="${b%.*}"
+  if [ "${a%.capex}" != "$a" ]; then
+    # A compressed APEX: its .apex is inside, deflated.
+    "$hf" image "$a" decompress "$work/$b.apex" >/dev/null
+    a="$work/$b.apex"
+  fi
   "$hf" image "$a" extract / "$dest/apex/$b" >/dev/null
   # The mount point is the module name from apex_manifest.pb (field 1).
   m="$dest/apex/$b/apex_manifest.pb"

@@ -71,6 +71,17 @@ impl Logd {
     }
 }
 
+/// Print a packet a guest sends to Android's own log daemon (when `init`
+/// runs the real `logd`): warnings and worse, or everything with
+/// `HF_LOGCAT=1`, as HyperFluid's own daemon does.
+pub fn echo(p: &[u8]) {
+    if let Some((line, prio)) = format(p) {
+        if prio >= WARN || std::env::var_os("HF_LOGCAT").is_some() {
+            eprintln!("{line}");
+        }
+    }
+}
+
 /// Decode one packet: (logcat-style line, priority).
 fn format(p: &[u8]) -> Option<(String, u8)> {
     // android_log_header_t: id (u8), tid (u16), realtime (2 x u32), packed.

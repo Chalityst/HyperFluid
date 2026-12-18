@@ -11,10 +11,13 @@
 
 pub mod asm;
 pub mod bits;
+pub mod bpf;
+pub mod cgroup;
 pub mod decode;
 pub mod elf;
 pub mod ext4;
 pub mod binder;
+pub mod inflate;
 pub mod ipc;
 pub mod linux;
 pub mod logd;

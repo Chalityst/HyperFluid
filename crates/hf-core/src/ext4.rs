@@ -394,6 +394,36 @@ pub fn lp_partitions(path: &std::path::Path, base: u64) -> io::Result<Vec<Partit
 /// length). APEX packages store their filesystem `apex_payload.img` this
 /// way so it can be mounted in place.
 pub fn zip_stored(path: &std::path::Path, member: &str) -> io::Result<Option<(u64, u64)>> {
+    match zip_entry(path, member)? {
+        Some((0, off, len, _)) => Ok(Some((off, len))),
+        Some(_) => Err(bad("zip member is compressed")),
+        None => Ok(None),
+    }
+}
+
+/// The contents of a zip member, stored or deflated (a compressed APEX's
+/// `original_apex`).
+pub fn zip_member(path: &std::path::Path, member: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some((method, off, csize, usize_)) = zip_entry(path, member)? else { return Ok(None) };
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(off))?;
+    let mut data = vec![0u8; csize as usize];
+    f.read_exact(&mut data)?;
+    match method {
+        0 => Ok(Some(data)),
+        8 => {
+            let out = crate::inflate::inflate(&data, usize_ as usize)?;
+            if out.len() as u64 != usize_ {
+                return Err(bad("zip member size mismatch"));
+            }
+            Ok(Some(out))
+        }
+        m => Err(bad(&format!("zip compression method {m}"))),
+    }
+}
+
+/// A zip member's (method, data offset, compressed size, size).
+fn zip_entry(path: &std::path::Path, member: &str) -> io::Result<Option<(u16, u64, u64, u64)>> {
     let mut f = File::open(path)?;
     let len = f.seek(SeekFrom::End(0))?;
     let tail = len.min(65_557);
@@ -412,18 +442,15 @@ pub fn zip_stored(path: &std::path::Path, member: &str) -> io::Result<Option<(u6
         if p + 46 > cd.len() || le32(&cd, p) != 0x0201_4b50 {
             break;
         }
-        let (method, size) = (le16(&cd, p + 10), le32(&cd, p + 24) as u64);
+        let (method, csize, size) = (le16(&cd, p + 10), le32(&cd, p + 20) as u64, le32(&cd, p + 24) as u64);
         let (nlen, xlen, clen) = (le16(&cd, p + 28) as usize, le16(&cd, p + 30) as usize, le16(&cd, p + 32) as usize);
         let local = le32(&cd, p + 42) as u64;
         if &cd[p + 46..p + 46 + nlen] == member.as_bytes() {
-            if method != 0 {
-                return Err(bad("zip member is compressed"));
-            }
             let mut lh = [0u8; 30];
             f.seek(SeekFrom::Start(local))?;
             f.read_exact(&mut lh)?;
             let data = local + 30 + le16(&lh, 26) as u64 + le16(&lh, 28) as u64;
-            return Ok(Some((data, size)));
+            return Ok(Some((method, data, csize, size)));
         }
         p += 46 + nlen + xlen + clen;
     }

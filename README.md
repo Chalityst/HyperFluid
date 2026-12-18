@@ -11,10 +11,12 @@ A high-performance Android emulator written from scratch in Rust.
 > dynamic linker (`linker64`), bionic and the Scudo allocator, including
 > shell pipelines such as `seq 1 2000 | sort -rn | head -1`. **Android's own
 > `init` boots**: it loads the properties, parses every `.rc` file, runs the
-> boot stages through `post-fs-data` and starts Android's services itself
-> (`ueventd`, `logd`, `lmkd`, `servicemanager`, `hwservicemanager`, `apexd`,
-> `vold`, keymint, `tombstoned` and more). The boot stops at `bpfloader`,
-> which needs the kernel's eBPF support; Android's UI does not start yet.
+> boot stages through `boot` and starts some 60 of Android's services itself
+> (`logd`, `servicemanager`, `vold`, `keystore2`, `bpfloader`, `statsd`,
+> `audioserver`, `surfaceflinger`, `adbd`, the hardware services) and
+> `zygote`. `netd` needs internet sockets and netfilter, which HyperFluid
+> doesn't have yet, so it keeps restarting and takes `zygote` with it;
+> Android's UI does not start yet.
 
 ## Why from scratch
 
@@ -25,7 +27,7 @@ one can be measured and optimized on its own:
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
 3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver and system properties work; Android's `init` boots through `post-fs-data`; eBPF, then `zygote` and ART, next)*
+4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps and cgroups work; Android's `init` boots through `boot` and starts `zygote`; networking for `netd`, then ART and `system_server`, next)*
 5. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -103,8 +105,9 @@ A second opt-in test runs real Android 14 programs: `toybox` (`echo`, `uname`,
 and bionic. `guest/fetch-android.sh` downloads Google's AOSP ARM64 emulator
 image (about 672 MiB, SHA-1 checked against Google's catalog; the image is
 under the Android SDK License Agreement), extracts the `system`, `system_ext`,
-`product` and `vendor` partitions and every uncompressed APEX into `/apex` with
-`hf image`, then runs `linkerconfig` as `init` would:
+`product` and `vendor` partitions and every APEX into `/apex` with `hf image`
+(compressed `.capex` packages are decompressed first), then runs
+`linkerconfig` as `init` would:
 
 ```sh
 cargo build --release
@@ -121,10 +124,10 @@ hf run --root /path/to/android-root /system/bin/sh -- -c 'servicemanager & sleep
 ```
 
 A third boots Android's own `init` (second stage) and checks that the
-services it starts are running:
+services it starts are running, `zygote` among them:
 
 ```sh
-hf run --ps --limit 800000000 --root /path/to/android-root /system/bin/init -- second_stage
+hf run --ps --limit 2500000000 --root /path/to/android-root /system/bin/init -- second_stage
 ```
 
 `init` runs as pid 1 and does everything itself: it creates
@@ -134,8 +137,20 @@ each one-shot service. `--ps` lists the processes still running when the run
 stops, with how many instructions each ran and where it is (`library+offset`).
 What HyperFluid adds for it:
 
-- **A per-run `/dev`, `/proc/sys` and `/sys/fs/bpf`** (fresh temporary
-  directories, like the tmpfs mounts of a real boot), with sysctl defaults.
+- **A per-run `/dev`, `/proc/sys`, `/sys/fs/bpf` and `/sys/fs/cgroup`**
+  (fresh temporary directories, like the tmpfs mounts of a real boot), with
+  sysctl defaults.
+- **eBPF**: `bpf()` creates maps with the kernel's semantics (hash, array,
+  LRU, per-CPU with one CPU, ring buffers that can be mapped), loads
+  programs (kept, never run: there is no packet path yet), and pins,
+  renames and opens them in `/sys/fs/bpf`, so `bpfloader` loads Android's
+  BPF objects and `netd` and others find the maps.
+- **cgroups**: `/proc/cgroups`, and the hierarchies of `cgroups.json`
+  (`/dev/cpuctl`, `/dev/cpuset`, `/dev/blkio`, `/dev/memcg`, the v2 tree at
+  `/sys/fs/cgroup`). A new cgroup directory gets its control files, and
+  membership is real: a pid written to `cgroup.procs` moves the process,
+  children inherit their parent's groups, and reading `cgroup.procs` lists
+  the live members, which is how `libprocessgroup` stops a service.
   `mount`, `pivot_root`, namespaces, users, groups, limits and priorities are
   accepted and not modeled; `reboot` ends the run.
 - **SELinux labels without a policy**: `getxattr("security.selinux")` gives
@@ -147,9 +162,12 @@ What HyperFluid adds for it:
 - **Bound datagram sockets** (`logd`'s `/dev/socket/logdw`), **binderfs**
   device paths, the in-kernel low-memory-killer tunables `lmkd` falls back
   to, and preemption that also counts instructions run between syscalls.
-- **Board properties**: HyperFluid's ODM properties (`ro.apex.updatable=false`,
-  since the APEXes are already extracted and there are no loop or
-  device-mapper devices) are added after the image's ODM `build.prop`.
+- **Board properties**: HyperFluid's ODM properties are added after the
+  image's ODM `build.prop`: `ro.apex.updatable=false` (the APEXes are
+  already extracted and there are no loop or device-mapper devices) and
+  `ro.crypto.state=unencrypted` (`/data` is a plain directory).
+- **Android's own `logd`'s messages** are printed too (warnings and worse,
+  or everything with `HF_LOGCAT=1`), as they are sent to it.
 
 Android's allocator reserves about 8 GiB of address space at startup; with
 paged memory that costs nothing, and a program starts in about 0.25 s.
@@ -349,7 +367,11 @@ hf image system.img                                  # list partitions
 hf image system.img --part system ls /system/bin     # list a directory
 hf image system.img --part vendor extract / out/vendor
 hf image com.android.runtime.apex extract / out/apex/com.android.runtime
+hf image com.android.art.capex decompress out/com.android.art.apex
 ```
+
+`decompress` inflates a compressed APEX's `original_apex` (DEFLATE,
+decoded by HyperFluid itself).
 
 Where the host can't create symlinks (Windows without Developer Mode),
 `extract` writes them to a `.symlinks` table that HyperFluid's file system
