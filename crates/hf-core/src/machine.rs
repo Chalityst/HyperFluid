@@ -137,11 +137,27 @@ pub struct Machine {
     pub mem: Memory,
     /// Instructions retired since creation.
     pub retired: u64,
+    /// Run hot code translated to host code ([`crate::jit`]).
+    pub jit: bool,
+    /// Why translated code stopped the machine.
+    pub(crate) jit_exit: Option<Result<Exit, Fault>>,
+    /// Set (to 1) by the helpers translated code calls, when it must stop.
+    pub(crate) jit_flag: u8,
 }
 
 impl Machine {
     pub fn new(mem: Memory) -> Self {
-        Self { cpu: Cpu::default(), mem, retired: 0 }
+        Self { cpu: Cpu::default(), mem, retired: 0, jit: crate::jit::enabled(), jit_exit: None, jit_flag: 0 }
+    }
+
+    /// The decoded instruction at `pc` (for translated code's fallbacks).
+    pub(crate) fn fetch_op(&mut self, pc: u64) -> Result<Op, Fault> {
+        self.fetch(pc)
+    }
+
+    /// Execute one decoded instruction (for translated code's fallbacks).
+    pub(crate) fn exec_op(&mut self, op: Op, pc: u64) -> Result<Option<Exit>, Fault> {
+        self.exec(op, pc)
     }
 
     /// The process is being switched in: drop cached translations (another
@@ -277,9 +293,70 @@ impl Machine {
 
     /// Run until an exit event, a fault, or `budget` instructions have retired.
     pub fn run(&mut self, budget: u64) -> Result<Exit, Fault> {
+        if self.jit {
+            return self.run_jit(budget);
+        }
         for _ in 0..budget {
             let pc = self.cpu.pc;
             let op = self.fetch(pc)?;
+            let r = self.exec(op, pc)?;
+            self.retired += 1;
+            if let Some(exit) = r {
+                return Ok(exit);
+            }
+        }
+        Ok(Exit::Limit)
+    }
+
+    /// [`Machine::run`] with translation: hot blocks run as host code,
+    /// the rest is interpreted. The budget is kept to within one block.
+    fn run_jit(&mut self, budget: u64) -> Result<Exit, Fault> {
+        let end = self.retired.saturating_add(budget);
+        while self.retired < end {
+            let pc = self.cpu.pc;
+            if pc & 3 != 0 {
+                return Err(Fault::MisalignedPc { pc });
+            }
+            let (slot, insn, jp) = self.mem.fetch_jit(pc).map_err(|addr| Fault::Unmapped { addr, pc })?;
+            let i = (pc as usize & 0xfff) / 4;
+            // SAFETY: the table belongs to the page holding `pc`, which
+            // stays mapped while this runs (nothing unmaps in between).
+            let jp = unsafe { &mut *jp };
+            // A block runs whole; when fewer instructions are left in the
+            // budget it is interpreted instead, so the machine stops on
+            // exactly the same instruction as without translation.
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some((code, len)) = jp.block(i).filter(|b| b.1 <= end - self.retired) {
+                // SAFETY: code made by `jit::compile` for this machine type.
+                let f: crate::jit::BlockFn = unsafe { std::mem::transmute(code) };
+                if crate::jit::stats::on() {
+                    crate::jit::stats::add(&crate::jit::stats::BLOCKS, 1);
+                    crate::jit::stats::add(&crate::jit::stats::IN_BLOCKS, len);
+                }
+                if unsafe { f(self, pc) } != 0 {
+                    self.jit_flag = 0;
+                    return self.jit_exit.take().expect("translated code stopped without a reason");
+                }
+                continue;
+            }
+            if jp.warm(i) {
+                let code = crate::jit::compile(self, pc);
+                // The page is still mapped: compiling only reads it.
+                let (_, _, jp) = self.mem.fetch_jit(pc).map_err(|addr| Fault::Unmapped { addr, pc })?;
+                unsafe { (*jp).set(i, code) };
+                if code.is_some_and(|c| c.1 as u64 <= end - self.retired) {
+                    continue;
+                }
+            }
+            // SAFETY: as in `fetch`.
+            let mut op = unsafe { *slot };
+            if matches!(op, Op::Undecoded) {
+                op = decode(insn);
+                unsafe { *slot = op };
+            }
+            if crate::jit::stats::on() {
+                crate::jit::stats::add(&crate::jit::stats::COLD, 1);
+            }
             let r = self.exec(op, pc)?;
             self.retired += 1;
             if let Some(exit) = r {

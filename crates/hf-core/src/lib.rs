@@ -21,6 +21,7 @@ pub mod ext4;
 pub mod binder;
 pub mod inflate;
 pub mod ipc;
+pub mod jit;
 pub mod linux;
 pub mod logd;
 pub mod machine;

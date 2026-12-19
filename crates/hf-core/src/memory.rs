@@ -30,11 +30,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::decode::Op;
+use crate::jit::JitPage;
 
 pub const PAGE_SHIFT: u32 = 12;
 pub const PAGE: usize = 1 << PAGE_SHIFT;
 /// Instruction slots per page.
-const SLOTS: usize = PAGE / 4;
+pub(crate) const SLOTS: usize = PAGE / 4;
 /// Address bits that select memory (the top byte is ignored).
 pub const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 
@@ -43,7 +44,7 @@ pub const PROT_W: u8 = 2;
 pub const PROT_X: u8 = 4;
 pub const PROT_RWX: u8 = 7;
 
-const TLB: usize = 256;
+pub(crate) const TLB: usize = 256;
 const FTLB: usize = 64;
 const NO_PAGE: u64 = u64::MAX;
 
@@ -58,17 +59,20 @@ pub struct Page {
     data: UnsafeCell<[u8; PAGE]>,
     /// Decoded instructions, allocated when code first runs from the page.
     code: UnsafeCell<Option<Box<[Op]>>>,
+    /// Translated blocks starting in this page (see [`crate::jit`]),
+    /// allocated with `code` and cleared whenever it is invalidated.
+    jit: UnsafeCell<Option<Box<JitPage>>>,
 }
 
 type PageRef = Rc<Page>;
 
 impl Page {
     fn new() -> PageRef {
-        Rc::new(Page { data: UnsafeCell::new([0; PAGE]), code: UnsafeCell::new(None) })
+        Rc::new(Page { data: UnsafeCell::new([0; PAGE]), code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
     }
 
     fn copy(&self) -> PageRef {
-        Rc::new(Page { data: UnsafeCell::new(unsafe { *self.data.get() }), code: UnsafeCell::new(None) })
+        Rc::new(Page { data: UnsafeCell::new(unsafe { *self.data.get() }), code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
     }
 
     fn bytes(&self) -> *mut u8 {
@@ -87,8 +91,18 @@ impl Page {
         (t.as_mut_ptr(), new)
     }
 
+    /// The translated-block table (created on first use).
+    fn jit(&self) -> *mut JitPage {
+        let j = unsafe { &mut *self.jit.get() };
+        &mut **j.get_or_insert_with(JitPage::new)
+    }
+
     /// Bytes `[off, off + len)` changed: forget instructions decoded there.
     fn invalidate(&self, off: usize, len: usize) {
+        if let Some(j) = unsafe { &mut *self.jit.get() } {
+            // A block may run on past the bytes that changed: drop them all.
+            j.clear();
+        }
         if let Some(t) = unsafe { &mut *self.code.get() } {
             for slot in &mut t[off / 4..(off + len).div_ceil(4).min(SLOTS)] {
                 *slot = Op::Undecoded;
@@ -192,6 +206,11 @@ enum Backing {
     Anon,
     /// A window of a shared object, starting at this offset.
     Shm(ShmRef, u64),
+    /// A private copy-on-write view of a shared object (a file's cached
+    /// pages): pages are shared until written, like a private file mapping
+    /// on Linux. Every process mapping a library shares its code pages,
+    /// and with them the decoded and translated instructions.
+    File(ShmRef, u64),
 }
 
 impl Backing {
@@ -200,6 +219,7 @@ impl Backing {
         match self {
             Backing::Anon => Backing::Anon,
             Backing::Shm(o, off) => Backing::Shm(o.clone(), off + delta),
+            Backing::File(o, off) => Backing::File(o.clone(), off + delta),
         }
     }
 }
@@ -241,7 +261,8 @@ struct Pte {
 }
 
 #[derive(Clone, Copy)]
-struct TlbEntry {
+#[repr(C)]
+pub(crate) struct TlbEntry {
     vpn: u64,
     ptr: *mut u8,
 }
@@ -253,9 +274,10 @@ struct FetchEntry {
     vpn: u64,
     ops: *mut Op,
     bytes: *const u8,
+    jit: *mut JitPage,
 }
 
-const NO_FETCH: FetchEntry = FetchEntry { vpn: NO_PAGE, ops: std::ptr::null_mut(), bytes: std::ptr::null() };
+const NO_FETCH: FetchEntry = FetchEntry { vpn: NO_PAGE, ops: std::ptr::null_mut(), bytes: std::ptr::null(), jit: std::ptr::null_mut() };
 
 #[derive(Default)]
 struct Space {
@@ -301,8 +323,8 @@ pub struct Memory {
     base: u64,
     size: u64,
     space: RefCell<Space>,
-    rtlb: Box<[Cell<TlbEntry>; TLB]>,
-    wtlb: Box<[Cell<TlbEntry>; TLB]>,
+    pub(crate) rtlb: Box<[Cell<TlbEntry>; TLB]>,
+    pub(crate) wtlb: Box<[Cell<TlbEntry>; TLB]>,
     ftlb: Box<[Cell<FetchEntry>; FTLB]>,
 }
 
@@ -375,6 +397,13 @@ impl Memory {
     pub fn map_shared(&self, addr: u64, len: u64, prot: u8, obj: ShmRef, off: u64) {
         self.unmap(addr, len);
         self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::Shm(obj, off), file: None });
+    }
+
+    /// Map `len` bytes of `obj` from offset `off` (page-aligned), private:
+    /// its pages are shared until written, then copied.
+    pub fn map_file(&self, addr: u64, len: u64, prot: u8, obj: ShmRef, off: u64) {
+        self.unmap(addr, len);
+        self.space.borrow_mut().vmas.insert(addr, Vma { end: addr + len, prot, backing: Backing::File(obj, off), file: None });
     }
 
     /// Record that `[addr, addr + len)` maps `path` from file offset `off`.
@@ -543,7 +572,7 @@ impl Memory {
             if !privileged && v.prot & need == 0 {
                 return None;
             }
-            let (prot, shared, page) = match &v.backing {
+            let (prot, shared, cow, page) = match &v.backing {
                 // An untouched anonymous page reads as zeros without existing.
                 Backing::Anon if access == Access::Read => {
                     let ptr = ZERO_PAGE.as_ptr() as *mut u8;
@@ -552,13 +581,17 @@ impl Memory {
                     }
                     return Some(ptr);
                 }
-                Backing::Anon => (v.prot, false, Page::new()),
+                Backing::Anon => (v.prot, false, false, Page::new()),
                 Backing::Shm(obj, off) => {
                     let i = ((off + addr - start) >> PAGE_SHIFT) as usize;
-                    (v.prot, true, obj.borrow_mut().page(i))
+                    (v.prot, true, false, obj.borrow_mut().page(i))
+                }
+                Backing::File(obj, off) => {
+                    let i = ((off + addr - start) >> PAGE_SHIFT) as usize;
+                    (v.prot, false, true, obj.borrow_mut().page(i))
                 }
             };
-            s.ptes.insert(vpn, Pte { page, prot, cow: false, shared });
+            s.ptes.insert(vpn, Pte { page, prot, cow, shared });
             self.flush_page(vpn);
         }
         let p = s.ptes.get_mut(&vpn).unwrap();
@@ -730,9 +763,22 @@ impl Memory {
             // Stores to the page must now take the slow path.
             self.wtlb[vpn as usize % TLB].set(EMPTY);
         }
-        let f = FetchEntry { vpn, ops, bytes: page.bytes() };
+        let f = FetchEntry { vpn, ops, bytes: page.bytes(), jit: page.jit() };
         self.ftlb[vpn as usize % FTLB].set(f);
         Ok(unsafe { (ops.add(off / 4), (f.bytes.add(off) as *const u32).read_unaligned()) })
+    }
+
+    /// Like [`Memory::fetch`], plus the page's translated-block table.
+    #[inline(always)]
+    pub fn fetch_jit(&self, pc: u64) -> Result<(*mut Op, u32, *mut JitPage), u64> {
+        let vpn = pc >> PAGE_SHIFT;
+        let f = self.ftlb[vpn as usize % FTLB].get();
+        if f.vpn != vpn {
+            self.fetch_slow(pc)?;
+        }
+        let f = self.ftlb[vpn as usize % FTLB].get();
+        let off = pc as usize & (PAGE - 1);
+        Ok(unsafe { (f.ops.add(off / 4), (f.bytes.add(off) as *const u32).read_unaligned(), f.jit) })
     }
 
     /// Identity of the shared page holding `addr`, plus the offset, for

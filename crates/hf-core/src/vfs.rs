@@ -234,7 +234,14 @@ pub struct Vfs {
     /// files, one object per host file while any mapping of it is alive,
     /// so that every process mapping the file sees the same pages. (The
     /// pages are not written back to the host file.)
-    page_cache: Rc<RefCell<HashMap<PathBuf, std::rc::Weak<RefCell<crate::memory::Shm>>>>>,
+    /// Host path -> its symlink target, or None for anything else (or
+    /// nothing): what [`Vfs::walk`] learns, since on Windows each check
+    /// opens the file. Only `symlink`, `rename` and `unlink` change the
+    /// answers, and they clear it.
+    link_cache: Rc<RefCell<HashMap<PathBuf, Option<String>>>>,
+    /// Host file -> its cached pages, with the size and modification time
+    /// they were read at (a file changed since gets fresh pages).
+    page_cache: Rc<RefCell<HashMap<PathBuf, CachedFile>>>,
     /// BPF objects pinned in the BPF filesystem, by guest path (each also
     /// has an empty host file there, for listings, stat and chmod).
     bpf_pins: Rc<RefCell<HashMap<String, crate::bpf::Obj>>>,
@@ -295,6 +302,9 @@ pub type Links = Rc<RefCell<std::collections::BTreeMap<String, String>>>;
 /// levels under it (paths there are relative to that directory, as
 /// `hf image extract` writes them for each partition or APEX).
 pub const SYMLINK_TABLE: &str = ".symlinks";
+
+/// A file's cached pages, and the size and modification time they match.
+type CachedFile = (std::rc::Weak<RefCell<crate::memory::Shm>>, u64, std::time::SystemTime);
 
 /// Characters a Windows file name can't hold. In host names they become
 /// private-use characters U+F000 + the character (as WSL and Cygwin do),
@@ -479,6 +489,7 @@ impl Vfs {
             mounts: Rc::new(mounts),
             socket_files: Default::default(),
             page_cache: Default::default(),
+            link_cache: Default::default(),
             bpf_pins: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
@@ -553,11 +564,22 @@ impl Vfs {
                 Some(t) => t.clone(),
                 None => {
                     let host = self.map(&g)?;
-                    let Ok(md) = fs::symlink_metadata(&host) else { continue };
-                    if !is_link(&md) {
-                        continue;
+                    let known = self.link_cache.borrow().get(&host).cloned();
+                    let link = match known {
+                        Some(l) => l,
+                        None => {
+                            let l = match fs::symlink_metadata(&host) {
+                                Ok(md) if is_link(&md) => Some(fs::read_link(&host).map_err(|e| io_errno(&e))?.to_string_lossy().replace('\\', "/")),
+                                _ => None,
+                            };
+                            self.link_cache.borrow_mut().insert(host, l.clone());
+                            l
+                        }
+                    };
+                    match link {
+                        Some(t) => t,
+                        None => continue,
                     }
-                    fs::read_link(&host).map_err(|e| io_errno(&e))?.to_string_lossy().replace('\\', "/")
                 }
             };
             hops += 1;
@@ -737,7 +759,17 @@ impl Vfs {
     /// The descriptor table a `fork`ed child inherits.
     pub fn fork(&self) -> Result<Vfs, i64> {
         let fds = self.fds.iter().map(|f| f.as_ref().map(|f| Self::copy_fd(f, f.cloexec)).transpose()).collect::<Result<_, _>>()?;
-        Ok(Vfs {
+        Ok(self.sharing(fds))
+    }
+
+    /// The same file system and services with no descriptors: enough to
+    /// load a program (`execve` only keeps the image it builds).
+    pub fn view(&self) -> Vfs {
+        self.sharing(Vec::new())
+    }
+
+    fn sharing(&self, fds: Vec<Option<Fd>>) -> Vfs {
+        Vfs {
             root: self.root.clone(),
             cwd: self.cwd.clone(),
             fds,
@@ -750,12 +782,13 @@ impl Vfs {
             mounts: self.mounts.clone(),
             socket_files: self.socket_files.clone(),
             page_cache: self.page_cache.clone(),
+            link_cache: self.link_cache.clone(),
             bpf_pins: self.bpf_pins.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
             gpu: self.gpu.clone(),
             links: self.links.clone(),
-        })
+        }
     }
 
     /// Close every descriptor marked close-on-exec (at `execve`).
@@ -1105,6 +1138,7 @@ impl Vfs {
     /// Where the host can't make symlinks (Windows without Developer Mode
     /// or admin rights), the link goes in the guest's symlink table.
     pub fn symlink(&self, target: &str, gpath: &str) -> Result<(), i64> {
+        self.link_cache.borrow_mut().clear();
         let real = self.walk(gpath, false)?;
         let host = self.map(&real)?;
         if fs::symlink_metadata(&host).is_ok() || self.links.borrow().contains_key(&real) {
@@ -1269,6 +1303,7 @@ impl Vfs {
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
+        self.link_cache.borrow_mut().clear();
         let real = self.walk(gpath, false)?;
         self.socket_files.borrow_mut().remove(&real);
         self.bpf_pins.borrow_mut().remove(&real);
@@ -1306,6 +1341,7 @@ impl Vfs {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), i64> {
+        self.link_cache.borrow_mut().clear();
         let (a, b) = (self.host(from, false)?, self.host(to, false)?);
         fs::rename(a, b).map_err(|e| io_errno(&e))?;
         // A pinned BPF object moves with its name.
@@ -1624,11 +1660,13 @@ impl Vfs {
         let f = self.fd(fd)?;
         let Node::File(file) = &f.node else { return Err(ENODEV) };
         let host = self.host(&f.path, true)?;
+        let md = file.metadata().map_err(|e| io_errno(&e))?;
+        let stamp = (md.len(), md.modified().unwrap_or(UNIX_EPOCH));
         let mut cache = self.page_cache.borrow_mut();
-        if let Some(obj) = cache.get(&host).and_then(|w| w.upgrade()) {
+        if let Some(obj) = cache.get(&host).filter(|e| (e.1, e.2) == stamp).and_then(|e| e.0.upgrade()) {
             return Ok(obj);
         }
-        cache.retain(|_, w| w.strong_count() > 0);
+        cache.retain(|_, e| e.0.strong_count() > 0);
         let mut data = Vec::new();
         {
             use std::io::{Read, Seek, SeekFrom};
@@ -1641,7 +1679,7 @@ impl Vfs {
         }
         let obj = crate::memory::Shm::new(data.len(), &f.path);
         obj.borrow_mut().write_at(0, &data);
-        cache.insert(host, Rc::downgrade(&obj));
+        cache.insert(host, (Rc::downgrade(&obj), stamp.0, stamp.1));
         Ok(obj)
     }
 

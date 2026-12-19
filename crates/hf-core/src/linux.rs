@@ -514,7 +514,7 @@ fn page_up(v: u64) -> u64 {
 }
 
 impl Process {
-    fn with_layout(mut m: Machine, image_end: u64, root: Option<PathBuf>, ram: u64) -> Self {
+    fn with_layout(mut m: Machine, image_end: u64, vfs: Vfs, ram: u64) -> Self {
         let brk_start = page_up(image_end);
         let tramp = sigtramp_addr(&m);
         if tramp >= brk_start + BRK_MAX {
@@ -523,7 +523,6 @@ impl Process {
             let _ = m.load(tramp, &code);
         }
         let cpu = m.cpu.clone();
-        let vfs = Vfs::new(root);
         let clock = vfs.clock.clone(); // one clock for the scheduler and every timer
         Self {
             m,
@@ -604,7 +603,7 @@ impl Process {
     /// The heap starts right after `image_end`; SP is left as the caller set it.
     pub fn from_machine(m: Machine, image_end: u64) -> Self {
         let ram = m.mem.len() as u64;
-        Self::with_layout(m, image_end, None, ram)
+        Self::with_layout(m, image_end, Vfs::new(None), ram)
     }
 
     /// Load an AArch64 ELF executable and build its initial stack.
@@ -613,10 +612,15 @@ impl Process {
     /// linked program's interpreter (e.g. `/system/bin/linker64`) is loaded
     /// from it; the interpreter then loads shared libraries itself.
     pub fn from_elf(data: &[u8], args: &[&str], env: &[&str], ram: usize, root: Option<PathBuf>) -> Result<Self, String> {
+        Self::from_elf_in(data, args, env, ram, Vfs::new(root))
+    }
+
+    /// [`Process::from_elf`] with this file system (and its services).
+    fn from_elf_in(data: &[u8], args: &[&str], env: &[&str], ram: usize, vfs: Vfs) -> Result<Self, String> {
         let mut m = Machine::new(Memory::empty(RAM_BASE, (ADDR_TOP - RAM_BASE) as usize));
         let e = elf::load(&mut m, data)?;
         m.mem.map_anon(ADDR_TOP - STACK_SIZE, STACK_SIZE, PROT_R | PROT_W);
-        let mut p = Self::with_layout(m, e.end, root, ram as u64);
+        let mut p = Self::with_layout(m, e.end, vfs, ram as u64);
         p.exe = args.first().map_or("/proc/self/exe".into(), |a| crate::vfs::normalize("/", a));
         if p.exe == "/system/bin/init" {
             // Android's init: process 1, and it runs the property service
@@ -2297,13 +2301,15 @@ impl Process {
         }
         if flags & MAP_ANONYMOUS == 0 {
             // Private file mapping: a copy of the contents.
+            // Private file mapping: the file's cached pages, copy-on-write,
+            // so every process mapping a library shares one copy (and its
+            // decoded and translated code).
             let f = self.vfs.fd(fd)?;
             if !matches!(f.node, crate::vfs::Node::File(_)) {
                 return Err(ENODEV);
             }
-            let mut buf = vec![0; len as usize];
-            let k = self.vfs.pread(fd, &mut buf, off)?;
-            self.poke_bytes(at, &buf[..k]).map_err(|_| ENOMEM)?;
+            let obj = self.vfs.file_pages(fd)?;
+            self.m.mem.map_file(at, len, prot, obj, off);
             let path = self.vfs.fd(fd)?.path.clone();
             self.m.mem.name(at, len, &path, off);
         }
@@ -3631,8 +3637,7 @@ impl Process {
         }
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         let env: Vec<&str> = envp.iter().map(String::as_str).collect();
-        let root = self.vfs.root().map(|r| r.to_path_buf());
-        let new = Process::from_elf(&data, &args, &env, self.ram as usize, root).map_err(|msg| {
+        let new = Process::from_elf_in(&data, &args, &env, self.ram as usize, self.vfs.view()).map_err(|msg| {
             if self.trace {
                 eprintln!("[strace {}] execve {gpath}: {msg}", self.tid());
             }

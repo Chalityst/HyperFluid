@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+mod profile;
+
 use hf_core::linux::{Outcome, Process, DEFAULT_RAM};
 use hf_core::{asm, boot_raw, elf};
 
@@ -47,6 +49,7 @@ fn report(outcome: Outcome, retired: u64, secs: f64) {
         secs,
         retired as f64 / secs / 1e6
     );
+    eprint!("{}", hf_core::jit::report());
 }
 
 fn cmd_run(args: &[String]) -> Result<i32, String> {
@@ -94,8 +97,12 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     };
     p.trace = args.iter().any(|a| a == "--strace");
     let t = Instant::now();
+    let prof = std::env::var_os("HF_PROFILE").map(|_| profile::start());
     let out = p.run(&mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
     report(out, p.instructions(), t.elapsed().as_secs_f64());
+    if let Some(prof) = prof {
+        eprint!("{}", prof.report(hf_core::jit::code_range()));
+    }
     if args.iter().any(|a| a == "--ps") {
         eprintln!("[hf]   PID  INSTRUCTIONS  RUNNABLE  PROGRAM");
         for (pid, exe, n, run, at) in p.ps() {
