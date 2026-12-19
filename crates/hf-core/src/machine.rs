@@ -34,6 +34,10 @@ pub struct Cpu {
     pub excl: Option<u64>,
     /// SIMD&FP registers V0..V31 (Q/D/S/H/B views are the low bits).
     pub vr: [u128; 32],
+    /// x86-64: `vr` and `fpcr` are stale, the true values are still in the
+    /// hypervisor's processor (reading them on every exit is costly).
+    /// [`Machine::sync_fp`] fetches them.
+    pub fp_in_vm: bool,
 }
 
 impl Cpu {
@@ -176,6 +180,15 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Make `cpu.vr` and `cpu.fpcr` current (x86-64 leaves them in the
+    /// hypervisor until needed): before the registers are copied, saved
+    /// in a signal frame, or replaced by another thread's.
+    pub fn sync_fp(&mut self) {
+        if self.cpu.fp_in_vm {
+            crate::hv::sync_fp(&mut self.cpu);
+        }
+    }
+
     pub fn new(mem: Memory) -> Self {
         Self { cpu: Cpu::default(), mem, retired: 0, jit: crate::jit::enabled(), jit_exit: None, jit_flag: 0 }
     }

@@ -154,6 +154,7 @@ fn put_siginfo(b: &mut [u8], at: usize, sig: usize, origin: Origin) {
 
 pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &SigAct, mask: u64, alt: AltStack) -> Result<(), u64> {
     if m.cpu.arch == crate::machine::Arch::X64 {
+        m.sync_fp();
         return x64::push_frame(m, top, sig, origin, act, mask, alt);
     }
     let frame = (top - FRAME as u64 - 16) & !15;
@@ -208,6 +209,7 @@ pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &S
 /// the signal mask to reinstate.
 pub fn pop_frame(m: &mut Machine) -> Result<u64, u64> {
     if m.cpu.arch == crate::machine::Arch::X64 {
+        m.sync_fp();
         return x64::pop_frame(m);
     }
     let frame = m.cpu.sp();

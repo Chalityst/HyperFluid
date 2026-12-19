@@ -597,13 +597,7 @@ fn trace_tid(tid: u64) -> bool {
     T.with(|t| *t == Some(tid))
 }
 
-/// Whether `path` is on one of the image's read-only filesystems: the
-/// partitions, and each APEX (mounted read-only under /apex).
-fn read_only_fs(path: &str) -> bool {
-    const RO: [&str; 8] = ["/system", "/system_ext", "/product", "/vendor", "/odm", "/vendor_dlkm", "/odm_dlkm", "/system_dlkm"];
-    let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
-    RO.iter().any(|p| under(p)) || path.strip_prefix("/apex/").is_some_and(|r| r.contains('/'))
-}
+use crate::vfs::read_only_fs;
 
 /// selinuxfs `create`: "scon tcon class" -> the context of a new object.
 /// A program labeled `X_exec` runs in domain `X` (Android's convention);
@@ -748,6 +742,7 @@ impl Process {
         let p = &mut self.procs[k];
         std::mem::swap(&mut self.pid, &mut p.pid);
         std::mem::swap(&mut self.ppid, &mut p.ppid);
+        self.m.sync_fp();
         std::mem::swap(&mut self.m, &mut p.m);
         std::mem::swap(&mut self.vfs, &mut p.vfs);
         std::mem::swap(&mut self.threads, &mut p.threads);
@@ -1017,6 +1012,7 @@ impl Process {
         if j == self.cur {
             return;
         }
+        self.m.sync_fp();
         std::mem::swap(&mut self.m.cpu, &mut self.threads[self.cur].cpu);
         std::mem::swap(&mut self.m.cpu, &mut self.threads[j].cpu);
         if let Some(t) = self.threads[self.cur].fds.as_mut() {
@@ -1400,7 +1396,12 @@ impl Process {
                         Ok(Exit::Svc(_)) => {
                             let tr = trace_tid(self.tid());
                             let (nr, a0, a1, pc) = (self.m.cpu.x[0], self.m.cpu.x[7], self.m.cpu.x[6], self.m.cpu.pc);
+                            let t0 = crate::hv::stats::on().then(std::time::Instant::now);
                             let flow = self.syscall(out);
+                            if let Some(t0) = t0 {
+                                let failed = matches!(flow, Flow::Ret(r) if r < 0);
+                                crate::hv::stats::syscall(nr + if failed { 512 } else { 0 }, t0.elapsed().as_nanos() as u64);
+                            }
                             if tr {
                                 let r = match &flow { Flow::Ret(r) | Flow::Yield(r) => r.to_string(), Flow::Switch => "block".into(), _ => "other".into() };
                                 eprintln!("[sys {}] nr {nr} ({a0:#x}, {a1:#x}) pc {pc:#x} -> {r}", self.tid());
@@ -1682,6 +1683,17 @@ impl Process {
     }
 
     fn write_out(&mut self, fd: u64, data: &[u8], out: &mut dyn Write) -> i64 {
+        if crate::hv::stats::on() {
+            let kind = self.vfs.kind(fd as i64);
+            let t0 = std::time::Instant::now();
+            let r = self.write_out_(fd, data, out);
+            crate::hv::stats::tag(kind, t0.elapsed().as_nanos() as u64);
+            return r;
+        }
+        self.write_out_(fd, data, out)
+    }
+
+    fn write_out_(&mut self, fd: u64, data: &[u8], out: &mut dyn Write) -> i64 {
         match self.vfs.write(fd as i64, data) {
             Ok(WriteTo::Out(d)) => {
                 let _ = out.write_all(d);
@@ -1839,6 +1851,27 @@ impl Process {
                 }
                 if let Some(names) = self.proc_dir(&g) {
                     return self.vfs.open_listing(&g, names, a[2]);
+                }
+                // A process's /proc file that isn't generated: there is none
+                // (don't ask the host disk, which is slow to say so).
+                if let Some((who, what)) = g.strip_prefix("/proc/").and_then(|r| r.split_once('/')) {
+                    let me = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(self.pid);
+                    if let (true, Some(n)) = (me, what.strip_prefix("fd/").and_then(|n| n.parse::<i64>().ok())) {
+                        // Reopening one's own descriptor: a file by its path,
+                        // anything else (pipe, socket) as a duplicate.
+                        let (path, file) = {
+                            let f = self.vfs.fd(n)?;
+                            (f.path.clone(), matches!(f.node, crate::vfs::Node::File(_)))
+                        };
+                        return if file && path.starts_with('/') {
+                            self.vfs.open(AT_FDCWD, &path, a[2])
+                        } else {
+                            self.vfs.dup(n, 0, None, a[2] & 0x80000 != 0)
+                        };
+                    }
+                    if who == "self" || who == "thread-self" || who.parse::<u64>().is_ok() {
+                        return Err(ENOENT);
+                    }
                 }
                 self.vfs.open(AT_FDCWD, &g, a[2])
             })()),
@@ -3182,14 +3215,17 @@ impl Process {
         if !me {
             // Another process: what `ps` and ActivityManager read about it
             // (AM checks a provider's process is alive by its stat state).
-            let pid = who.parse::<u64>().ok()?;
-            let p = self.procs.iter().find(|p| p.pid == pid)?;
+            // (by pid, or by the tid of one of its threads)
+            let id = who.parse::<u64>().ok()?;
+            let p = self.procs.iter().find(|p| p.pid == id || p.threads.iter().any(|t| t.tid == id))?;
+            let pid = p.pid;
             let live = p.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).count();
             let info = ProcInfo { pid, ppid: p.ppid, exe: &p.exe, threads: live, retired: p.m.retired, cred: &p.cred, zombie: p.ended.is_some() };
             return match what {
                 "stat" => Some(info.stat()),
                 "status" => Some(info.status()),
                 "cmdline" => Some(format!("{}\0", p.exe).into_bytes()),
+                "comm" => Some(format!("{}\n", info.comm()).into_bytes()),
                 _ => None,
             };
         }
@@ -3214,6 +3250,7 @@ impl Process {
                 Some(s.into_bytes())
             }
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
+            "comm" => Some(format!("{}\n", self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect::<String>()).into_bytes()),
             "stat" | "status" => {
                 let info = ProcInfo { pid: self.pid, ppid: self.ppid, exe: &self.exe, threads: self.live_threads(), retired: self.m.retired, cred: &self.cred, zombie: false };
                 Some(if what == "stat" { info.stat() } else { info.status() })
@@ -3512,6 +3549,7 @@ impl Process {
         let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
         let tid = self.next_tid;
         self.next_tid += 1;
+        self.m.sync_fp();
         let mut cpu = self.m.cpu.clone();
         cpu.x[0] = 0;
         cpu.excl = None;
@@ -3628,6 +3666,7 @@ impl Process {
         };
         let pid = self.next_tid;
         self.next_tid += 1;
+        self.m.sync_fp();
         let mut m = self.m.fork();
         m.cpu.x[0] = 0;
         m.cpu.excl = None;

@@ -50,6 +50,7 @@ fn report(outcome: Outcome, retired: u64, secs: f64) {
         retired as f64 / secs / 1e6
     );
     eprint!("{}", hf_core::jit::report());
+    eprint!("{}", hf_core::hv::stats::report());
 }
 
 fn cmd_run(args: &[String]) -> Result<i32, String> {

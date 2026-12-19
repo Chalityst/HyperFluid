@@ -250,7 +250,7 @@ impl Drop for MetaTable {
 }
 
 /// Linux `struct stat` fields we fill in.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Stat {
     /// Owner (user, group): 0 unless the guest changed it (see `Vfs::meta`).
     pub uid: u32,
@@ -304,6 +304,10 @@ pub struct Vfs {
     /// paths). A path under a mount point is walked as one under its
     /// source, so both name the same files (`/data/user/0` is `/data/data`).
     binds: Rc<RefCell<HashMap<String, String>>>,
+    /// Host `stat` results (or errors: most lookups there are the linker
+    /// probing for libraries that aren't) for paths on the read-only
+    /// partitions, which never change; each Windows lookup costs ~100 µs.
+    ro_stats: Rc<RefCell<HashMap<String, Result<Stat, i64>>>>,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -593,6 +597,7 @@ impl Vfs {
             page_cache: Default::default(),
             link_cache: Default::default(),
             binds: Default::default(),
+            ro_stats: Default::default(),
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
@@ -812,7 +817,15 @@ impl Vfs {
         if nofollow && fs::symlink_metadata(&host).is_ok_and(|m| is_link(&m)) {
             return Err(ELOOP);
         }
-        let node = if host.is_dir() {
+        let is_dir = if read_only_fs(&gpath) {
+            match self.host_stat(&gpath) {
+                Ok(st) => st.is_dir(),
+                Err(e) => return Err(if flags & O_CREAT != 0 && e == ENOENT { EROFS } else { e }),
+            }
+        } else {
+            host.is_dir()
+        };
+        let node = if is_dir {
             if flags & O_ACCMODE != 0 {
                 return Err(EISDIR);
             }
@@ -883,6 +896,22 @@ impl Vfs {
     }
 
     /// The descriptor table a `fork`ed child inherits.
+    /// What kind of file `fd` is (for profiles).
+    pub fn kind(&self, fd: i64) -> &'static str {
+        match self.fd(fd).map(|f| &f.node) {
+            Ok(Node::Stdin | Node::Stdout | Node::Stderr) => "std",
+            Ok(Node::Dev(_)) => "dev",
+            Ok(Node::Pipe(_)) => "pipe",
+            Ok(Node::Sock(_)) => "sock",
+            Ok(Node::File(_)) => "file",
+            Ok(Node::Gpu(_)) => "gpu",
+            Ok(Node::Event(_)) => "event",
+            Ok(Node::Shm(..)) => "shm",
+            Ok(_) => "other",
+            Err(_) => "bad",
+        }
+    }
+
     /// A copy of the descriptor table (for a thread made without
     /// `CLONE_FILES`, which gets its own).
     pub fn copy_fds(&self) -> Result<Vec<Option<Fd>>, i64> {
@@ -922,6 +951,7 @@ impl Vfs {
             page_cache: self.page_cache.clone(),
             link_cache: self.link_cache.clone(),
             binds: self.binds.clone(),
+            ro_stats: self.ro_stats.clone(),
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
@@ -1243,7 +1273,21 @@ impl Vfs {
         if real == crate::props::AREA_PATH && self.props.is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFREG | 0o444, size: 128 * 1024, mtime: 0, rdev: 0, ..Default::default() });
         }
-        Self::stat_host(&real, &self.map(&real)?).map(|st| self.with_meta(&real, st))
+        self.host_stat(&real).map(|st| self.with_meta(&real, st))
+    }
+
+    /// The host file's `stat` for guest path `real` (symlinks resolved),
+    /// cached on the read-only partitions.
+    fn host_stat(&self, real: &str) -> Result<Stat, i64> {
+        if !read_only_fs(real) {
+            return Self::stat_host(real, &self.map(real)?);
+        }
+        if let Some(r) = self.ro_stats.borrow().get(real) {
+            return r.clone();
+        }
+        let r = Self::stat_host(real, &self.map(real)?);
+        self.ro_stats.borrow_mut().insert(real.to_string(), r.clone());
+        r
     }
 
     /// `st` with the owner and permissions the guest set on `gpath`.
@@ -1988,4 +2032,12 @@ impl Vfs {
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
         fs::read(self.host(gpath, true)?).map_err(|e| io_errno(&e))
     }
+}
+
+/// Whether `path` is on one of the image's read-only filesystems: the
+/// partitions, and each APEX (mounted read-only under /apex).
+pub fn read_only_fs(path: &str) -> bool {
+    const RO: [&str; 8] = ["/system", "/system_ext", "/product", "/vendor", "/odm", "/vendor_dlkm", "/odm_dlkm", "/system_dlkm"];
+    let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
+    RO.iter().any(|p| under(p)) || path.strip_prefix("/apex/").is_some_and(|r| r.contains('/'))
 }

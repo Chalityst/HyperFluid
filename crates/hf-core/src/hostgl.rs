@@ -106,6 +106,7 @@ mod win {
     type MakeCurrent = unsafe extern "system" fn(Handle, Handle, Handle, Handle) -> u32;
     type DestroyContext = unsafe extern "system" fn(Handle, Handle) -> u32;
     type SwapBuffers = unsafe extern "system" fn(Handle, Handle) -> u32;
+    type SwapInterval = unsafe extern "system" fn(Handle, i32) -> u32;
     type GetProc = unsafe extern "system" fn(*const u8) -> *const c_void;
 
     struct Egl {
@@ -117,6 +118,7 @@ mod win {
         make_current: MakeCurrent,
         destroy_context: DestroyContext,
         swap_buffers: SwapBuffers,
+        swap_interval: SwapInterval,
         get_proc: GetProc,
     }
 
@@ -181,6 +183,7 @@ mod win {
                     make_current: sym!("eglMakeCurrent"),
                     destroy_context: sym!("eglDestroyContext"),
                     swap_buffers: sym!("eglSwapBuffers"),
+                    swap_interval: sym!("eglSwapInterval"),
                     get_proc: sym!("eglGetProcAddress"),
                 };
                 let get_platform_display: GetPlatformDisplay = sym!("eglGetPlatformDisplayEXT");
@@ -288,7 +291,12 @@ mod win {
             if self.window.is_null() {
                 return false;
             }
-            unsafe { (self.egl.make_current)(self.dpy, self.window, self.window, self.root) };
+            unsafe {
+                (self.egl.make_current)(self.dpy, self.window, self.window, self.root);
+                // Don't wait for the monitor's vsync: every guest process
+                // runs on this thread, and the guest paces its own frames.
+                (self.egl.swap_interval)(self.dpy, 0);
+            }
             self.current = std::ptr::null_mut();
             true
         }
