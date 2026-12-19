@@ -28,6 +28,7 @@ pub mod errno {
     pub const ENOMEM: i64 = 12;
     pub const E2BIG: i64 = 7;
     pub const EACCES: i64 = 13;
+    pub const EROFS: i64 = 30;
     pub const EFAULT: i64 = 14;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
@@ -174,8 +175,86 @@ pub struct Fd {
     pub cloexec: bool,
 }
 
+/// What the guest set on a file that the host can't keep.
+#[derive(Default, Clone)]
+struct Meta {
+    owner: (u32, u32),
+    perm: Option<u32>,
+    /// Kept after the run (not in a per-run mount such as /dev).
+    keep: bool,
+}
+
+/// Every [`Meta`], by guest path, and the root's [`META_TABLE`] that keeps
+/// them between runs: written at most once a second, and at the end.
+#[derive(Default)]
+struct MetaTable {
+    map: HashMap<String, Meta>,
+    file: Option<PathBuf>,
+    dirty: bool,
+    saved: Option<std::time::Instant>,
+}
+
+impl MetaTable {
+    /// The root's table (the guest's changes, kept), then those `hf image
+    /// extract` wrote in directories under it (each partition or APEX,
+    /// paths relative to it; read again every run).
+    fn load(root: Option<&Path>) -> MetaTable {
+        let file = root.map(|r| r.join(META_TABLE));
+        let mut map = HashMap::new();
+        let dirs = root.map(table_dirs).unwrap_or_default();
+        // Subdirectory tables first: the root's (newer changes) wins.
+        for (prefix, dir) in dirs.iter().rev() {
+            let Ok(text) = fs::read_to_string(dir.join(META_TABLE)) else { continue };
+            let keep = prefix.is_empty();
+            for l in text.lines() {
+                let mut f = l.rsplitn(4, ' ');
+                let (Some(perm), Some(gid), Some(uid), Some(path)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+                let perm = if perm == "-" { None } else { u32::from_str_radix(perm, 8).ok() };
+                let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) else { continue };
+                let g = normalize("/", &format!("{prefix}{path}"));
+                map.insert(g, Meta { owner: (uid, gid), perm, keep });
+            }
+        }
+        MetaTable { map, file, dirty: false, saved: None }
+    }
+
+    /// Something changed: save if the last save was a while ago.
+    fn changed(&mut self) {
+        self.dirty = true;
+        if self.saved.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            self.save();
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(file) = &self.file else { return };
+        let mut lines: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, m)| m.keep)
+            .map(|(p, m)| format!("{p} {} {} {}\n", m.owner.0, m.owner.1, m.perm.map_or("-".into(), |v| format!("{v:o}"))))
+            .collect();
+        lines.sort();
+        let _ = fs::write(file, lines.concat());
+        self.dirty = false;
+        self.saved = Some(std::time::Instant::now());
+    }
+}
+
+impl Drop for MetaTable {
+    fn drop(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+    }
+}
+
 /// Linux `struct stat` fields we fill in.
+#[derive(Default)]
 pub struct Stat {
+    /// Owner (user, group): 0 unless the guest changed it (see `Vfs::meta`).
+    pub uid: u32,
+    pub gid: u32,
     pub ino: u64,
     pub mode: u32,
     pub size: u64,
@@ -196,6 +275,8 @@ impl Stat {
         put(8, &self.ino.to_le_bytes());
         put(16, &self.mode.to_le_bytes());
         put(20, &1u32.to_le_bytes()); // st_nlink
+        put(24, &self.uid.to_le_bytes());
+        put(28, &self.gid.to_le_bytes());
         put(32, &self.rdev.to_le_bytes());
         put(48, &self.size.to_le_bytes());
         put(56, &4096u32.to_le_bytes()); // st_blksize
@@ -219,6 +300,10 @@ pub struct Vfs {
     /// Guest symlinks the host can't hold (Windows without Developer
     /// Mode): guest path -> target, kept in `<root>/.symlinks`.
     links: Links,
+    /// Bind mounts of directories: mount point -> source directory (guest
+    /// paths). A path under a mount point is walked as one under its
+    /// source, so both name the same files (`/data/user/0` is `/data/data`).
+    binds: Rc<RefCell<HashMap<String, String>>>,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -239,6 +324,12 @@ pub struct Vfs {
     /// opens the file. Only `symlink`, `rename` and `unlink` change the
     /// answers, and they clear it.
     link_cache: Rc<RefCell<HashMap<PathBuf, Option<String>>>>,
+    /// Extended attributes set by the guest: guest path -> name -> value.
+    /// Kept for the run (host files can't hold them).
+    pub xattrs: Rc<RefCell<HashMap<String, std::collections::BTreeMap<String, Vec<u8>>>>>,
+    /// Owners and permissions set by the guest (`chown`, `chmod`), by
+    /// guest path: the host keeps neither. installd checks them.
+    meta: Rc<RefCell<MetaTable>>,
     /// Host file -> its cached pages, with the size and modification time
     /// they were read at (a file changed since gets fresh pages).
     page_cache: Rc<RefCell<HashMap<PathBuf, CachedFile>>>,
@@ -302,6 +393,10 @@ pub type Links = Rc<RefCell<std::collections::BTreeMap<String, String>>>;
 /// levels under it (paths there are relative to that directory, as
 /// `hf image extract` writes them for each partition or APEX).
 pub const SYMLINK_TABLE: &str = ".symlinks";
+/// Owners and permissions the guest set (see `Vfs::meta`), at the root:
+/// "path uid gid perm" per line, perm in octal or "-".
+pub const META_TABLE: &str = ".hfmeta";
+
 
 /// A file's cached pages, and the size and modification time they match.
 type CachedFile = (std::rc::Weak<RefCell<crate::memory::Shm>>, u64, std::time::SystemTime);
@@ -396,23 +491,30 @@ impl Drop for TempDir {
     }
 }
 
-fn load_links(root: Option<&Path>) -> std::collections::BTreeMap<String, String> {
-    let mut m = std::collections::BTreeMap::new();
-    let Some(root) = root else { return m };
-    let mut tables = vec![(String::new(), root.join(SYMLINK_TABLE))];
+/// Where tables written by `hf image extract` may be: the root and each
+/// directory up to two levels under it, as (guest prefix, host dir).
+fn table_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = vec![(String::new(), root.to_path_buf())];
     let mut dirs = vec![(String::new(), root.to_path_buf(), 0)];
     while let Some((g, dir, depth)) = dirs.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 let g = format!("{g}/{}", e.file_name().to_string_lossy());
-                tables.push((g.clone(), e.path().join(SYMLINK_TABLE)));
+                out.push((g.clone(), e.path()));
                 if depth < 1 {
                     dirs.push((g, e.path(), depth + 1));
                 }
             }
         }
     }
+    out
+}
+
+fn load_links(root: Option<&Path>) -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    let Some(root) = root else { return m };
+    let tables = table_dirs(root).into_iter().map(|(g, d)| (g, d.join(SYMLINK_TABLE)));
     for (prefix, file) in tables {
         let Ok(text) = fs::read_to_string(&file) else { continue };
         for line in text.lines() {
@@ -490,6 +592,9 @@ impl Vfs {
             socket_files: Default::default(),
             page_cache: Default::default(),
             link_cache: Default::default(),
+            binds: Default::default(),
+            xattrs: Default::default(),
+            meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
@@ -560,6 +665,12 @@ impl Vfs {
                 break;
             }
             let g = format!("/{}", done.join("/"));
+            if let Some(src) = self.binds.borrow().get(&g) {
+                // A bind mount: continue from its source (not a symlink:
+                // it holds even for the last component).
+                done = src.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
+                continue;
+            }
             let target = match self.links.borrow().get(&g) {
                 Some(t) => t.clone(),
                 None => {
@@ -595,6 +706,21 @@ impl Vfs {
             }
         }
         Ok(format!("/{}", done.join("/")))
+    }
+
+    /// `mount --bind source target` for directories: from now on `target`
+    /// names `source`. Binding a directory onto itself, or onto something
+    /// inside it, changes nothing.
+    pub fn bind_mount(&self, source: &str, target: &str) -> Result<(), i64> {
+        let (source, target) = (self.walk(source, true)?, normalize("/", target));
+        if source == target || source.starts_with(&format!("{target}/")) || target.starts_with(&format!("{source}/")) {
+            return Ok(());
+        }
+        if !self.stat_path(&source)?.is_dir() {
+            return Err(ENOTDIR);
+        }
+        self.binds.borrow_mut().insert(target, source);
+        Ok(())
     }
 
     /// Host path for a guest path, symlinks resolved inside the guest.
@@ -757,6 +883,18 @@ impl Vfs {
     }
 
     /// The descriptor table a `fork`ed child inherits.
+    /// A copy of the descriptor table (for a thread made without
+    /// `CLONE_FILES`, which gets its own).
+    pub fn copy_fds(&self) -> Result<Vec<Option<Fd>>, i64> {
+        self.fds.iter().map(|f| f.as_ref().map(|f| Self::copy_fd(f, f.cloexec)).transpose()).collect()
+    }
+
+    /// Swap the descriptor table with `other` (switching to or from a
+    /// thread with its own table).
+    pub fn swap_fds(&mut self, other: &mut Vec<Option<Fd>>) {
+        std::mem::swap(&mut self.fds, other);
+    }
+
     pub fn fork(&self) -> Result<Vfs, i64> {
         let fds = self.fds.iter().map(|f| f.as_ref().map(|f| Self::copy_fd(f, f.cloexec)).transpose()).collect::<Result<_, _>>()?;
         Ok(self.sharing(fds))
@@ -783,6 +921,9 @@ impl Vfs {
             socket_files: self.socket_files.clone(),
             page_cache: self.page_cache.clone(),
             link_cache: self.link_cache.clone(),
+            binds: self.binds.clone(),
+            xattrs: self.xattrs.clone(),
+            meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
@@ -808,7 +949,8 @@ impl Vfs {
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
-            Node::Gpu(_) | Node::AddrSpace(_) | Node::Sync => Ready::Always,
+            Node::Gpu(c) => Ready::Gpu(c.clone()),
+            Node::AddrSpace(_) | Node::Sync => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -1085,36 +1227,73 @@ impl Vfs {
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         // Windows has no exec bit: report regular files as executable.
         let mode = if md.is_dir() { S_IFDIR | 0o755 } else { S_IFREG | 0o755 };
-        Ok(Stat { ino: ino(gpath), mode, size: if md.is_dir() { 4096 } else { md.len() }, mtime, rdev: 0 })
+        Ok(Stat { ino: ino(gpath), mode, size: if md.is_dir() { 4096 } else { md.len() }, mtime, rdev: 0, ..Default::default() })
     }
 
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
         if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" {
-            return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
+            return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if self.socket_files.borrow().contains_key(&real) {
             Self::stat_host(&real, &self.map(&real)?)?;
-            return Ok(Stat { ino: ino(&real), mode: S_IFSOCK | 0o666, size: 0, mtime: 0, rdev: 0 });
+            return Ok(Stat { ino: ino(&real), mode: S_IFSOCK | 0o666, size: 0, mtime: 0, rdev: 0, ..Default::default() });
         }
         if real == crate::props::AREA_PATH && self.props.is_some() {
-            return Ok(Stat { ino: ino(&real), mode: S_IFREG | 0o444, size: 128 * 1024, mtime: 0, rdev: 0 });
+            return Ok(Stat { ino: ino(&real), mode: S_IFREG | 0o444, size: 128 * 1024, mtime: 0, rdev: 0, ..Default::default() });
         }
-        Self::stat_host(&real, &self.map(&real)?)
+        Self::stat_host(&real, &self.map(&real)?).map(|st| self.with_meta(&real, st))
+    }
+
+    /// `st` with the owner and permissions the guest set on `gpath`.
+    fn with_meta(&self, gpath: &str, mut st: Stat) -> Stat {
+        if let Some(m) = self.meta.borrow().map.get(gpath) {
+            (st.uid, st.gid) = m.owner;
+            if let Some(p) = m.perm {
+                st.mode = st.mode & !0o7777 | p;
+            }
+        } else if gpath == "/sys/fs/bpf" {
+            // The BPF filesystem's root, as mounted: sticky, open to all.
+            st.mode = st.mode & !0o7777 | 0o1777;
+        }
+        st
+    }
+
+    /// `chown`/`chmod` on the file at guest path `gpath` (which exists):
+    /// u32::MAX ids are left unchanged.
+    pub fn set_meta(&self, gpath: &str, owner: Option<(u32, u32)>, perm: Option<u32>) -> Result<(), i64> {
+        let real = self.walk(gpath, true)?;
+        let keep = !self.in_mount(&real);
+        let mut all = self.meta.borrow_mut();
+        let m = all.map.entry(real).or_insert_with(|| Meta { keep, ..Default::default() });
+        m.keep = keep;
+        if let Some((u, g)) = owner {
+            if u != u32::MAX {
+                m.owner.0 = u;
+            }
+            if g != u32::MAX {
+                m.owner.1 = g;
+            }
+        }
+        if let Some(p) = perm {
+            m.perm = Some(p & 0o7777);
+        }
+        all.changed();
+        Ok(())
     }
 
     /// `lstat`: like [`Vfs::stat_path`], but a final symlink is reported itself.
     pub fn lstat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, false)?;
         if let Some(t) = self.links.borrow().get(&real) {
-            return Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: t.len() as u64, mtime: 0, rdev: 0 });
+            return Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: t.len() as u64, mtime: 0, rdev: 0, ..Default::default() });
         }
         let host = self.map(&real)?;
         match fs::symlink_metadata(&host) {
             Ok(md) if is_link(&md) => {
                 let len = self.readlink(&real)?.len() as u64;
-                Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: len, mtime: 0, rdev: 0 })
+                Ok(Stat { ino: ino(&real), mode: S_IFLNK | 0o777, size: len, mtime: 0, rdev: 0, ..Default::default() })
             }
             _ => self.stat_path(&real),
         }
@@ -1177,26 +1356,30 @@ impl Vfs {
     pub fn fstat(&self, fd: i64) -> Result<Stat, i64> {
         let f = self.fd(fd)?;
         match &f.node {
-            Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0 }),
-            Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0 }),
+            Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
+            Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             // Anonymous inodes: no file type bits, as on Linux.
-            Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00 }),
-            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0 }),
+            Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00, ..Default::default() }),
+            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
-                Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800 })
+                Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800, ..Default::default() })
             }
+            // An ashmem region is the device file, as on Linux: libcutils
+            // checks for a character device (with the device's number)
+            // before using it.
+            Node::Shm(..) if f.path == "/dev/ashmem" => Ok(Stat { ino: ino(&f.path), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() }),
             Node::Shm(s, _) => {
                 // Read-only: the property area (bionic refuses one others
                 // could write) and generated files (init refuses writable
                 // property files).
                 let sealed = s.borrow().seals & F_SEAL_WRITE != 0 && !f.path.starts_with("/memfd:");
                 let perm = if f.path == crate::props::AREA_PATH || sealed { 0o444 } else { 0o777 };
-                Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0 })
+                Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0, ..Default::default() })
             }
             Node::File(h) => {
                 let md = h.metadata().map_err(|e| io_errno(&e))?;
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-                Ok(Stat { ino: ino(&f.path), mode: S_IFREG | 0o755, size: md.len(), mtime, rdev: 0 })
+                Ok(self.with_meta(&f.path, Stat { ino: ino(&f.path), mode: S_IFREG | 0o755, size: md.len(), mtime, rdev: 0, ..Default::default() }))
             }
             Node::Dir(Some(_), _) if f.path.starts_with("/proc/") => Ok(Self::dir_stat(&f.path)),
             _ => self.stat_path(&f.path),
@@ -1241,7 +1424,7 @@ impl Vfs {
                         names.push((ino(p), 10, rest.to_string()));
                     }
                 }
-                names.retain(|n| n.2 != SYMLINK_TABLE);
+                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE);
                 names.sort_by(|a, b| a.2.cmp(&b.2));
                 v.extend(names);
             }
@@ -1305,6 +1488,12 @@ impl Vfs {
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
         self.link_cache.borrow_mut().clear();
         let real = self.walk(gpath, false)?;
+        let mut meta = self.meta.borrow_mut();
+        if meta.map.remove(&real).is_some() {
+            meta.changed();
+        }
+        drop(meta);
+        self.xattrs.borrow_mut().remove(&real);
         self.socket_files.borrow_mut().remove(&real);
         self.bpf_pins.borrow_mut().remove(&real);
         if self.links.borrow().contains_key(&real) {
@@ -1348,7 +1537,28 @@ impl Vfs {
         let (from, to) = (self.walk(from, false)?, self.walk(to, false)?);
         let mut pins = self.bpf_pins.borrow_mut();
         if let Some(o) = pins.remove(&from) {
-            pins.insert(to, o);
+            pins.insert(to.clone(), o);
+        }
+        // Owners, modes and attributes move with the file (and a
+        // directory's contents).
+        let moved = |k: &String| k == &from || k.strip_prefix(&from).is_some_and(|r| r.starts_with('/'));
+        let rekey = |k: &String| format!("{to}{}", &k[from.len()..]);
+        let mut meta = self.meta.borrow_mut();
+        let mut any = meta.map.remove(&to).is_some();
+        for k in meta.map.keys().filter(|k| moved(k)).cloned().collect::<Vec<_>>() {
+            let v = meta.map.remove(&k).unwrap();
+            meta.map.insert(rekey(&k), v);
+            any = true;
+        }
+        if any {
+            meta.changed();
+        }
+        drop(meta);
+        let mut xattrs = self.xattrs.borrow_mut();
+        xattrs.remove(&to);
+        for k in xattrs.keys().filter(|k| moved(k)).cloned().collect::<Vec<_>>() {
+            let v = xattrs.remove(&k).unwrap();
+            xattrs.insert(rekey(&k), v);
         }
         Ok(())
     }
@@ -1412,6 +1622,14 @@ impl Vfs {
     pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
         const EFD_SEMAPHORE: u64 = 1;
         self.install_node(Node::Event(EventFd::new(initial, flags & EFD_SEMAPHORE != 0)), "anon_inode:[eventfd]", flags)
+    }
+
+    /// `inotify_init1`: a descriptor that reports no events (nothing
+    /// generates them yet): reads block, or fail with EAGAIN when
+    /// non-blocking, and polling never finds it ready. Input's EventHub
+    /// watches /dev/input with one.
+    pub fn inotify(&mut self, flags: u64) -> Result<i64, i64> {
+        self.install_node(Node::Event(EventFd::new(0, false)), "anon_inode:inotify", flags)
     }
 
     /// Open a transaction file (see [`Node::Txn`]).
@@ -1484,6 +1702,20 @@ impl Vfs {
             return Err(EINVAL);
         }
         self.install_node(Node::Inet(family as u32, stype), "socket:", ty)
+    }
+
+    /// Connect vsock socket `fd` to the emulator's pipe service (host
+    /// port 5000): from then on it is a goldfish pipe connection, opened
+    /// by writing `pipe:<service>\0`.
+    pub fn vsock_to_pipe(&mut self, fd: i64) -> Result<(), i64> {
+        let gpu = self.gpu.clone();
+        let f = self.fds.get_mut(fd as usize).and_then(Option::as_mut).ok_or(EBADF)?;
+        if !matches!(f.node, Node::Inet(40, _)) {
+            return Err(EINVAL);
+        }
+        f.node = Node::Gpu(crate::gpu::Conn::new(gpu));
+        f.path = "socket:[vsock]".into();
+        Ok(())
     }
 
     /// The (family, type) of the internet socket `fd`, if it is one.
@@ -1591,7 +1823,7 @@ impl Vfs {
 
     /// A directory's stat (for generated directories).
     pub fn dir_stat(gpath: &str) -> Stat {
-        Stat { ino: ino(gpath), mode: S_IFDIR | 0o555, size: 0, mtime: 0, rdev: 0 }
+        Stat { ino: ino(gpath), mode: S_IFDIR | 0o555, size: 0, mtime: 0, rdev: 0, ..Default::default() }
     }
 
     pub fn open_bytes(&mut self, gpath: &str, data: &[u8], flags: u64) -> Result<i64, i64> {

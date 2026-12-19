@@ -256,6 +256,8 @@ pub enum Ready {
     Epoll(Rc<RefCell<Epoll>>),
     /// A binder process (and the thread asking, for a blocking read).
     Binder(Rc<crate::binder::Ctx>, u64, Option<u64>),
+    /// A goldfish pipe connection: readable when the host has answered.
+    Gpu(crate::gpu::ConnRef),
 }
 
 impl Ready {
@@ -290,6 +292,7 @@ impl Ready {
                 ev
             }
             Ready::Unconnected => POLLOUT,
+            Ready::Gpu(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Listen(l) => {
                 if l.borrow().backlog.is_empty() {
                     0
@@ -341,6 +344,7 @@ impl Ready {
             Ready::Signal(s) => s.borrow().gen,
             Ready::Timer(t) => t.borrow().gen.wrapping_add(t.borrow().expirations()),
             Ready::Binder(c, ..) => c.gen(),
+            Ready::Gpu(c) => c.borrow().replied(),
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
         }
     }
@@ -362,6 +366,7 @@ impl Ready {
             (Ready::Signal(a), Ready::Signal(b)) => Rc::ptr_eq(a, b),
             (Ready::Timer(a), Ready::Timer(b)) => Rc::ptr_eq(a, b),
             (Ready::Epoll(a), Ready::Epoll(b)) => Rc::ptr_eq(a, b),
+            (Ready::Gpu(a), Ready::Gpu(b)) => Rc::ptr_eq(a, b),
             (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
             (Ready::Always, Ready::Always) | (Ready::Unconnected, Ready::Unconnected) => true,
             _ => false,

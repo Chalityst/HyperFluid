@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::elf::{self, LoadedElf};
-use crate::machine::{Cpu, Exit, Fault, Machine};
+use crate::machine::{Arch, Cpu, Exit, Fault, Machine};
 use crate::memory::{Memory, PROT_R, PROT_W};
 use crate::signal::*;
 use crate::ipc::{Clock, Wait};
@@ -40,8 +40,8 @@ use crate::vfs::{errno::*, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
 pub const RAM_BASE: u64 = 0x1_0000;
-/// End of the user address space (48-bit virtual addresses, as on Linux).
-pub const ADDR_TOP: u64 = 1 << 48;
+/// End of the user address space (47 bits: x86-64 user space, and valid on arm64).
+pub const ADDR_TOP: u64 = 1 << 47;
 /// The RAM size the guest is told about (`sysinfo`). Memory itself is only
 /// limited by the host: pages exist once they are written.
 pub const DEFAULT_RAM: usize = 4 << 30;
@@ -129,6 +129,12 @@ mod nr {
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
     pub const FSYNC: u64 = 82;
+    pub const INOTIFY_INIT1: u64 = 26;
+    pub const INOTIFY_ADD_WATCH: u64 = 27;
+    pub const INOTIFY_RM_WATCH: u64 = 28;
+    pub const FDATASYNC: u64 = 83;
+    pub const SYNC_FILE_RANGE: u64 = 84;
+    pub const SYNCFS: u64 = 267;
     pub const TIMERFD_CREATE: u64 = 85;
     pub const TIMERFD_SETTIME: u64 = 86;
     pub const TIMERFD_GETTIME: u64 = 87;
@@ -197,6 +203,7 @@ mod nr {
     pub const MUNMAP: u64 = 215;
     pub const MREMAP: u64 = 216;
     pub const RT_TGSIGQUEUEINFO: u64 = 240;
+    pub const RT_SIGQUEUEINFO: u64 = 138;
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
@@ -326,11 +333,16 @@ struct Thread {
     saved_mask: Option<u64>,
     /// A timed poll ran out of time: its rerun returns 0.
     timed_out: bool,
+    /// For a thread made without `CLONE_FILES` (bionic's crash-dump helper,
+    /// which closes every descriptor it has): the descriptor table not in
+    /// use. While the thread runs, its own table is the process's and this
+    /// holds the shared one; otherwise the reverse.
+    fds: Option<Vec<Option<crate::vfs::Fd>>>,
 }
 
 impl Thread {
     fn new(tid: u64, cpu: Cpu, clear_tid: u64, mask: u64) -> Self {
-        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false }
+        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false, fds: None }
     }
 }
 
@@ -384,6 +396,42 @@ struct Parked {
     sigpend: u64,
     alarm: Option<(u64, u64)>,
     ended: Option<Term>,
+    cred: Cred,
+}
+
+/// A process's user and group ids. Files don't check them (the guest owns
+/// everything), but programs do: system_server must run as `system`.
+#[derive(Clone)]
+struct Cred {
+    /// Real, effective, saved.
+    uid: [u32; 3],
+    gid: [u32; 3],
+    groups: Vec<u32>,
+    /// The file mode creation mask.
+    umask: u32,
+}
+
+impl Default for Cred {
+    fn default() -> Self {
+        Cred { uid: [0; 3], gid: [0; 3], groups: Vec::new(), umask: 0o022 }
+    }
+}
+
+impl Cred {
+    /// `setresuid`/`setresgid` on `ids` (u32::MAX: unchanged): root may set
+    /// anything, others only values they already hold.
+    fn set(ids: &mut [u32; 3], new: [u64; 3], root: bool) -> Result<i64, i64> {
+        let new = new.map(|v| v as u32);
+        if !root && new.iter().any(|&v| v != u32::MAX && !ids.contains(&v)) {
+            return Err(EPERM);
+        }
+        for (id, v) in ids.iter_mut().zip(new) {
+            if v != u32::MAX {
+                *id = v;
+            }
+        }
+        Ok(0)
+    }
 }
 
 /// The guest: the running Linux process (its fields here) plus any other
@@ -412,6 +460,7 @@ pub struct Process {
     /// `setitimer(ITIMER_REAL)`: (deadline, interval) of the next SIGALRM.
     alarm: Option<(u64, u64)>,
     ended: Option<Term>,
+    cred: Cred,
     // ---- shared
     procs: Vec<Parked>,
     next_tid: u64,
@@ -431,6 +480,23 @@ pub struct Process {
     /// Instructions the current thread has run in its slice, syscalls
     /// included: a thread that keeps making syscalls is still preempted.
     slice_used: u64,
+    /// The last inotify watch descriptor handed out.
+    next_watch: u64,
+    /// `HF_STRACE=<text>`: trace the system calls of programs whose path
+    /// contains it.
+    trace_exe: Option<String>,
+    /// Failed AF_VSOCK connections, by process.
+    vsock_tries: std::collections::HashMap<u64, u32>,
+    /// Per process: directories it mounted a tmpfs over. There are no mount
+    /// namespaces, so the old contents stay; creating what already exists
+    /// there succeeds, as it would in the fresh tmpfs (zygote's app data
+    /// isolation builds /data/user/0 and friends this way).
+    tmpfs_over: std::collections::HashMap<u64, Vec<String>>,
+    /// SO_PASSCRED: socket names whose connections carry SCM_CREDENTIALS
+    /// (an accepted socket inherits it from its listener), and unnamed
+    /// sockets (pid, fd) that asked before `bind`.
+    passcred: std::collections::HashSet<String>,
+    passcred_unbound: std::collections::HashSet<(u64, i64)>,
 }
 
 /// The signal return trampoline (`mov x8, #139; svc #0`: rt_sigreturn),
@@ -459,6 +525,16 @@ const MOUNTS: &[(&str, &str, &str, &str)] = &[
 /// so programs get `<name>_exec` (the convention Android's policy uses) and
 /// everything else `system_file`.
 fn file_label(path: &str) -> String {
+    // The BPF filesystem (as the policy's genfscon): each top directory
+    // that the loader creates has its own type; the rest is fs_bpf.
+    if let Some(rest) = path.strip_prefix("/sys/fs/bpf") {
+        const DIRS: [&str; 7] = ["loader", "net_private", "net_shared", "netd_readonly", "netd_shared", "tethering", "vendor"];
+        let top = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+        return match DIRS.contains(&top) && !rest.is_empty() {
+            true => format!("u:object_r:fs_bpf_{top}:s0"),
+            false => "u:object_r:fs_bpf:s0".into(),
+        };
+    }
     let name = path.rsplit('/').next().unwrap_or("");
     if path.contains("/bin/") && !name.is_empty() {
         let t: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
@@ -466,6 +542,67 @@ fn file_label(path: &str) -> String {
     } else {
         "u:object_r:system_file:s0".into()
     }
+}
+
+/// What `/proc/<pid>/stat` and `status` say about a process.
+struct ProcInfo<'a> {
+    pid: u64,
+    ppid: u64,
+    exe: &'a str,
+    threads: usize,
+    retired: u64,
+    cred: &'a Cred,
+    /// Exited, not yet reaped.
+    zombie: bool,
+}
+
+impl ProcInfo<'_> {
+    fn comm(&self) -> String {
+        self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect()
+    }
+
+    /// pid (comm) state ppid ... with startstack (field 28) in the main
+    /// thread's stack, where bionic looks for it.
+    fn stat(&self) -> Vec<u8> {
+        let ticks = self.retired * NS_PER_INSN / 10_000_000;
+        let mut f = vec!["0".to_string(); 52];
+        f[0] = self.pid.to_string();
+        f[1] = format!("({})", self.comm());
+        f[2] = if self.zombie { "Z" } else { "R" }.into();
+        f[3] = self.ppid.to_string();
+        f[4] = self.pid.to_string();
+        f[5] = self.pid.to_string();
+        f[13] = ticks.to_string();
+        f[17] = "20".into();
+        f[19] = self.threads.to_string();
+        f[27] = (ADDR_TOP - PAGE).to_string();
+        (f.join(" ") + "\n").into_bytes()
+    }
+
+    fn status(&self) -> Vec<u8> {
+        let (u, g) = (self.cred.uid, self.cred.gid);
+        let state = if self.zombie { "Z (zombie)" } else { "R (running)" };
+        format!(
+            "Name:\t{}\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\n\
+             Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\nVmRSS:\t   10240 kB\n",
+            self.comm(), self.pid, self.pid, self.ppid, u[0], u[1], u[2], u[1], g[0], g[1], g[2], g[1], self.threads
+        )
+        .into_bytes()
+    }
+}
+
+/// `HF_BINDER_TID=<tid>`: trace that thread's syscalls and signals.
+fn trace_tid(tid: u64) -> bool {
+    thread_local!(static T: Option<u64> = std::env::var("HF_BINDER_TID").ok().and_then(|v| v.parse().ok()));
+    T.with(|t| *t == Some(tid))
+}
+
+/// Whether `path` is on one of the image's read-only filesystems: the
+/// partitions, and each APEX (mounted read-only under /apex).
+fn read_only_fs(path: &str) -> bool {
+    const RO: [&str; 8] = ["/system", "/system_ext", "/product", "/vendor", "/odm", "/vendor_dlkm", "/odm_dlkm", "/system_dlkm"];
+    let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
+    RO.iter().any(|p| under(p)) || path.strip_prefix("/apex/").is_some_and(|r| r.contains('/'))
 }
 
 /// selinuxfs `create`: "scon tcon class" -> the context of a new object.
@@ -490,6 +627,25 @@ const MMAP_MIN_ADDR: u64 = 32768;
 /// HyperFluid's board properties: added to the ODM partition's, which init
 /// loads after the vendor partition's, so they override the device's.
 const ODM_BUILD_PROP: &str = "/odm/etc/build.prop";
+
+/// HyperFluid's init actions, added to the end of the image's init.rc.
+const INIT_RC: &str = "/system/etc/init/hw/init.rc";
+const INIT_RC_EXTRA: &str = "
+# HyperFluid: /data is a host directory, not mounted by `mount_all` from the
+# device's fstab, so nothing reports it unencrypted. Queue what `mount_all`
+# would have (after `boot`): it starts the main class (installd, ...).
+on boot
+    trigger nonencrypted
+";
+
+/// Files HyperFluid extends: the image's contents, then its own lines.
+fn extended_file(g: &str) -> Option<&'static str> {
+    match g {
+        ODM_BUILD_PROP => Some(ODM_PROPS),
+        INIT_RC => Some(INIT_RC_EXTRA),
+        _ => None,
+    }
+}
 const ODM_PROPS: &str = "\
 # HyperFluid board properties.
 # The APEXes are already extracted under /apex: there are no loop or
@@ -498,6 +654,12 @@ ro.apex.updatable=false
 # /data is a plain host directory: no file-based encryption to unlock
 # (vold would set this when mounting /data; zygote starts on it).
 ro.crypto.state=unencrypted
+# Each app process would mount a fresh tmpfs over /data/user in its own
+# mount namespace (app data isolation): there are no mount namespaces here.
+persist.zygote.app_data_isolation=false
+# Emulated, single-core hardware is slow: Android scales its ANR, service
+# start and watchdog timeouts by this.
+ro.hw_timeout_multiplier=5
 # Graphics go to HyperFluid's host renderer through the goldfish pipe:
 # the image's emulation GL driver, OpenGL ES 3.0, the display's density.
 ro.hardware.egl=emulation
@@ -536,6 +698,13 @@ impl Process {
             mmap_top: tramp.max(brk_start),
             mmap_floor: brk_start + BRK_MAX,
             mmap_holes: BTreeMap::new(),
+            cred: Cred::default(),
+            next_watch: 0,
+            trace_exe: std::env::var("HF_STRACE").ok().filter(|s| !s.is_empty()),
+            vsock_tries: Default::default(),
+            tmpfs_over: Default::default(),
+            passcred: Default::default(),
+            passcred_unbound: Default::default(),
             exe: String::new(),
             last_exit: 0,
             sigact: [SigAct::default(); 65],
@@ -594,6 +763,7 @@ impl Process {
         std::mem::swap(&mut self.sigpend, &mut p.sigpend);
         std::mem::swap(&mut self.alarm, &mut p.alarm);
         std::mem::swap(&mut self.ended, &mut p.ended);
+        std::mem::swap(&mut self.cred, &mut p.cred);
         self.m.switched_in();
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
@@ -678,7 +848,8 @@ impl Process {
             b.push(0);
             push(m, &b)
         };
-        let platform = cstr(&mut self.m, "aarch64")?;
+        let x64 = self.m.cpu.arch == Arch::X64;
+        let platform = cstr(&mut self.m, if x64 { "x86_64" } else { "aarch64" })?;
         let random: [u8; 16] = std::array::from_fn(|_| self.next_random() as u8);
         let random_at = push(&mut self.m, &random)?;
         let execfn = argv.first().copied().unwrap_or(0);
@@ -696,7 +867,8 @@ impl Process {
             (AT_GID, 0),
             (AT_EGID, 0),
             (AT_PLATFORM, platform),
-            (AT_HWCAP, HWCAP_FP | HWCAP_ASIMD | HWCAP_PMULL | HWCAP_CRC32),
+            // x86-64: CPUID leaf 1 EDX, as Linux reports it.
+            (AT_HWCAP, if x64 { 0x178b_fbff } else { HWCAP_FP | HWCAP_ASIMD | HWCAP_PMULL | HWCAP_CRC32 }),
             (AT_CLKTCK, 100),
             (AT_SECURE, 0),
             (AT_RANDOM, random_at),
@@ -847,6 +1019,12 @@ impl Process {
         }
         std::mem::swap(&mut self.m.cpu, &mut self.threads[self.cur].cpu);
         std::mem::swap(&mut self.m.cpu, &mut self.threads[j].cpu);
+        if let Some(t) = self.threads[self.cur].fds.as_mut() {
+            self.vfs.swap_fds(t); // the shared table back
+        }
+        if let Some(t) = self.threads[j].fds.as_mut() {
+            self.vfs.swap_fds(t); // the thread's own
+        }
         self.cur = j;
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
@@ -929,9 +1107,9 @@ impl Process {
             th.state = TState::Runnable;
             let cpu = if t == cur { &mut m.cpu } else { &mut th.cpu };
             match wake {
-                Wake::Rerun => cpu.pc -= 4,
+                Wake::Rerun => cpu.pc -= cpu.syscall_len(),
                 Wake::RerunTimedOut => {
-                    cpu.pc -= 4;
+                    cpu.pc -= cpu.syscall_len();
                     th.timed_out = true;
                 }
                 Wake::Ret(v) => cpu.x[0] = v as u64,
@@ -1219,7 +1397,16 @@ impl Process {
                             self.schedule();
                             continue;
                         }
-                        Ok(Exit::Svc(_)) => self.syscall(out),
+                        Ok(Exit::Svc(_)) => {
+                            let tr = trace_tid(self.tid());
+                            let (nr, a0, a1, pc) = (self.m.cpu.x[0], self.m.cpu.x[7], self.m.cpu.x[6], self.m.cpu.pc);
+                            let flow = self.syscall(out);
+                            if tr {
+                                let r = match &flow { Flow::Ret(r) | Flow::Yield(r) => r.to_string(), Flow::Switch => "block".into(), _ => "other".into() };
+                                eprintln!("[sys {}] nr {nr} ({a0:#x}, {a1:#x}) pc {pc:#x} -> {r}", self.tid());
+                            }
+                            flow
+                        }
                         Err(f) => match self.fault(f) {
                             Some(flow) => flow,
                             None => return Err(f),
@@ -1297,6 +1484,9 @@ impl Process {
     /// Enter the handler for `sig` on the running thread.
     fn deliver(&mut self, sig: usize, origin: Origin) -> Flow {
         let act = self.sigact[sig];
+        if trace_tid(self.tid()) {
+            eprintln!("[sys {}] signal {sig} at pc {:#x} rax {:#x} flags {:#x}", self.tid(), self.m.cpu.pc, self.m.cpu.x[0], act.flags);
+        }
         let th = &mut self.threads[self.cur];
         let restore = th.saved_mask.take().unwrap_or(th.mask);
         let alt = th.alt;
@@ -1310,7 +1500,7 @@ impl Process {
             // No room for the frame: the kernel kills the process.
             return self.exit_process(Term::Sig(SIGSEGV as i32));
         }
-        if act.flags & SA_RESTORER == 0 {
+        if act.flags & SA_RESTORER == 0 && !self.x64() {
             self.m.cpu.x[30] = sigtramp_addr(&self.m);
         }
         let th = &mut self.threads[self.cur];
@@ -1348,8 +1538,16 @@ impl Process {
     }
 
     fn syscall(&mut self, out: &mut dyn Write) -> Flow {
-        let n = self.m.cpu.x[8];
-        let a: [u64; 6] = std::array::from_fn(|i| self.m.cpu.x[i]);
+        let (n, a) = if self.x64() {
+            // rax; rdi, rsi, rdx, r10, r8, r9. The kernel's `syscall`
+            // leaves the return address in rcx and rflags in r11.
+            let c = &mut self.m.cpu;
+            c.x[1] = c.pc;
+            c.x[11] = c.x[16];
+            crate::x86abi::syscall(c.x[0], [c.x[7], c.x[6], c.x[2], c.x[10], c.x[8], c.x[9]])
+        } else {
+            (self.m.cpu.x[8], std::array::from_fn(|i| self.m.cpu.x[i]))
+        };
         let tid = self.tid();
         let flow = self.dispatch(n, a, out);
         // Android's property service and log daemon answer between syscalls.
@@ -1361,7 +1559,7 @@ impl Process {
                 self.wake_shared_futexes();
             }
         }
-        if self.trace {
+        if self.trace || self.trace_exe.as_ref().is_some_and(|s| self.exe.contains(s.as_str())) {
             let r = match &flow {
                 Flow::Ret(r) | Flow::Yield(r) => r.to_string(),
                 Flow::Switch => "(blocked/exited)".into(),
@@ -1372,6 +1570,115 @@ impl Process {
             eprintln!("[strace {tid}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {r}", name(n), a[0], a[1], a[2], a[3]);
         }
         flow
+    }
+
+    /// Whether the running program is x86-64 (on the hypervisor).
+    fn x64(&self) -> bool {
+        self.m.cpu.arch == Arch::X64
+    }
+
+    /// A `struct stat` in the running program's layout.
+    fn stat_out(&self, st: &crate::vfs::Stat) -> Vec<u8> {
+        let b = st.to_bytes();
+        if self.x64() {
+            crate::x86abi::stat_bytes(&b)
+        } else {
+            b.to_vec()
+        }
+    }
+
+    /// The x86-64 calls with no generic counterpart.
+    fn dispatch_x86(&mut self, n: u64, a: [u64; 6], out: &mut dyn Write) -> Flow {
+        use crate::x86abi::*;
+        let r = |v: Result<i64, i64>| Flow::Ret(v.unwrap_or_else(|e| -e));
+        match n {
+            X_ARCH_PRCTL => r(match a[0] {
+                0x1001 => {
+                    self.m.cpu.x[17] = a[1]; // ARCH_SET_GS
+                    Ok(0)
+                }
+                0x1002 => {
+                    self.m.cpu.tpidr_el0 = a[1]; // ARCH_SET_FS
+                    Ok(0)
+                }
+                0x1003 => self.write_bytes(a[1], &self.m.cpu.tpidr_el0.to_le_bytes()).map(|_| 0),
+                0x1004 => self.write_bytes(a[1], &self.m.cpu.x[17].to_le_bytes()).map(|_| 0),
+                _ => Err(EINVAL),
+            }),
+            X_DUP2 => {
+                if a[0] == a[1] {
+                    r(self.vfs.fd(a[0] as i64).map(|_| a[1] as i64))
+                } else {
+                    self.dispatch(nr::DUP3, [a[0], a[1], 0, 0, 0, 0], out)
+                }
+            }
+            X_POLL => {
+                // poll(fds, n, ms) is ppoll with a timespec.
+                let ms = a[2] as i32;
+                self.ppoll_ns(a, (ms >= 0).then(|| ms as u64 * 1_000_000))
+            }
+            X_EPOLL_WAIT => {
+                let ms = a[3] as i32;
+                self.epoll_wait(a, (ms >= 0).then(|| ms as u64 * 1_000_000))
+            }
+            X_SELECT => {
+                // select(n, r, w, x, timeval*) is pselect6 with a timespec.
+                let ts = if a[4] == 0 {
+                    None
+                } else {
+                    match self.read_bytes(a[4], 16) {
+                        Ok(b) => {
+                            let s = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                            let us = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                            Some(s.saturating_mul(1_000_000_000).saturating_add(us * 1000))
+                        }
+                        Err(e) => return Flow::Ret(-e),
+                    }
+                };
+                self.pselect_ns(a, ts)
+            }
+            X_PAUSE => self.dispatch(nr::PPOLL, [0, 0, 0, 0, 0, 0], out),
+            X_ALARM => {
+                // alarm(s) is setitimer(ITIMER_REAL) with no interval.
+                let v = [0u64, 0, a[0], 0].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                let old = [0u8; 32];
+                let tmp = self.m.cpu.sp().saturating_sub(4096) & !15;
+                let saved = self.read_bytes(tmp, 64).ok();
+                let res = (|| {
+                    self.write_bytes(tmp, &v)?;
+                    self.write_bytes(tmp + 32, &old)?;
+                    Ok::<_, i64>(())
+                })();
+                let flow = match res {
+                    Ok(()) => self.dispatch(nr::SETITIMER, [0, tmp, tmp + 32, 0, 0, 0], out),
+                    Err(e) => return Flow::Ret(-e),
+                };
+                let left = self.read_bytes(tmp + 48, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if let Some(s) = saved {
+                    let _ = self.write_bytes(tmp, &s);
+                }
+                match flow {
+                    Flow::Ret(e) if e < 0 => Flow::Ret(e),
+                    Flow::Ret(_) => Flow::Ret(left as i64),
+                    f => f,
+                }
+            }
+            X_TIME => {
+                let s = (self.clock_ns(0) / 1_000_000_000) as i64;
+                if a[0] != 0 {
+                    if let Err(e) = self.write_bytes(a[0], &s.to_le_bytes()) {
+                        return Flow::Ret(-e);
+                    }
+                }
+                Flow::Ret(s)
+            }
+            _ => {
+                if self.trace || std::env::var_os("HF_UNIMPL").is_some() {
+                    eprintln!("[hf] unimplemented x86-64 syscall {}", n - X_BASE);
+                }
+                Flow::Ret(-ENOSYS)
+            }
+        }
     }
 
     fn write_out(&mut self, fd: u64, data: &[u8], out: &mut dyn Write) -> i64 {
@@ -1398,6 +1705,9 @@ impl Process {
     fn dispatch(&mut self, n: u64, a: [u64; 6], out: &mut dyn Write) -> Flow {
         let r = |v: Result<i64, i64>| Flow::Ret(v.unwrap_or_else(|e| -e));
         let fd = a[0] as i32 as i64; // descriptors are C ints (AT_FDCWD may come zero-extended)
+        if n >= crate::x86abi::X_BASE {
+            return self.dispatch_x86(n, a, out);
+        }
         match n {
             nr::EXIT_GROUP => self.exit_process(Term::Code(a[0] as i32)),
             nr::EXIT => {
@@ -1542,11 +1852,18 @@ impl Process {
                 0 | 1030 => self.vfs.dup(fd, a[2] as usize, None, a[1] == 1030), // F_DUPFD, F_DUPFD_CLOEXEC
                 1 => self.vfs.fd(fd).map(|f| f.cloexec as i64),                // F_GETFD
                 2 => self.vfs.set_cloexec(fd, a[2] & 1 != 0).map(|_| 0),       // F_SETFD
-                3 => self.vfs.fd(fd).map(|f| f.flags as i64 & !(O_CLOEXEC as i64)), // F_GETFL
+                3 => self.vfs.fd(fd).map(|f| {
+                    let fl = f.flags & !O_CLOEXEC;
+                    if self.x64() { crate::x86abi::flags_out(fl) as i64 } else { fl as i64 }
+                }), // F_GETFL
                 1031 | 1032 => self.vfs.fd(fd).map(|_| crate::ipc::PIPE_CAP as i64), // F_SETPIPE_SZ, F_GETPIPE_SZ (fixed)
                 1033 => self.vfs.seals(fd, Some(a[2] as u32)).map(|_| 0),       // F_ADD_SEALS
                 1034 => self.vfs.seals(fd, None),                                 // F_GET_SEALS
                 4 => self.vfs.set_status_flags(fd, a[2]).map(|_| 0),           // F_SETFL
+                // Record locks (SQLite): advisory, always granted, as
+                // `flock`. GETLK reports the range unlocked (F_UNLCK).
+                5 | 36 => self.vfs.fd(fd).map(|_| ()).and_then(|()| self.write_bytes(a[2], &2i16.to_le_bytes())).map(|_| 0),
+                6 | 7 | 37 | 38 => self.vfs.fd(fd).map(|_| 0),
                 _ => Err(EINVAL),
             }),
             nr::IOCTL if self.vfs.is_binder(fd) => self.binder_ioctl(fd, a[1], a[2]),
@@ -1572,7 +1889,7 @@ impl Process {
             })()),
             nr::FSTAT => r((|| {
                 let st = self.vfs.fstat(fd)?;
-                self.write_bytes(a[1], &st.to_bytes()).map(|_| 0)
+                self.write_bytes(a[1], &self.stat_out(&st)).map(|_| 0)
             })()),
             nr::NEWFSTATAT => r((|| {
                 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -1590,15 +1907,39 @@ impl Process {
                         self.vfs.stat_path(&self.exe_path(g))?
                     }
                 };
-                self.write_bytes(a[2], &st.to_bytes()).map(|_| 0)
+                self.write_bytes(a[2], &self.stat_out(&st)).map(|_| 0)
             })()),
             nr::FACCESSAT | nr::FACCESSAT2 => r((|| {
                 let path = self.read_cstr(a[1])?;
                 let g = self.exe_path(self.vfs.resolve(fd, &path)?);
-                if (g == ODM_BUILD_PROP && self.vfs.root.is_some()) || ((g.starts_with("/proc/") || g.starts_with(SELINUXFS)) && self.proc_file(&g).is_some()) {
-                    return Ok(0); // a generated file
+                let want = a[2] as u32 & 7; // R_OK 4, W_OK 2, X_OK 1
+                if (extended_file(&g).is_some() && self.vfs.root.is_some()) || ((g.starts_with("/proc/") || g.starts_with(SELINUXFS)) && self.proc_file(&g).is_some()) {
+                    return if want & 2 != 0 && extended_file(&g).is_some() { Err(EROFS) } else { Ok(0) }; // a generated file
                 }
-                self.vfs.stat_path(&g).map(|_| 0)
+                let st = self.vfs.stat_path(&g)?;
+                // The image's partitions are read-only filesystems: ART
+                // refuses to load code from a file the app could write.
+                if want & 2 != 0 && read_only_fs(&g) {
+                    return Err(EROFS);
+                }
+                // Permission bits, for the real ids (or the effective ones
+                // with AT_EACCESS), as Linux checks them.
+                let eaccess = n == nr::FACCESSAT2 && a[3] & 0x200 != 0;
+                let (uid, gid) = if eaccess { (self.cred.uid[1], self.cred.gid[1]) } else { (self.cred.uid[0], self.cred.gid[0]) };
+                let bits = if uid == 0 {
+                    // Root reads and writes anything; executes what anyone can.
+                    if st.is_dir() || st.mode & 0o111 != 0 { 7 } else { 6 }
+                } else if st.uid == uid {
+                    st.mode >> 6 & 7
+                } else if st.gid == gid || self.cred.groups.contains(&st.gid) {
+                    st.mode >> 3 & 7
+                } else {
+                    st.mode & 7
+                };
+                if want & !bits != 0 {
+                    return Err(EACCES);
+                }
+                Ok(0)
             })()),
             nr::READLINKAT => r((|| {
                 let path = self.read_cstr(a[1])?;
@@ -1616,7 +1957,10 @@ impl Process {
             nr::SYMLINKAT => r((|| {
                 let target = self.read_cstr(a[0])?;
                 let g = self.vfs.resolve(a[1] as i64, &self.read_cstr(a[2])?)?;
-                self.vfs.symlink(&target, &g).map(|_| 0)
+                match self.vfs.symlink(&target, &g) {
+                    Err(EEXIST) if self.in_own_tmpfs(&g) => Ok(0),
+                    r => r.map(|_| 0),
+                }
             })()),
             nr::LINKAT => r((|| {
                 const AT_SYMLINK_FOLLOW: u64 = 0x400;
@@ -1626,7 +1970,19 @@ impl Process {
             })()),
             nr::MKDIRAT => r((|| {
                 let g = self.vfs.resolve(fd, &self.read_cstr(a[1])?)?;
-                self.vfs.mkdir(&g).map(|_| 0)
+                match self.vfs.mkdir(&g) {
+                    Err(EEXIST) if self.in_own_tmpfs(&g) => {}
+                    r => r?,
+                }
+                // The new directory's mode, and owner when not root (stat
+                // reports 0755 and root otherwise).
+                let perm = a[2] as u32 & 0o7777 & !self.cred.umask;
+                let (uid, gid) = (self.cred.uid[1], self.cred.gid[1]);
+                let owner = (uid != 0 || gid != 0).then_some((uid, gid));
+                if owner.is_some() || perm != 0o755 {
+                    self.vfs.set_meta(&g, owner, Some(perm))?;
+                }
+                Ok(0)
             })()),
             nr::UNLINKAT => r((|| {
                 let g = self.vfs.resolve(fd, &self.read_cstr(a[1])?)?;
@@ -1662,8 +2018,11 @@ impl Process {
             nr::GETPGID | nr::GETSID => Flow::Ret(if a[0] == 0 { self.pid as i64 } else { a[0] as i64 }),
             nr::SETSID => Flow::Ret(self.pid as i64),
             nr::SETPGID => Flow::Ret(0),
-            nr::UMASK => Flow::Ret(0o022),
-            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => Flow::Ret(0),
+            nr::UMASK => Flow::Ret(std::mem::replace(&mut self.cred.umask, a[0] as u32 & 0o777) as i64),
+            nr::GETUID => Flow::Ret(self.cred.uid[0] as i64),
+            nr::GETEUID => Flow::Ret(self.cred.uid[1] as i64),
+            nr::GETGID => Flow::Ret(self.cred.gid[0] as i64),
+            nr::GETEGID => Flow::Ret(self.cred.gid[1] as i64),
             nr::RT_SIGACTION => r((|| {
                 let sig = a[0] as usize;
                 if !(1..=64).contains(&sig) || (a[1] != 0 && UNBLOCKABLE & bit(sig) != 0) {
@@ -1855,17 +2214,41 @@ impl Process {
             nr::SCHED_GETSCHEDULER | nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => Flow::Ret(0),
             nr::SCHED_GETPARAM => r(self.write_bytes(a[1], &0i32.to_le_bytes()).map(|_| 0)),
             nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => Flow::Ret(if a[0] == 1 || a[0] == 2 { if n == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 } } else { 0 }),
-            // The host keeps no Linux modes or owners: these only check
-            // that the file exists (everything runs as root).
-            nr::FCHMOD | nr::FCHOWN => r(self.vfs.fd(fd).map(|_| 0)),
-            nr::FCHMODAT | nr::FCHMODAT2 | nr::FCHOWNAT => r((|| {
-                let path = self.read_cstr(a[1])?;
-                if path.is_empty() {
-                    return self.vfs.fd(fd).map(|_| 0); // AT_EMPTY_PATH
+            // Owners and modes: kept by the Vfs (the host has neither) and
+            // reported by stat; not enforced (the guest owns every file).
+            nr::FCHMOD | nr::FCHOWN | nr::FCHMODAT | nr::FCHMODAT2 | nr::FCHOWNAT => r((|| {
+                let g = if matches!(n, nr::FCHMOD | nr::FCHOWN) {
+                    self.vfs.fd(fd)?.path.clone()
+                } else {
+                    let path = self.read_cstr(a[1])?;
+                    if path.is_empty() {
+                        self.vfs.fd(fd)?.path.clone() // AT_EMPTY_PATH
+                    } else {
+                        self.vfs.resolve(fd, &path)?
+                    }
+                };
+                self.vfs.lstat_path(&g)?;
+                // Arguments after the fd (and, for *at, the path).
+                let rest = if matches!(n, nr::FCHMOD | nr::FCHOWN) { &a[1..] } else { &a[2..] };
+                match n {
+                    nr::FCHOWN | nr::FCHOWNAT => self.vfs.set_meta(&g, Some((rest[0] as u32, rest[1] as u32)), None)?,
+                    _ => self.vfs.set_meta(&g, None, Some(rest[0] as u32))?,
                 }
-                let g = self.vfs.resolve(fd, &path)?;
-                self.vfs.lstat_path(&g).map(|_| 0)
+                Ok(0)
             })()),
+            nr::FDATASYNC | nr::SYNCFS => r(self.vfs.fd(fd).map(|_| 0)),
+            nr::INOTIFY_INIT1 => r(self.vfs.inotify(a[0])),
+            nr::INOTIFY_ADD_WATCH => r((|| {
+                // A watch on an existing path: numbered, never reports.
+                self.vfs.fd(fd)?;
+                let path = self.read_cstr(a[1])?;
+                let g = self.vfs.resolve(AT_FDCWD, &path)?;
+                self.vfs.stat_path(&g)?;
+                self.next_watch += 1;
+                Ok(self.next_watch as i64)
+            })()),
+            nr::INOTIFY_RM_WATCH => r(self.vfs.fd(fd).map(|_| 0)),
+            nr::SYNC_FILE_RANGE => r(self.vfs.fd(fd).map(|_| 0)),
             nr::CAPGET => r((|| {
                 // Version 3 header; root's capabilities: everything.
                 self.write_bytes(a[0], &0x2008_0522u32.to_le_bytes())?;
@@ -1877,36 +2260,83 @@ impl Process {
                 Ok(0)
             })()),
             nr::CAPSET => Flow::Ret(0),
-            // Extended attributes (SELinux labels): accepted and not kept;
-            // reads find none (ENODATA), as with no policy loaded.
-            nr::SETXATTR..=nr::REMOVEXATTR_LAST => r((|| match n - nr::SETXATTR {
-                0..=2 => Ok(0), // set
-                3..=5 => {
-                    // get: only the SELinux label exists (see `file_label`).
-                    if self.read_cstr(a[1])? != "security.selinux" {
-                        return Err(61); // ENODATA
-                    }
-                    let path = if n - nr::SETXATTR == 5 { self.vfs.fd(fd)?.path.clone() } else { self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)? };
-                    let mut label = file_label(&path).into_bytes();
-                    label.push(0);
-                    if a[3] != 0 {
-                        if (a[3] as usize) < label.len() {
-                            return Err(34); // ERANGE
+            // Extended attributes: kept for the run, by path (see
+            // `Vfs::xattrs`). SELinux labels are generated (`file_label`)
+            // and setting them changes nothing.
+            nr::SETXATTR..=nr::REMOVEXATTR_LAST => r((|| {
+                const ENODATA: i64 = 61;
+                const ERANGE: i64 = 34;
+                // Each call comes as path, lpath and fd variants.
+                let (op, variant) = ((n - nr::SETXATTR) / 3, (n - nr::SETXATTR) % 3);
+                let path = if variant == 2 { self.vfs.fd(fd)?.path.clone() } else { self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)? };
+                let reply = |s: &mut Self, buf: u64, size: u64, v: &[u8]| -> Result<i64, i64> {
+                    if size != 0 {
+                        if (size as usize) < v.len() {
+                            return Err(ERANGE);
                         }
-                        self.write_bytes(a[2], &label)?;
+                        s.write_bytes(buf, v)?;
                     }
-                    Ok(label.len() as i64)
+                    Ok(v.len() as i64)
+                };
+                match op {
+                    0 => {
+                        // set(path, name, value, size, flags)
+                        let name = self.read_cstr(a[1])?;
+                        if name != "security.selinux" {
+                            let v = self.read_bytes(a[2], a[3].min(65536))?;
+                            self.vfs.xattrs.borrow_mut().entry(path).or_default().insert(name, v);
+                        }
+                        Ok(0)
+                    }
+                    1 => {
+                        let name = self.read_cstr(a[1])?;
+                        let v = if name == "security.selinux" {
+                            // Directories are never `*_exec` (only programs are).
+                            let dir = self.vfs.lstat_path(&path).is_ok_and(|s| s.is_dir());
+                            let mut l = if dir && !path.starts_with("/sys/fs/bpf") { "u:object_r:system_file:s0".to_string() } else { file_label(&path) }.into_bytes();
+                            l.push(0);
+                            l
+                        } else {
+                            self.vfs.xattrs.borrow().get(&path).and_then(|m| m.get(&name)).cloned().ok_or(ENODATA)?
+                        };
+                        reply(self, a[2], a[3], &v)
+                    }
+                    2 => {
+                        let mut names = b"security.selinux\0".to_vec();
+                        if let Some(m) = self.vfs.xattrs.borrow().get(&path) {
+                            for k in m.keys() {
+                                names.extend(k.as_bytes());
+                                names.push(0);
+                            }
+                        }
+                        reply(self, a[1], a[2], &names)
+                    }
+                    _ => {
+                        let name = self.read_cstr(a[1])?;
+                        self.vfs.xattrs.borrow_mut().get_mut(&path).and_then(|m| m.remove(&name)).map(|_| 0).ok_or(ENODATA)
+                    }
                 }
-                6..=8 => Ok(0), // list: empty
-                _ => Err(61),   // remove: ENODATA
             })()),
             // Filesystems are what the guest root holds: mounting (tmpfs
             // over /apex, cgroups, ...) is accepted and changes nothing.
             nr::MOUNT => {
                 // Not modeled, except that a cgroup hierarchy's root gets
                 // its control files.
+                const MS_BIND: u64 = 0x1000;
+                if a[3] & MS_BIND != 0 {
+                    // Bind mounts of app data (vold's /data/data onto
+                    // /data/user/0, init's /data_mirror) join two paths.
+                    if let (Ok(src), Ok(target)) = (self.read_cstr(a[0]), self.read_cstr(a[1])) {
+                        if target.starts_with("/data") {
+                            let _ = self.vfs.bind_mount(&src, &target);
+                        }
+                    }
+                }
                 if let Ok(target) = self.read_cstr(a[1]) {
                     self.vfs.cgroup_mounted(&target);
+                    if self.read_cstr(a[2]).is_ok_and(|t| t == "tmpfs") && target.starts_with("/data/") {
+                        self.tmpfs_over.entry(self.pid).or_default().push(target.trim_end_matches('/').to_string());
+                    }
                 }
                 Flow::Ret(0)
             }
@@ -1914,16 +2344,59 @@ impl Process {
             // Namespaces: there is one of each, so entering or leaving is a no-op.
             nr::UNSHARE | nr::SETNS => Flow::Ret(0),
             nr::WAITID => self.waitid(a),
-            // Users, groups, limits, priorities: everything runs as root
-            // with no limits, so changes are accepted and not kept.
-            nr::SETREGID | nr::SETGID | nr::SETREUID | nr::SETUID | nr::SETRESUID | nr::SETRESGID | nr::SETGROUPS => Flow::Ret(0),
-            nr::SETFSUID | nr::SETFSGID | nr::GETGROUPS | nr::SETRLIMIT | nr::SETPRIORITY | nr::IOPRIO_SET => Flow::Ret(0),
+            // User and group ids (kept, not enforced on files); limits and
+            // priorities are accepted and not kept.
+            nr::SETRESUID | nr::SETRESGID | nr::SETREUID | nr::SETREGID | nr::SETUID | nr::SETGID => {
+                let root = self.cred.uid[1] == 0;
+                let none = u32::MAX as u64;
+                let uid = matches!(n, nr::SETRESUID | nr::SETREUID | nr::SETUID);
+                let ids = if uid { &mut self.cred.uid } else { &mut self.cred.gid };
+                let new = match n {
+                    nr::SETRESUID | nr::SETRESGID => [a[0], a[1], a[2]],
+                    // setreuid: a changed real id (or a new effective one
+                    // other than the real) also sets the saved id.
+                    nr::SETREUID | nr::SETREGID => {
+                        let (r, e) = (a[0] & 0xffff_ffff, a[1] & 0xffff_ffff);
+                        let saved = if r != none || (e != none && e as u32 != ids[0]) { if e != none { e } else { ids[1] as u64 } } else { none };
+                        [r, e, saved]
+                    }
+                    // setuid: root sets all three; others the effective one.
+                    _ if root => [a[0]; 3],
+                    _ => [none, a[0], none],
+                };
+                r(Cred::set(ids, new, root))
+            }
+            nr::SETGROUPS => r((|| {
+                if self.cred.uid[1] != 0 {
+                    return Err(EPERM);
+                }
+                let n = a[0].min(65536);
+                let b = self.read_bytes(a[1], n * 4)?;
+                self.cred.groups = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                Ok(0)
+            })()),
+            nr::GETGROUPS => r((|| {
+                let g = self.cred.groups.clone();
+                if a[0] == 0 {
+                    return Ok(g.len() as i64);
+                }
+                if (a[0] as usize) < g.len() {
+                    return Err(EINVAL);
+                }
+                let b: Vec<u8> = g.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.write_bytes(a[1], &b).map(|_| g.len() as i64)
+            })()),
+            // setfsuid returns the previous fs id: the effective one.
+            nr::SETFSUID => Flow::Ret(self.cred.uid[1] as i64),
+            nr::SETFSGID => Flow::Ret(self.cred.gid[1] as i64),
+            nr::SETRLIMIT | nr::SETPRIORITY | nr::IOPRIO_SET => Flow::Ret(0),
             nr::GETPRIORITY => Flow::Ret(20), // nice 0
             nr::IOPRIO_GET => Flow::Ret(4),   // best effort, level 4
             nr::PERSONALITY => Flow::Ret(0),  // PER_LINUX
             nr::GETRESUID | nr::GETRESGID => r((|| {
-                for p in &a[..3] {
-                    self.write_bytes(*p, &0u32.to_le_bytes())?;
+                let ids = if n == nr::GETRESUID { self.cred.uid } else { self.cred.gid };
+                for (p, v) in a[..3].iter().zip(ids) {
+                    self.write_bytes(*p, &v.to_le_bytes())?;
                 }
                 Ok(0)
             })()),
@@ -2006,8 +2479,32 @@ impl Process {
                 1 => self.vfs.socket(a[1]), // AF_UNIX
                 2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6 (no network yet)
                 16 => self.vfs.netlink(a[1]), // AF_NETLINK (inert)
+                40 => self.vfs.inet(a[0], a[1]), // AF_VSOCK: see CONNECT
                 _ => Err(EAFNOSUPPORT),
             }),
+            // AF_VSOCK to the host (CID 2): port 5000 is the emulator's pipe
+            // service (`qemu_pipe_open_ns` sends every service but GL there:
+            // sensors, ...). Nothing listens on other ports. A process that
+            // keeps trying one (the radio daemon, for its modem, with no
+            // pause) waits 100 ms per further attempt.
+            nr::CONNECT if self.vfs.inet_of(fd).is_some_and(|(f, _)| f == 40) => {
+                let addr = match self.read_bytes(a[1], 16) {
+                    Ok(b) => b,
+                    Err(e) => return Flow::Ret(-e),
+                };
+                let port = u32::from_le_bytes(addr[4..8].try_into().unwrap());
+                let cid = u32::from_le_bytes(addr[8..12].try_into().unwrap());
+                if cid == 2 && port == 5000 {
+                    return r(self.vfs.vsock_to_pipe(fd).map(|_| 0));
+                }
+                let tries = self.vsock_tries.entry(self.pid).or_default();
+                *tries += 1;
+                if *tries > 1 && !std::mem::take(&mut self.threads[self.cur].timed_out) {
+                    let deadline = self.clock.get() + 100_000_000;
+                    return self.block(Block::Poll { waits: Vec::new(), deadline: Some(deadline) });
+                }
+                Flow::Ret(-104) // ECONNRESET
+            }
             nr::SOCKETPAIR => r((|| {
                 if a[0] != 1 {
                     return Err(EAFNOSUPPORT);
@@ -2034,7 +2531,11 @@ impl Process {
                     return self.vfs.fd(fd).map(|_| 0); // netlink: nothing to name
                 }
                 let name = self.read_sockaddr(a[1], a[2])?;
-                self.vfs.bind(fd, &name).map(|_| 0)
+                self.vfs.bind(fd, &name)?;
+                if self.passcred_unbound.remove(&(self.pid, fd)) {
+                    self.passcred.insert(name);
+                }
+                Ok(0)
             })()),
             nr::LISTEN => r((|| {
                 let reg = self.vfs.sockets.clone();
@@ -2090,7 +2591,24 @@ impl Process {
                     let total: u64 = iov.iter().map(|v| v.1).sum();
                     match self.recv(fd, total, a[2]) {
                         Ok((data, fds)) => r(self.scatter(&iov, &data).and_then(|_| {
-                            let (ctl_len, ctrunc) = self.put_rights(a[1], ctl.len(), fds, a[2] & 0x4000_0000 != 0)?; // MSG_CMSG_CLOEXEC
+                            let had_fds = !fds.is_empty();
+                            let (mut ctl_len, ctrunc) = self.put_rights(a[1], ctl.len(), fds, a[2] & 0x4000_0000 != 0)?; // MSG_CMSG_CLOEXEC
+                            // SCM_CREDENTIALS for a reader with room for them
+                            // (lmkd drops messages without). The sender isn't
+                            // tracked: report the system user.
+                            let passcred = self.vfs.sock(fd).ok().and_then(|s| s.name()).is_some_and(|n| self.passcred.contains(&n));
+                            if !had_fds && ctl.len() >= 32 && passcred {
+                                let mut c = 28u64.to_le_bytes().to_vec(); // CMSG_LEN(12)
+                                c.extend(1u32.to_le_bytes()); // SOL_SOCKET
+                                c.extend(2u32.to_le_bytes()); // SCM_CREDENTIALS
+                                c.extend(0u32.to_le_bytes()); // pid
+                                c.extend(1000u32.to_le_bytes()); // uid
+                                c.extend(1000u32.to_le_bytes()); // gid
+                                c.extend([0; 4]);
+                                let at = u64::from_le_bytes(self.read_bytes(a[1] + 32, 8)?.try_into().unwrap());
+                                self.write_bytes(at, &c)?;
+                                ctl_len = 32;
+                            }
                             // No name (connected sockets).
                             self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?;
                             self.write_bytes(a[1] + 40, &(ctl_len as u64).to_le_bytes())?;
@@ -2103,10 +2621,26 @@ impl Process {
                 Err(e) => Flow::Ret(-e),
             },
             nr::SHUTDOWN => r(self.vfs.sock(fd).and_then(|s| s.shutdown(a[1])).map(|_| 0)),
-            nr::SETSOCKOPT => r(self.vfs.sock(fd).map(|_| 0)),
+            nr::SETSOCKOPT => r((|| {
+                let name = self.vfs.sock(fd)?.name();
+                if (a[1], a[2]) == (1, 16) {
+                    // SO_PASSCRED
+                    let on = a[4] >= 4 && self.read_u32(a[3])? != 0;
+                    match (name, on) {
+                        (Some(n), true) => _ = self.passcred.insert(n),
+                        (Some(n), false) => _ = self.passcred.remove(&n),
+                        (None, true) => _ = self.passcred_unbound.insert((self.pid, fd)),
+                        (None, false) => _ = self.passcred_unbound.remove(&(self.pid, fd)),
+                    }
+                }
+                Ok(0)
+            })()),
             nr::GETSOCKOPT => r(self.getsockopt(fd, a)),
             nr::PSELECT6 => self.pselect6(a),
             nr::EXECVE => self.execve(a),
+            // rt_sigqueueinfo(pid, sig, info): a signal to a process, with
+            // data (debuggerd asks for a backtrace this way).
+            nr::RT_SIGQUEUEINFO => self.signal(a[0], None, a[1] as usize),
             nr::KILL => {
                 let (pid, sig) = (a[0] as i32 as i64, a[1] as usize);
                 // 0 / negative = process group: every process is its own group here.
@@ -2121,6 +2655,9 @@ impl Process {
                 } else {
                     self.procs.iter().find(|p| p.threads.iter().any(|t| t.tid == tid)).map(|p| p.pid)
                 };
+                // tgkill names the thread group too: a tid of another process
+                // is "no such thread" (a forked child must not reach its parent).
+                let owner = owner.filter(|&pid| n == nr::TKILL || pid == a[0]);
                 if self.trace && sig == 6 && tid == self.tid() {
                     self.backtrace("abort");
                 }
@@ -2158,7 +2695,8 @@ impl Process {
             }
             nr::UNAME => {
                 let mut buf = vec![0u8; 65 * 6];
-                for (i, f) in ["Linux", "hyperfluid", "6.6.0-hyperfluid", "#1 SMP", "aarch64", ""].iter().enumerate() {
+                let machine = if self.x64() { "x86_64" } else { "aarch64" };
+                for (i, f) in ["Linux", "hyperfluid", "6.6.0-hyperfluid", "#1 SMP", machine, ""].iter().enumerate() {
                     buf[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
                 }
                 r(self.write_bytes(a[0], &buf).map(|_| 0))
@@ -2231,6 +2769,12 @@ impl Process {
             // boot image at the address it was compiled for).
             self.take_fixed(addr, len);
             addr
+        } else if flags & 0x40 != 0 && self.x64() {
+            // MAP_32BIT (x86-64): the second gigabyte, as on Linux. ART puts
+            // its heap there, for 32-bit object references.
+            let at = self.m.mem.find_free(0x4000_0000, 0x8000_0000, len).ok_or(ENOMEM)?;
+            self.take_fixed(at, len);
+            at
         } else {
             self.alloc_mmap(len).ok_or(ENOMEM)?
         };
@@ -2444,7 +2988,7 @@ impl Process {
             Err(e) => return Flow::Ret(-e),
         };
         let (ctx, me, tid) = (b.ctx.clone(), b.proc, self.tid());
-        ctx.set_pid(me, self.pid);
+        ctx.set_pid(me, self.pid, self.cred.uid[1]);
         let r = |res: Result<(), i64>| Flow::Ret(res.map_or_else(|e| -e, |_| 0));
         match cmd {
             BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
@@ -2494,7 +3038,8 @@ impl Process {
                 out.extend(crate::binder::br::NOOP.to_le_bytes());
             }
             let empty = out.len();
-            while let Some(item) = ctx.read(me, tid, (r_size - r_done) as usize - out.len()) {
+            let mut proc_ok = true;
+            while let Some(item) = ctx.read_in(me, tid, (r_size - r_done) as usize - out.len(), &mut proc_ok) {
                 if let Some((addr, mut bytes, fds)) = item.mem {
                     for (pos, f) in fds {
                         let n = self.vfs.adopt(f, true)? as u32; // received descriptors are close-on-exec
@@ -2543,13 +3088,13 @@ impl Process {
     }
 
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
-        if g == ODM_BUILD_PROP && self.vfs.root.is_some() {
-            // The image's own ODM properties (if any), then HyperFluid's.
+        if let Some(extra) = extended_file(g).filter(|_| self.vfs.root.is_some()) {
+            // The image's own file (if any), then HyperFluid's lines.
             let mut b = self.vfs.read_file(g).unwrap_or_default();
             if !b.is_empty() && !b.ends_with(b"\n") {
                 b.push(b'\n');
             }
-            b.extend_from_slice(ODM_PROPS.as_bytes());
+            b.extend_from_slice(extra.as_bytes());
             return Some(b);
         }
         if let Some(f) = g.strip_prefix(SELINUXFS).and_then(|f| f.strip_prefix('/')) {
@@ -2570,6 +3115,57 @@ impl Process {
         if g == "/proc/cgroups" {
             return Some(crate::cgroup::PROC_CGROUPS.as_bytes().to_vec());
         }
+        if g == "/proc/meminfo" {
+            // The RAM the guest is told about, mostly free (as `sysinfo`).
+            let total = self.ram / 1024;
+            let used = (self.m.mem.resident_pages() as u64 * PAGE / 1024).min(total / 2);
+            let free = total - used;
+            let rows = [
+                ("MemTotal", total),
+                ("MemFree", free),
+                ("MemAvailable", free),
+                ("Buffers", 0),
+                ("Cached", 0),
+                ("SwapCached", 0),
+                ("Active", used / 2),
+                ("Inactive", used / 2),
+                ("SwapTotal", 0),
+                ("SwapFree", 0),
+                ("Dirty", 0),
+                ("AnonPages", used),
+                ("Mapped", 0),
+                ("Shmem", 0),
+                ("KReclaimable", 0),
+                ("Slab", 0),
+                ("SReclaimable", 0),
+                ("SUnreclaim", 0),
+                ("KernelStack", 0),
+                ("PageTables", 0),
+                ("CommitLimit", total),
+                ("Committed_AS", used),
+                ("VmallocTotal", 34359738367),
+                ("VmallocUsed", 0),
+            ];
+            return Some(rows.iter().map(|(k, v)| format!("{:<16}{v:>8} kB\n", format!("{k}:"))).collect::<String>().into_bytes());
+        }
+        if g == "/proc/cpuinfo" {
+            let cpus = 1;
+            let mut s = String::new();
+            for i in 0..cpus {
+                if self.x64() {
+                    s += &format!(
+                        "processor\t: {i}\nvendor_id\t: HyperFluid\ncpu family\t: 6\nmodel name\t: HyperFluid virtual CPU\n\
+                         flags\t\t: fpu tsc cx8 cmov pat clflush mmx fxsr sse sse2 ht syscall nx lm pni ssse3 cx16 sse4_1 sse4_2 popcnt\n\n"
+                    );
+                } else {
+                    s += &format!(
+                        "processor\t: {i}\nBogoMIPS\t: 100.00\nFeatures\t: fp asimd pmull crc32 cpuid\n\
+                         CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\nCPU revision\t: 0\n\n"
+                    );
+                }
+            }
+            return Some(s.into_bytes());
+        }
         if g == "/proc/mounts" {
             return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
         }
@@ -2584,7 +3180,18 @@ impl Process {
             return Some(b"u:r:su:s0\0".to_vec());
         }
         if !me {
-            return None;
+            // Another process: what `ps` and ActivityManager read about it
+            // (AM checks a provider's process is alive by its stat state).
+            let pid = who.parse::<u64>().ok()?;
+            let p = self.procs.iter().find(|p| p.pid == pid)?;
+            let live = p.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).count();
+            let info = ProcInfo { pid, ppid: p.ppid, exe: &p.exe, threads: live, retired: p.m.retired, cred: &p.cred, zombie: p.ended.is_some() };
+            return match what {
+                "stat" => Some(info.stat()),
+                "status" => Some(info.status()),
+                "cmdline" => Some(format!("{}\0", p.exe).into_bytes()),
+                _ => None,
+            };
         }
         match what {
             "maps" => {
@@ -2607,23 +3214,9 @@ impl Process {
                 Some(s.into_bytes())
             }
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
-            "stat" => {
-                // pid (comm) state ppid ... with startstack (field 28) in the
-                // main thread's stack, where bionic looks for it.
-                let comm: String = self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect();
-                let ticks = self.m.retired * NS_PER_INSN / 10_000_000;
-                let mut f = vec!["0".to_string(); 52];
-                f[0] = self.pid.to_string();
-                f[1] = format!("({comm})");
-                f[2] = "R".into();
-                f[3] = self.ppid.to_string();
-                f[4] = self.pid.to_string();
-                f[5] = self.pid.to_string();
-                f[13] = ticks.to_string();
-                f[17] = "20".into();
-                f[19] = self.live_threads().to_string();
-                f[27] = (ADDR_TOP - PAGE).to_string();
-                Some((f.join(" ") + "\n").into_bytes())
+            "stat" | "status" => {
+                let info = ProcInfo { pid: self.pid, ppid: self.ppid, exe: &self.exe, threads: self.live_threads(), retired: self.m.retired, cred: &self.cred, zombie: false };
+                Some(if what == "stat" { info.stat() } else { info.status() })
             }
             "mounts" => self.proc_file("/proc/mounts"),
             w if w.starts_with("ns/") => Some(Vec::new()),
@@ -2641,14 +3234,25 @@ impl Process {
         }
     }
 
+    /// Whether `path` is under a tmpfs this process mounted.
+    fn in_own_tmpfs(&self, path: &str) -> bool {
+        self.tmpfs_over.get(&self.pid).is_some_and(|v| v.iter().any(|d| path.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/'))))
+    }
+
     /// Print the current thread's call stack (frame-pointer walk) as
     /// `file+offset` lines: `--strace` diagnostics for aborts and faults.
     fn backtrace(&self, why: &str) {
         let c = &self.m.cpu;
         eprintln!("[strace {}] {why} backtrace:", self.tid());
         eprintln!("    #00 pc {}", self.m.mem.symbolize(c.pc));
-        eprintln!("    #01 lr {}", self.m.mem.symbolize(c.x[30]));
-        let mut fp = c.x[29];
+        // Frame records are (previous frame, return address) on both:
+        // x29 and the link register on arm64, rbp on x86-64.
+        let mut fp = if self.x64() {
+            c.x[5]
+        } else {
+            eprintln!("    #01 lr {}", self.m.mem.symbolize(c.x[30]));
+            c.x[29]
+        };
         for i in 2..32 {
             let (Ok(next), Ok(ret)) = (self.m.mem.read(fp, 3), self.m.mem.read(fp + 8, 3)) else { break };
             if ret == 0 {
@@ -2926,7 +3530,15 @@ impl Process {
         }
         let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
         let mask = self.cur_mask();
-        self.threads.push(Thread::new(tid, cpu, clear_tid, mask));
+        let mut th = Thread::new(tid, cpu, clear_tid, mask);
+        const CLONE_FILES: u64 = 0x400;
+        if a[0] & CLONE_FILES == 0 {
+            th.fds = Some(match self.vfs.copy_fds() {
+                Ok(t) => t,
+                Err(e) => return Flow::Ret(-e),
+            });
+        }
+        self.threads.push(th);
         Flow::Ret(tid as i64)
     }
 
@@ -3055,6 +3667,7 @@ impl Process {
             sigpend: 0,
             alarm: None,
             ended: None,
+            cred: self.cred.clone(),
         });
         Flow::Ret(pid as i64)
     }
@@ -3103,16 +3716,19 @@ impl Process {
     }
 
     fn ppoll(&mut self, a: [u64; 6]) -> Flow {
+        match self.read_timespec(a[2]) {
+            Ok(t) => self.ppoll_ns(a, t),
+            Err(e) => Flow::Ret(-e),
+        }
+    }
+
+    fn ppoll_ns(&mut self, a: [u64; 6], timeout: Option<u64>) -> Flow {
         let (ptr, n) = (a[0], a[1]);
         if n > 1024 {
             return Flow::Ret(-EINVAL);
         }
         let mut fds = match self.read_bytes(ptr, n * 8) {
             Ok(b) => b,
-            Err(e) => return Flow::Ret(-e),
-        };
-        let timeout = match self.read_timespec(a[2]) {
-            Ok(t) => t,
             Err(e) => return Flow::Ret(-e),
         };
         let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
@@ -3138,6 +3754,13 @@ impl Process {
     }
 
     fn pselect6(&mut self, a: [u64; 6]) -> Flow {
+        match self.read_timespec(a[4]) {
+            Ok(t) => self.pselect_ns(a, t),
+            Err(e) => Flow::Ret(-e),
+        }
+    }
+
+    fn pselect_ns(&mut self, a: [u64; 6], timeout: Option<u64>) -> Flow {
         use crate::vfs::{POLLERR, POLLHUP, POLLIN, POLLOUT};
         let n = a[0] as usize;
         if n > 1024 {
@@ -3153,10 +3776,6 @@ impl Process {
         };
         let sets = (read_set(self, a[1]), read_set(self, a[2]), read_set(self, a[3]));
         let (Ok(rd), Ok(wr), Ok(ex)) = sets else { return Flow::Ret(-EFAULT) };
-        let timeout = match self.read_timespec(a[4]) {
-            Ok(t) => t,
-            Err(e) => return Flow::Ret(-e),
-        };
         let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
         let (mut rd_out, mut wr_out) = (vec![0u64; words], vec![0u64; words]);
         let (mut ready, mut waits) = (0, Vec::new());
@@ -3222,8 +3841,10 @@ impl Process {
         let (events, data) = if op == 2 {
             (0, 0)
         } else {
-            let b = self.read_bytes(a[3], 16)?; // struct epoll_event: u32 events, (pad), u64 data
-            (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+            // struct epoll_event: u32 events, then u64 data (packed on x86-64)
+            let d = if self.x64() { 4 } else { 8 };
+            let b = self.read_bytes(a[3], d as u64 + 8)?;
+            (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[d..d + 8].try_into().unwrap()))
         };
         let r = ep.borrow_mut().ctl(op, fd, ready, events, data);
         r.map(|_| 0)
@@ -3242,10 +3863,13 @@ impl Process {
         let got = ep.borrow_mut().collect(max as usize, |fd, r| vfs.ready_of(fd).is_ok_and(|x| x.same(r)));
         let timed_out = std::mem::take(&mut self.threads[self.cur].timed_out);
         if !got.is_empty() {
+            let x64 = self.x64();
             let mut b = Vec::with_capacity(got.len() * 16);
             for (ev, data) in &got {
                 b.extend(ev.to_le_bytes());
-                b.extend([0; 4]);
+                if !x64 {
+                    b.extend([0; 4]);
+                }
                 b.extend(data.to_le_bytes());
             }
             return match self.write_bytes(evp, &b) {

@@ -137,23 +137,30 @@ fn put(b: &mut [u8], at: usize, v: &[u8]) {
 /// Push a signal frame below `top` and point the CPU at `act.handler`.
 /// `mask` is the signal mask to restore on return. Fails with the faulting
 /// address if the stack is not writable.
-pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &SigAct, mask: u64, alt: AltStack) -> Result<(), u64> {
-    let frame = (top - FRAME as u64 - 16) & !15;
-    let mut b = vec![0u8; FRAME + 16];
-    let cpu = &m.cpu;
-
-    // siginfo
-    put(&mut b, 0, &(sig as i32).to_le_bytes());
+/// `siginfo_t` (128 bytes, the same on arm64 and x86-64) at `b[at..]`.
+fn put_siginfo(b: &mut [u8], at: usize, sig: usize, origin: Origin) {
+    put(b, at, &(sig as i32).to_le_bytes());
     let (code, field) = match origin {
         Origin::User { pid, tkill } => (if tkill { -6 } else { 0 }, pid),
         Origin::Fault { addr, code } => (code, addr),
         Origin::Kernel => (0x80, 0),
     };
-    put(&mut b, 8, &code.to_le_bytes());
+    put(b, at + 8, &code.to_le_bytes());
     match origin {
-        Origin::User { .. } => put(&mut b, 16, &(field as u32).to_le_bytes()), // si_pid (si_uid = 0)
-        _ => put(&mut b, 16, &field.to_le_bytes()),                         // si_addr
+        Origin::User { .. } => put(b, at + 16, &(field as u32).to_le_bytes()), // si_pid (si_uid = 0)
+        _ => put(b, at + 16, &field.to_le_bytes()),                         // si_addr
     }
+}
+
+pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &SigAct, mask: u64, alt: AltStack) -> Result<(), u64> {
+    if m.cpu.arch == crate::machine::Arch::X64 {
+        return x64::push_frame(m, top, sig, origin, act, mask, alt);
+    }
+    let frame = (top - FRAME as u64 - 16) & !15;
+    let mut b = vec![0u8; FRAME + 16];
+    let cpu = &m.cpu;
+
+    put_siginfo(&mut b, 0, sig, origin);
 
     // ucontext: uc_flags, uc_link = 0; uc_stack; uc_sigmask
     let st = AltStack { flags: if alt.size == 0 { SS_DISABLE } else if alt.contains(cpu.sp()) { SS_ONSTACK } else { 0 }, ..alt };
@@ -200,6 +207,9 @@ pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &S
 /// `rt_sigreturn`: restore the registers saved in the frame at sp. Returns
 /// the signal mask to reinstate.
 pub fn pop_frame(m: &mut Machine) -> Result<u64, u64> {
+    if m.cpu.arch == crate::machine::Arch::X64 {
+        return x64::pop_frame(m);
+    }
     let frame = m.cpu.sp();
     let b = m.mem.read_bytes(frame, FRAME)?;
     let w = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
@@ -261,5 +271,93 @@ mod tests {
         assert_eq!(m.cpu.x, saved.x);
         assert_eq!((m.cpu.pc, m.cpu.n, m.cpu.z, m.cpu.c, m.cpu.v), (saved.pc, true, false, true, false));
         assert_eq!((m.cpu.vr, m.cpu.fpcr, m.cpu.fpsr), (saved.vr, saved.fpcr, saved.fpsr));
+    }
+}
+
+/// The x86-64 signal frame (`struct rt_sigframe`): the return address,
+/// `ucontext`, `siginfo`, then the FXSAVE area.
+mod x64 {
+    use super::*;
+
+    const UC: usize = 8;
+    /// `uc_mcontext` (`struct sigcontext`): r8..r15, rdi, rsi, rbp, rbx,
+    /// rdx, rax, rcx, rsp, rip, eflags, cs/gs/fs/ss, err, trapno, oldmask,
+    /// cr2, fpstate, reserved.
+    const MCTX: usize = UC + 40;
+    const SIGMASK: usize = MCTX + 256;
+    const INFO: usize = UC + 304;
+    const FP: usize = INFO + 128 + 16; // frames start 8 below a 64-byte boundary: this is on one
+    const SIZE: usize = FP + 512;
+    /// `Cpu::x` index for each sigcontext register, in sigcontext order.
+    const ORDER: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
+
+    pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &SigAct, mask: u64, alt: AltStack) -> Result<(), u64> {
+        // Skip the red zone, then align as on function entry (sp + 8 is a
+        // multiple of 16); FP lands on a 64-byte boundary.
+        let top = if alt.contains(top.wrapping_sub(1)) && top == alt.sp + alt.size { top } else { top - 128 };
+        let frame = ((top - SIZE as u64) & !63) - 8;
+        let mut b = vec![0u8; SIZE];
+        let cpu = &m.cpu;
+        put(&mut b, 0, &act.restorer.to_le_bytes());
+        let st = AltStack { flags: if alt.size == 0 { SS_DISABLE } else if alt.contains(cpu.sp()) { SS_ONSTACK } else { 0 }, ..alt };
+        put(&mut b, UC + 16, &st.to_bytes());
+        for (k, &r) in ORDER.iter().enumerate() {
+            put(&mut b, MCTX + k * 8, &cpu.x[r].to_le_bytes());
+        }
+        put(&mut b, MCTX + 128, &cpu.pc.to_le_bytes());
+        put(&mut b, MCTX + 136, &(cpu.x[16] | 0x202).to_le_bytes());
+        put(&mut b, MCTX + 144, &[0x33, 0, 0, 0, 0, 0, 0x2b, 0]); // cs, gs, fs, ss
+        if let Origin::Fault { addr, .. } = origin {
+            let trapno: u64 = if sig == SIGSEGV || sig == SIGBUS { 14 } else { 6 };
+            put(&mut b, MCTX + 160, &trapno.to_le_bytes());
+            put(&mut b, MCTX + 176, &addr.to_le_bytes()); // cr2
+        }
+        put(&mut b, MCTX + 168, &mask.to_le_bytes()); // oldmask
+        put(&mut b, MCTX + 184, &(frame + FP as u64).to_le_bytes()); // fpstate
+        put(&mut b, SIGMASK, &mask.to_le_bytes());
+        put_siginfo(&mut b, INFO, sig, origin);
+        // FXSAVE: fcw, mxcsr, mxcsr_mask, xmm0..15.
+        put(&mut b, FP, &0x37fu16.to_le_bytes());
+        let mxcsr = if cpu.fpcr == 0 { 0x1f80 } else { cpu.fpcr as u32 };
+        put(&mut b, FP + 24, &mxcsr.to_le_bytes());
+        put(&mut b, FP + 28, &0xffffu32.to_le_bytes());
+        for i in 0..16 {
+            put(&mut b, FP + 160 + i * 16, &cpu.vr[i].to_le_bytes());
+        }
+        m.load(frame, &b)?;
+        let cpu = &mut m.cpu;
+        cpu.x[7] = sig as u64;
+        cpu.x[6] = frame + INFO as u64;
+        cpu.x[2] = frame + UC as u64;
+        cpu.x[0] = 0;
+        cpu.set_sp(frame);
+        cpu.x[16] &= !(1 << 10 | 1 << 8); // DF and TF clear
+        cpu.pc = act.handler;
+        Ok(())
+    }
+
+    /// `rt_sigreturn`: the handler's `ret` popped the return address, so
+    /// the frame starts 8 bytes below the stack pointer.
+    pub fn pop_frame(m: &mut Machine) -> Result<u64, u64> {
+        let frame = m.cpu.sp() - 8;
+        let b = m.mem.read_bytes(frame, SIZE)?;
+        let w = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let fp = w(MCTX + 184);
+        let cpu = &mut m.cpu;
+        for (k, &r) in ORDER.iter().enumerate() {
+            cpu.x[r] = w(MCTX + k * 8);
+        }
+        cpu.pc = w(MCTX + 128);
+        // Only the status flags and DF come back from the frame.
+        cpu.x[16] = cpu.x[16] & !0xdd5 | w(MCTX + 136) & 0xdd5;
+        if fp != 0 {
+            let f = m.mem.read_bytes(fp, 512)?;
+            let cpu = &mut m.cpu;
+            cpu.fpcr = u32::from_le_bytes(f[24..28].try_into().unwrap()) as u64;
+            for i in 0..16 {
+                cpu.vr[i] = u128::from_le_bytes(f[160 + i * 16..176 + i * 16].try_into().unwrap());
+            }
+        }
+        Ok(w(SIGMASK) & !UNBLOCKABLE)
     }
 }

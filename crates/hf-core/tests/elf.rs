@@ -17,9 +17,9 @@ fn selftest_elf_passes_all_checks() {
 }
 
 #[test]
-fn rejects_non_aarch64_and_dynamic_binaries() {
-    let mut x86 = SELFTEST.to_vec();
-    x86[18] = 62; // EM_X86_64
-    assert!(Process::from_elf(&x86, &[], &[], DEFAULT_RAM, None).err().unwrap().contains("AArch64"));
+fn rejects_other_architectures_and_non_elf_files() {
+    let mut riscv = SELFTEST.to_vec();
+    riscv[18] = 243; // EM_RISCV
+    assert!(Process::from_elf(&riscv, &[], &[], DEFAULT_RAM, None).err().unwrap().contains("AArch64 or x86-64"));
     assert!(Process::from_elf(b"not an elf", &[], &[], DEFAULT_RAM, None).is_err());
 }

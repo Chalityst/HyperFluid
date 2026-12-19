@@ -127,6 +127,8 @@ impl Source {
 pub struct Inode {
     pub ino: u32,
     pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u64,
     flags: u32,
     block: [u8; 60],
@@ -189,6 +191,8 @@ impl Ext4 {
         Ok(Inode {
             ino,
             mode: le16(&b, 0),
+            uid: le16(&b, 2) as u32 | (le16(&b, 120) as u32) << 16,
+            gid: le16(&b, 24) as u32 | (le16(&b, 122) as u32) << 16,
             size: le32(&b, 4) as u64 | (le32(&b, 108) as u64) << 32,
             flags: le32(&b, 32),
             block: b[40..100].try_into().unwrap(),
@@ -494,6 +498,17 @@ pub fn extract(fs: &mut Ext4, from: &str, to: &std::path::Path) -> io::Result<(u
     let mut fallback = String::new();
     let root = fs.lookup(from)?;
     std::fs::create_dir_all(to)?;
+    // Owners and permissions the host can't keep, where they differ from
+    // what HyperFluid reports by default (root, 0755): see `vfs::META_TABLE`.
+    let mut meta = String::new();
+    let mut note = |g: &str, n: &Inode| {
+        let perm = n.mode as u32 & 0o7777;
+        if n.uid != 0 || n.gid != 0 || perm != 0o755 {
+            let g = if g.is_empty() { "/" } else { g };
+            meta.push_str(&format!("{g} {} {} {perm:o}\n", n.uid, n.gid));
+        }
+    };
+    note("", &root);
     let mut stack = vec![(root, to.to_path_buf(), String::new())];
     while let Some((dir, host, gpath)) = stack.pop() {
         counts.1 += 1;
@@ -504,6 +519,9 @@ pub fn extract(fs: &mut Ext4, from: &str, to: &std::path::Path) -> io::Result<(u
             let node = fs.inode(ino)?;
             let path = host.join(&name);
             let g = format!("{gpath}/{name}");
+            if node.kind() != S_IFLNK {
+                note(&g, &node);
+            }
             match node.kind() {
                 S_IFDIR => {
                     std::fs::create_dir_all(&path)?;
@@ -527,6 +545,9 @@ pub fn extract(fs: &mut Ext4, from: &str, to: &std::path::Path) -> io::Result<(u
     }
     if !fallback.is_empty() {
         std::fs::write(to.join(".symlinks"), fallback)?;
+    }
+    if !meta.is_empty() {
+        std::fs::write(to.join(crate::vfs::META_TABLE), meta)?;
     }
     Ok(counts)
 }

@@ -7,6 +7,7 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
@@ -58,6 +59,7 @@ struct Parsed {
     phoff: u64,
     phent: u64,
     segs: Vec<Seg>,
+    arch: crate::machine::Arch,
 }
 
 fn parse(data: &[u8]) -> Result<Parsed, String> {
@@ -67,9 +69,11 @@ fn parse(data: &[u8]) -> Result<Parsed, String> {
     if data.get(4) != Some(&2) || data.get(5) != Some(&1) {
         return Err("not a 64-bit little-endian ELF".into());
     }
-    if u16_at(data, 18)? != EM_AARCH64 {
-        return Err("not an AArch64 ELF".into());
-    }
+    let arch = match u16_at(data, 18)? {
+        EM_AARCH64 => crate::machine::Arch::Arm64,
+        EM_X86_64 => crate::machine::Arch::X64,
+        _ => return Err("not an AArch64 or x86-64 ELF".into()),
+    };
     let dynamic = match u16_at(data, 16)? {
         ET_EXEC => false,
         ET_DYN => true,
@@ -94,7 +98,7 @@ fn parse(data: &[u8]) -> Result<Parsed, String> {
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(Parsed { dynamic, entry: u64_at(data, 24)?, phoff, phent, segs })
+    Ok(Parsed { dynamic, entry: u64_at(data, 24)?, phoff, phent, segs, arch })
 }
 
 /// Lowest and highest (exclusive) virtual address of the `PT_LOAD` segments,
@@ -117,6 +121,7 @@ pub fn load(m: &mut Machine, data: &[u8]) -> Result<LoadedElf, String> {
 /// `dyn_bias`; `ET_EXEC` images load at their own addresses.
 pub fn load_at(m: &mut Machine, data: &[u8], dyn_bias: u64) -> Result<LoadedElf, String> {
     let p = parse(data)?;
+    m.cpu.arch = p.arch;
     let bias = if p.dynamic { dyn_bias } else { 0 };
     // Pages and their permissions (segments may share a page: union them).
     let mut pages: std::collections::BTreeMap<u64, u8> = Default::default();

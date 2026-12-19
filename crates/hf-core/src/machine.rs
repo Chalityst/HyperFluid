@@ -4,9 +4,21 @@ use crate::bits::wr;
 use crate::decode::{decode, sysreg, AtomicOp, BfmKind, Extend, Index, LdKind, LogicOp, MovKind, Op, Shift};
 use crate::memory::Memory;
 
-/// Architectural state of one AArch64 core (EL0 view).
+/// The instruction set a machine runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arch {
+    #[default]
+    Arm64,
+    /// x86-64, on the hypervisor (see [`crate::hv`] for the register layout).
+    X64,
+}
+
+/// Architectural state of one AArch64 core (EL0 view), or of an x86-64
+/// core as [`crate::hv`] lays it out.
 #[derive(Clone, Debug, Default)]
 pub struct Cpu {
+    /// Which layout this is.
+    pub arch: Arch,
     /// X0..X30, with index 31 holding SP.
     pub x: [u64; 32],
     pub pc: u64,
@@ -25,11 +37,29 @@ pub struct Cpu {
 }
 
 impl Cpu {
+    /// Length of the system call instruction (`svc` or `syscall`), to
+    /// step back over it when a call restarts.
+    pub fn syscall_len(&self) -> u64 {
+        if self.arch == Arch::X64 {
+            2
+        } else {
+            4
+        }
+    }
+
+    fn sp_index(&self) -> usize {
+        if self.arch == Arch::X64 {
+            crate::hv::RSP
+        } else {
+            31
+        }
+    }
     pub fn sp(&self) -> u64 {
-        self.x[31]
+        self.x[self.sp_index()]
     }
     pub fn set_sp(&mut self, v: u64) {
-        self.x[31] = v;
+        let i = self.sp_index();
+        self.x[i] = v;
     }
 }
 
@@ -293,6 +323,9 @@ impl Machine {
 
     /// Run until an exit event, a fault, or `budget` instructions have retired.
     pub fn run(&mut self, budget: u64) -> Result<Exit, Fault> {
+        if self.cpu.arch == Arch::X64 {
+            return crate::hv::run(self, budget);
+        }
         if self.jit {
             return self.run_jit(budget);
         }

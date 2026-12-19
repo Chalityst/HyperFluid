@@ -17,6 +17,9 @@
 //!   the return value. renderControl (`rc*`, opcodes 10000+) manages the
 //!   host-side objects: EGL configs, contexts, surfaces, color buffers
 //!   (whose pixels live here), syncs, and the posted frame.
+//! - `qemud:<name>`: the emulator's control channels, as messages framed
+//!   by a 4-hex-digit length. `sensors` reports no sensors (the sensors
+//!   HAL starts empty instead of aborting).
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -115,6 +118,8 @@ enum Service {
     Refcount,
     /// `opengles`: has the client-flags word arrived?
     Gles { flags: bool },
+    /// `qemud:sensors`.
+    Sensors,
 }
 
 pub type ConnRef = Rc<RefCell<Conn>>;
@@ -133,6 +138,7 @@ impl Conn {
                 Some("opengles") => Service::Gles { flags: false },
                 Some("GLProcessPipe") => Service::ProcessPipe,
                 Some("refcount") => Service::Refcount,
+                Some("qemud:sensors") => Service::Sensors,
                 _ => {
                     if std::env::var_os("HF_GPU").is_some() {
                         eprintln!("[gpu] no pipe service {name:?}");
@@ -163,10 +169,26 @@ impl Conn {
         !self.output.is_empty()
     }
 
+    /// Bytes waiting to be read: changes whenever readiness may have.
+    pub fn replied(&self) -> u64 {
+        self.output.len() as u64
+    }
+
     fn serve(&mut self) {
         match self.service {
             Service::Unconnected => {}
             Service::Refcount => self.input.clear(),
+            Service::Sensors => {
+                while let Some(msg) = qemud_message(&mut self.input) {
+                    // list-sensors: the mask of sensors present. Commands
+                    // (set-delay, set:<sensor>:<on>, time:<ns>) need no answer.
+                    if msg == b"list-sensors" {
+                        let reply = b"0";
+                        self.output.extend(format!("{:04x}", reply.len()).bytes());
+                        self.output.extend(reply);
+                    }
+                }
+            }
             Service::ProcessPipe => {
                 while self.input.len() >= 4 {
                     self.input.drain(..4);
@@ -208,6 +230,18 @@ impl Conn {
             }
         }
     }
+}
+
+/// The next complete qemud message in `input` (a 4-hex-digit length,
+/// then the bytes), removed from it.
+fn qemud_message(input: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let len = usize::from_str_radix(std::str::from_utf8(input.get(..4)?).ok()?, 16).ok()?;
+    if input.len() < 4 + len {
+        return None;
+    }
+    let msg = input[4..4 + len].to_vec();
+    input.drain(..4 + len);
+    Some(msg)
 }
 
 /// `/dev/goldfish_address_space`: blocks of memory shared between the

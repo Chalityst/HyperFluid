@@ -133,6 +133,12 @@ type NodeId = usize;
 /// (binder process, thread id)
 type ThreadId = (u64, u64);
 
+/// `HF_BINDER_TID=<tid>`: trace one thread's binder commands and returns.
+fn trace_tid(tid: u64) -> bool {
+    thread_local!(static T: Option<u64> = std::env::var("HF_BINDER_TID").ok().and_then(|v| v.parse().ok()));
+    T.with(|t| *t == Some(tid))
+}
+
 struct Node {
     owner: u64,
     ptr: u64,
@@ -177,6 +183,7 @@ struct Txn {
     code: u32,
     flags: u32,
     sender_pid: u32,
+    sender_euid: u32,
     addr: u64,
     bytes: Vec<u8>,
     data_size: u64,
@@ -207,6 +214,8 @@ struct Alloc {
 #[derive(Default)]
 struct Proc {
     pid: u64,
+    /// The process's effective uid (reported as `sender_euid`).
+    euid: u32,
     buf: Option<(u64, u64)>,
     allocs: BTreeMap<u64, Alloc>,
     refs: BTreeMap<u32, Ref>,
@@ -319,10 +328,12 @@ impl Ctx {
         self.gen.get()
     }
 
-    /// Record the guest pid of a binder process (reported as `sender_pid`).
-    pub fn set_pid(&self, proc: u64, pid: u64) {
+    /// Record the guest pid and effective uid of a binder process
+    /// (reported as `sender_pid` and `sender_euid`).
+    pub fn set_pid(&self, proc: u64, pid: u64, euid: u32) {
         if let Some(p) = self.st().procs.get_mut(&proc) {
             p.pid = pid;
+            p.euid = euid;
         }
     }
 
@@ -379,6 +390,12 @@ impl Ctx {
             return Err(EINVAL);
         }
         let me = (proc, tid);
+        if trace_tid(tid) {
+            let flags = if arg.len() >= 24 { u32::from_le_bytes(arg[20..24].try_into().unwrap()) } else { 0 };
+            let code = if arg.len() >= 20 { u32::from_le_bytes(arg[16..20].try_into().unwrap()) } else { 0 };
+            let st: Vec<&str> = s.procs.get_mut(&proc).unwrap().thread(tid).stack.iter().map(|f| if matches!(f, Frame::Out) { "Out" } else { "In" }).collect();
+            eprintln!("[binder {tid}] write cmd {cmd:#x} code {code:#x} flags {flags:#x} stack {st:?}");
+        }
         let need = ((cmd >> 16) & 0x3fff) as usize;
         if arg.len() < need {
             return Err(EINVAL);
@@ -424,12 +441,24 @@ impl Ctx {
 
     /// The next return for `tid` that fits in `space` bytes.
     pub fn read(&self, proc: u64, tid: u64, space: usize) -> Option<Item> {
+        self.read_in(proc, tid, space, &mut true)
+    }
+
+    /// One item of a read. As in Linux, whether the thread may take the
+    /// process's work is decided once per read: `proc_ok` starts true and
+    /// turns false once the read has taken the thread's own work (else a
+    /// new call could follow a `BR_TRANSACTION_COMPLETE` that ends the
+    /// caller's wait, and be left unhandled in its buffer).
+    pub fn read_in(&self, proc: u64, tid: u64, space: usize, proc_ok: &mut bool) -> Option<Item> {
         let mut s = self.st();
         let p = s.procs.get_mut(&proc)?;
-        let proc_work = !p.todo.is_empty() && {
+        let proc_work = *proc_ok && !p.todo.is_empty() && {
             let t = p.thread(tid);
             t.todo.is_empty() && t.stack.is_empty() && t.looper
         };
+        if !proc_work {
+            *proc_ok = false;
+        }
         let queue = if proc_work { &mut p.todo } else { &mut p.thread(tid).todo };
         let size = match queue.front()? {
             Work::Txn(t) if t.secctx.is_some() => 4 + 72,
@@ -442,6 +471,10 @@ impl Ctx {
             return None;
         }
         let w = queue.pop_front().unwrap();
+        if trace_tid(tid) {
+            let what = match &w { Work::Txn(t) => format!("txn code {:#x} flags {:#x}", t.code, t.flags), Work::Reply(_) => "reply".into(), Work::Complete => "complete".into(), Work::DeadReply => "dead".into(), Work::FailedReply => "failed".into(), _ => "other".into() };
+            eprintln!("[binder {tid}] read {what} (proc_work {proc_work})");
+        }
         let mut head = Vec::with_capacity(size);
         let mut word = |v: u32| head.extend(v.to_le_bytes());
         let item = match w {
@@ -489,6 +522,7 @@ impl Ctx {
                 put32(&mut d, 16, t.code);
                 put32(&mut d, 20, t.flags);
                 put32(&mut d, 24, t.sender_pid);
+                put32(&mut d, 28, t.sender_euid);
                 put64(&mut d, 32, t.data_size);
                 put64(&mut d, 40, t.offsets_size);
                 put64(&mut d, 48, t.addr);
@@ -512,7 +546,13 @@ impl State {
     fn node_for(&mut self, owner: u64, ptr: u64, cookie: u64, flags: u32) -> NodeId {
         let p = self.procs.get_mut(&owner).unwrap();
         if let Some(&n) = p.nodes.get(&ptr) {
-            return n;
+            // The same object, unless its cookie changed: then the old
+            // object was freed and a new one reuses its address (the real
+            // driver would have freed the old node). The new object gets
+            // its own node, so reference commands carry its cookie.
+            if self.nodes[n].cookie == cookie {
+                return n;
+            }
         }
         let n = self.nodes.len();
         if std::env::var_os("HF_BINDER_DEBUG").is_some() {
@@ -646,6 +686,8 @@ impl State {
         if let Some(th) = self.procs.get_mut(&t.0).and_then(|p| p.threads.get_mut(&t.1)) {
             if matches!(th.stack.last(), Some(Frame::Out)) {
                 th.stack.pop();
+            } else {
+                eprintln!("[binder] dead reply to {:?}, which is not waiting", t);
             }
             th.todo.push_back(Work::DeadReply);
         }
@@ -709,7 +751,12 @@ impl State {
                     if let Some(th) = self.procs.get_mut(&to.0).and_then(|p| p.threads.get_mut(&to.1)) {
                         if matches!(th.stack.last(), Some(Frame::Out)) {
                             th.stack.pop();
+                        } else {
+                            let st: Vec<String> = th.stack.iter().map(|f| match f { Frame::Out => "Out".into(), Frame::In(x) => format!("In({},{})", x.0, x.1) }).collect();
+                            eprintln!("[binder] stray reply from {:?} to {:?}: its stack {:?}, todo {}", me, to, st, th.todo.len());
                         }
+                    } else {
+                        eprintln!("[binder] reply from {:?} to gone thread {:?}", me, to);
                     }
                     self.push_thread(to, Work::Reply(Box::new(t)));
                 } else {
@@ -787,6 +834,9 @@ impl State {
         let p = self.procs.get_mut(&to).unwrap();
         p.allocs.get_mut(&addr).unwrap().held = held;
         let sender_pid = if reply || flags & TF_ONE_WAY != 0 { 0 } else { self.procs[&me.0].pid as u32 };
+        // The sender's uid goes with every transaction and reply (services
+        // check Binder.getCallingUid()).
+        let sender_euid = self.procs[&me.0].euid;
         let (target_ptr, cookie) = node.map_or((0, 0), |n| (self.nodes[n].ptr, self.nodes[n].cookie));
         Ok(Txn {
             from: None,
@@ -795,6 +845,7 @@ impl State {
             code,
             flags,
             sender_pid,
+            sender_euid,
             addr,
             bytes,
             data_size,

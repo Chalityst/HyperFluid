@@ -51,12 +51,24 @@ const NO_PAGE: u64 = u64::MAX;
 /// What every untouched anonymous page reads as.
 static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
 
+thread_local! {
+    /// The same for guests run by a hypervisor: one zero frame, never written.
+    static ZERO_FRAME: u64 = crate::frames::alloc(true).1;
+}
+
+fn zero_frame() -> u64 {
+    ZERO_FRAME.with(|z| *z)
+}
+
 // ---------------------------------------------------------------- pages
 
 /// One 4 KiB page, shared by reference between mappings, processes
 /// (copy-on-write or `MAP_SHARED`) and shared memory objects.
 pub struct Page {
-    data: UnsafeCell<[u8; PAGE]>,
+    /// The page's bytes: a page-aligned frame (see [`crate::frames`]).
+    frame: *mut u8,
+    /// The frame's guest-physical address, for a hypervisor's page tables.
+    gpa: u64,
     /// Decoded instructions, allocated when code first runs from the page.
     code: UnsafeCell<Option<Box<[Op]>>>,
     /// Translated blocks starting in this page (see [`crate::jit`]),
@@ -66,17 +78,26 @@ pub struct Page {
 
 type PageRef = Rc<Page>;
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        crate::frames::free(self.frame, self.gpa);
+    }
+}
+
 impl Page {
     fn new() -> PageRef {
-        Rc::new(Page { data: UnsafeCell::new([0; PAGE]), code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
+        let (frame, gpa) = crate::frames::alloc(true);
+        Rc::new(Page { frame, gpa, code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
     }
 
     fn copy(&self) -> PageRef {
-        Rc::new(Page { data: UnsafeCell::new(unsafe { *self.data.get() }), code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
+        let (frame, gpa) = crate::frames::alloc(false);
+        unsafe { std::ptr::copy_nonoverlapping(self.frame, frame, PAGE) };
+        Rc::new(Page { frame, gpa, code: UnsafeCell::new(None), jit: UnsafeCell::new(None) })
     }
 
     fn bytes(&self) -> *mut u8 {
-        self.data.get() as *mut u8
+        self.frame
     }
 
     fn has_code(&self) -> bool {
@@ -323,6 +344,9 @@ pub struct Memory {
     base: u64,
     size: u64,
     space: RefCell<Space>,
+    /// x86-64 page tables for a hypervisor, when one runs this address
+    /// space (see [`crate::hv`]): kept in step with every change here.
+    pub(crate) gpt: RefCell<Option<crate::gpt::Gpt>>,
     pub(crate) rtlb: Box<[Cell<TlbEntry>; TLB]>,
     pub(crate) wtlb: Box<[Cell<TlbEntry>; TLB]>,
     ftlb: Box<[Cell<FetchEntry>; FTLB]>,
@@ -346,6 +370,7 @@ impl Memory {
             base,
             size: size as u64,
             space: RefCell::new(Space::default()),
+            gpt: RefCell::new(None),
             rtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
             wtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
             ftlb: Box::new(std::array::from_fn(|_| Cell::new(NO_FETCH))),
@@ -377,7 +402,19 @@ impl Memory {
         }
     }
 
+    /// Translations in `[addr, end)` changed: forget cached ones (the
+    /// software TLBs, and guest page table entries).
+    fn changed(&self, addr: u64, end: u64) {
+        self.flush();
+        if let Some(g) = self.gpt.borrow_mut().as_mut() {
+            g.clear(addr & TAG_MASK & !(PAGE as u64 - 1), (end & TAG_MASK).div_ceil(PAGE as u64) * PAGE as u64);
+        }
+    }
+
     fn flush_page(&self, vpn: u64) {
+        if let Some(g) = self.gpt.borrow_mut().as_mut() {
+            g.clear(vpn << PAGE_SHIFT, (vpn + 1) << PAGE_SHIFT);
+        }
         let i = vpn as usize % TLB;
         self.rtlb[i].set(EMPTY);
         self.wtlb[i].set(EMPTY);
@@ -449,7 +486,7 @@ impl Memory {
             s.ptes.remove(&p);
         }
         drop(s);
-        self.flush();
+        self.changed(addr, end);
     }
 
     /// Whether all of `[addr, addr + len)` is mapped.
@@ -457,6 +494,23 @@ impl Memory {
     pub fn is_free(&self, addr: u64, len: u64) -> bool {
         let (addr, end) = (addr & TAG_MASK, (addr & TAG_MASK).saturating_add(len));
         self.space.borrow().vmas.range(..end).next_back().is_none_or(|(_, v)| v.end <= addr)
+    }
+
+    /// The highest free, page-aligned `len` bytes within `[lo, hi)`.
+    pub fn find_free(&self, lo: u64, hi: u64, len: u64) -> Option<u64> {
+        let s = self.space.borrow();
+        let mut end = hi;
+        // Walk mappings downward from `hi`, looking at the gap above each.
+        for (&start, v) in s.vmas.range(..hi).rev() {
+            if v.end <= end && end - v.end >= len {
+                return Some(end - len).filter(|&a| a >= lo);
+            }
+            end = end.min(start);
+            if end < lo + len {
+                return None;
+            }
+        }
+        (end >= lo + len).then(|| end - len)
     }
 
     pub fn is_mapped(&self, addr: u64, len: u64) -> bool {
@@ -489,7 +543,7 @@ impl Memory {
             p.prot = prot;
         }
         drop(s);
-        self.flush();
+        self.changed(addr, end);
         true
     }
 
@@ -509,7 +563,8 @@ impl Memory {
             s.ptes.insert((to >> PAGE_SHIFT) + (p - (from >> PAGE_SHIFT)), pte);
         }
         drop(s);
-        self.flush();
+        self.changed(from, end);
+        self.changed(to, to + len);
     }
 
     /// `MADV_DONTNEED`: private pages read as zero again (shared ones keep
@@ -523,7 +578,7 @@ impl Memory {
             }
         }
         drop(s);
-        self.flush();
+        self.changed(addr, end);
     }
 
     /// The permissions at `addr`, if it is mapped.
@@ -547,6 +602,9 @@ impl Memory {
             c.ptes = s.ptes.clone();
         }
         self.flush();
+        if let Some(g) = self.gpt.borrow_mut().as_mut() {
+            g.protect_all();
+        }
         child
     }
 
@@ -623,6 +681,46 @@ impl Memory {
             Access::Exec => p.page.bytes(),
         };
         Some(ptr)
+    }
+
+    /// A guest page fault at `va` (for a hypervisor): fault the page in as
+    /// this access would, and enter it in the guest page tables. False if
+    /// the access is not allowed (the guest gets SIGSEGV).
+    pub(crate) fn guest_fault(&self, va: u64, write: bool, exec: bool) -> bool {
+        use crate::gpt::{Gpt, NX, P, U, W};
+        let vpn = (va & TAG_MASK) >> PAGE_SHIFT;
+        let access = if write {
+            Access::Write
+        } else if exec {
+            Access::Exec
+        } else {
+            Access::Read
+        };
+        if self.translate(vpn, access, false).is_none() {
+            return false;
+        }
+        let leaf = {
+            let s = self.space.borrow();
+            match s.ptes.get(&vpn) {
+                Some(p) => {
+                    let mut e = p.page.gpa | P | U;
+                    if p.prot & PROT_W != 0 && !p.cow {
+                        e |= W;
+                    }
+                    if p.prot & PROT_X == 0 {
+                        e |= NX;
+                    }
+                    e
+                }
+                // Untouched anonymous memory: the shared zero frame, read-only.
+                None => {
+                    let prot = s.find(vpn << PAGE_SHIFT).map_or(0, |(_, v)| v.prot);
+                    zero_frame() | P | U | if prot & PROT_X == 0 { NX } else { 0 }
+                }
+            }
+        };
+        self.gpt.borrow_mut().get_or_insert_with(Gpt::new).set(vpn << PAGE_SHIFT, leaf);
+        true
     }
 
     fn page(&self, vpn: u64) -> PageRef {

@@ -123,7 +123,7 @@ pub const PTE_U: u64 = 4;
 pub const PTE_NX: u64 = 1 << 63;
 
 #[cfg(windows)]
-pub use win::{available, Canceler, Vm};
+pub use win::{available, Canceler, Mapper, Vm};
 
 #[cfg(not(windows))]
 pub fn available() -> Result<(), String> {
@@ -235,6 +235,19 @@ mod win {
     // another thread; the handle is only used for that.
     unsafe impl Send for Canceler {}
 
+    /// Maps memory into a partition from a callback (new frame chunks).
+    #[derive(Clone, Copy)]
+    pub struct Mapper(usize);
+
+    impl Mapper {
+        /// # Safety
+        /// The host memory must stay allocated while the partition lives.
+        pub unsafe fn map(&self, host: *mut u8, gpa: u64, size: u64) -> Result<(), String> {
+            let a = api()?;
+            check("WHvMapGpaRange", unsafe { (a.map)(self.0 as Handle, host as *mut c_void, gpa, size, MAP_R | MAP_W | MAP_X) })
+        }
+    }
+
     impl Canceler {
         pub fn cancel(&self) {
             if let Ok(a) = api() {
@@ -269,6 +282,10 @@ mod win {
 
         pub fn canceler(&self) -> Canceler {
             Canceler(self.part as usize)
+        }
+
+        pub fn mapper(&self) -> Mapper {
+            Mapper(self.part as usize)
         }
 
         /// Map `size` bytes of host memory at `host` to guest-physical `gpa`.
