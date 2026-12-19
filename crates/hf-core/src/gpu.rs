@@ -30,8 +30,17 @@ pub const FPS: u32 = 60;
 
 const EGL_DONT_CARE: u32 = u32::MAX;
 
+/// The OpenGL ES extensions the guest's GL reports (what the host, ANGLE,
+/// supports and [`crate::gles`] translates), with the host features.
+const GL_EXTENSIONS: &str = "GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_EGL_image_external_essl3 \
+GL_OES_EGL_sync GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_OES_texture_npot \
+GL_OES_element_index_uint GL_OES_vertex_array_object GL_OES_standard_derivatives \
+GL_EXT_texture_format_BGRA8888 GL_EXT_read_format_bgra GL_EXT_texture_storage \
+GL_EXT_color_buffer_half_float GL_EXT_blend_minmax GL_EXT_texture_filter_anisotropic \
+ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ";
+
 /// The host features advertised to the guest driver (its extension string).
-const HOST_FEATURES: &str = "ANDROID_EMU_gles_max_version_3_0 ";
+const HOST_FEATURES: &str = "ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ";
 
 /// Host-wide graphics state (shared by every process and connection).
 #[derive(Default)]
@@ -41,7 +50,7 @@ pub struct Host {
     /// Color buffers: id -> buffer.
     pub buffers: HashMap<u32, ColorBuffer>,
     /// Window surfaces: id -> the color buffer it draws to.
-    surfaces: HashMap<u32, u32>,
+    pub(crate) surfaces: HashMap<u32, u32>,
     contexts: HashMap<u32, u32>,
     /// The color buffer last posted to the display, and how many posts.
     pub posted: Option<u32>,
@@ -50,6 +59,8 @@ pub struct Host {
     pub calls: HashMap<&'static str, u64>,
     /// Opcodes HyperFluid does not decode yet (logged once each).
     unknown: HashMap<u32, u64>,
+    /// The host GPU's state (see [`crate::gles`]).
+    pub(crate) gles: crate::gles::State,
 }
 
 pub type HostRef = Rc<RefCell<Host>>;
@@ -59,8 +70,10 @@ pub struct ColorBuffer {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    /// RGBA, 4 bytes a pixel, rows top to bottom.
+    /// RGBA, 4 bytes a pixel, rows top to bottom (without a host GPU).
     pub pixels: Vec<u8>,
+    /// Its host texture (0 without a host GPU; the pixels are kept here).
+    pub tex: u32,
     refs: u32,
 }
 
@@ -72,9 +85,14 @@ impl Host {
 
     fn create_buffer(&mut self, width: u32, height: u32, format: u32) -> u32 {
         let id = self.id();
-        let len = (width as usize).saturating_mul(height as usize).saturating_mul(4).min(64 << 20);
-        self.buffers.insert(id, ColorBuffer { width, height, format, pixels: vec![0; len], refs: 1 });
+        self.add_buffer(id, width, height, format);
         id
+    }
+
+    fn add_buffer(&mut self, id: u32, width: u32, height: u32, format: u32) {
+        let tex = crate::gles::create_texture(self, width, height);
+        let len = if tex != 0 { 0 } else { (width as usize).saturating_mul(height as usize).saturating_mul(4).min(64 << 20) };
+        self.buffers.insert(id, ColorBuffer { width, height, format, pixels: vec![0; len], tex, refs: 1 });
     }
 }
 
@@ -86,6 +104,8 @@ pub struct Conn {
     /// Bytes waiting for the guest to read.
     output: VecDeque<u8>,
     host: HostRef,
+    /// This connection's current context and surfaces.
+    cur: crate::gles::Cur,
 }
 
 enum Service {
@@ -101,7 +121,7 @@ pub type ConnRef = Rc<RefCell<Conn>>;
 
 impl Conn {
     pub fn new(host: HostRef) -> ConnRef {
-        Rc::new(RefCell::new(Conn { service: Service::Unconnected, input: Vec::new(), output: VecDeque::new(), host }))
+        Rc::new(RefCell::new(Conn { service: Service::Unconnected, input: Vec::new(), output: VecDeque::new(), host, cur: Default::default() }))
     }
 
     /// The guest writes: Err(errno) if the service does not exist.
@@ -176,9 +196,12 @@ impl Conn {
                     if self.input.len() - at < size {
                         break;
                     }
+                    if !self.output.is_empty() && std::env::var_os("HF_GPU").is_some() {
+                        eprintln!("[gpu] {} reply bytes unread before opcode {op}", self.output.len());
+                    }
                     let body = self.input[at + 8..at + size].to_vec();
                     at += size;
-                    let reply = call(&mut self.host.borrow_mut(), op, &body);
+                    let reply = call(&mut self.host.borrow_mut(), &mut self.cur, op, &body);
                     self.output.extend(reply);
                 }
                 self.input.drain(..at);
@@ -187,16 +210,46 @@ impl Conn {
     }
 }
 
+/// `/dev/goldfish_address_space`: blocks of memory shared between the
+/// guest and the host, allocated by ioctl and mapped through the file at
+/// their offset (the graphics mapper's host-memory allocator uses it).
+#[derive(Default)]
+pub struct AddrSpace {
+    /// Offset -> its memory.
+    pub blocks: std::collections::BTreeMap<u64, crate::memory::ShmRef>,
+    next: u64,
+}
+
+pub type AddrSpaceRef = Rc<RefCell<AddrSpace>>;
+
+impl AddrSpace {
+    /// ALLOCATE_BLOCK: a new block's offset.
+    pub fn allocate(&mut self, size: u64) -> u64 {
+        let off = self.next;
+        self.next += size.div_ceil(4096).max(1) * 4096;
+        self.blocks.insert(off, crate::memory::Shm::new(size as usize, "goldfish_address_space"));
+        off
+    }
+
+    /// The block holding `off`, and where in it `off` is.
+    pub fn block(&self, off: u64) -> Option<(crate::memory::ShmRef, u64)> {
+        let (&start, b) = self.blocks.range(..=off).next_back()?;
+        (off - start < b.borrow().len().max(1) as u64).then(|| (b.clone(), off - start))
+    }
+}
+
 /// A decoded argument.
-enum Arg {
+pub(crate) enum Arg {
     Val(u64),
     In(Vec<u8>),
     /// An output buffer's length.
     Out(usize),
+    /// A buffer read and written back.
+    Both(Vec<u8>),
 }
 
 impl Arg {
-    fn v(&self) -> u64 {
+    pub(crate) fn v(&self) -> u64 {
         match self {
             Arg::Val(v) => *v,
             _ => 0,
@@ -240,7 +293,7 @@ const RC: &[(u32, &str, &str, usize)] = &[
     (10026, "rcCreateClientImage", "iii", 4),
     (10027, "rcDestroyClientImage", "i", 4),
     (10028, "rcSelectChecksumHelper", "ii", 0),
-    (10029, "rcCreateSyncKHR", "iIiOO", 0),
+    (10029, "rcCreateSyncKHR", "iIiiOO", 0),
     (10030, "rcClientWaitSyncKHR", "lil", 4),
     (10031, "rcFlushWindowColorBufferAsync", "i", 0),
     (10032, "rcDestroySyncKHR", "l", 4),
@@ -284,8 +337,9 @@ const RC: &[(u32, &str, &str, usize)] = &[
 ];
 
 /// Decode one call and produce the guest's answer.
-fn call(h: &mut Host, op: u32, body: &[u8]) -> Vec<u8> {
-    let Some(&(_, name, spec, ret_size)) = RC.iter().find(|e| e.0 == op) else {
+fn call(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, body: &[u8]) -> Vec<u8> {
+    let entry = if op >= 10000 { RC.iter().find(|e| e.0 == op) } else { gles_entry(op) };
+    let Some(&(_, name, spec, ret_size)) = entry else {
         let n = h.unknown.entry(op).or_insert(0);
         *n += 1;
         if *n == 1 && std::env::var_os("HF_GPU").is_some() {
@@ -306,31 +360,49 @@ fn call(h: &mut Host, op: u32, body: &[u8]) -> Vec<u8> {
     };
     for c in spec.chars() {
         args.push(match c {
-            'i' => Arg::Val(take(&mut at, 4)),
+            'i' | 'f' => Arg::Val(take(&mut at, 4)),
             'l' => Arg::Val(take(&mut at, 8)),
-            'I' => {
+            'b' => Arg::Val(take(&mut at, 1)),
+            'h' => Arg::Val(take(&mut at, 2)),
+            'I' | 'B' => {
                 let n = take(&mut at, 4) as usize;
                 let end = (at + n).min(body.len());
                 let v = body.get(at..end).unwrap_or(&[]).to_vec();
                 at += n;
-                Arg::In(v)
+                if c == 'B' {
+                    Arg::Both(v)
+                } else {
+                    Arg::In(v)
+                }
             }
             _ => Arg::Out(take(&mut at, 4) as usize),
         });
     }
-    *h.calls.entry(name).or_insert(0) += 1;
-    if std::env::var_os("HF_GPU").is_some() {
-        eprintln!("[gpu] {name}");
+    if at != body.len() && std::env::var_os("HF_GPU").is_some() {
+        eprintln!("[gpu] {name}: spec {spec:?} reads {at} of {} argument bytes", body.len());
     }
-    let (outs, ret) = rc(h, op, &args);
+    *h.calls.entry(name).or_insert(0) += 1;
+    let (outs, ret) = if op >= 10000 {
+        if std::env::var_os("HF_GPU").is_some() {
+            let vals: Vec<String> = args.iter().filter_map(|a| if let Arg::Val(v) = a { Some(format!("{v:#x}")) } else { None }).collect();
+            eprintln!("[gpu] {name}({})", vals.join(", "));
+        }
+        rc(h, cur, op, &args)
+    } else {
+        let (o, r) = crate::gles::call(h, *cur, name, spec, &mut args);
+        (o, r as i64)
+    };
     let mut reply = Vec::new();
     let mut outs = outs.into_iter();
     for a in &args {
-        if let Arg::Out(n) = a {
-            let mut b = outs.next().unwrap_or_default();
-            b.resize(*n, 0);
-            reply.extend(b);
-        }
+        let n = match a {
+            Arg::Out(n) => *n,
+            Arg::Both(b) => b.len(),
+            _ => continue,
+        };
+        let mut b = outs.next().unwrap_or_default();
+        b.resize(n, 0);
+        reply.extend(b);
     }
     reply.extend(&ret.to_le_bytes()[..ret_size]);
     reply
@@ -411,7 +483,48 @@ fn choose(attribs: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
+/// Decode a `ComposeDevice` (v1: version, target, count; v2: version,
+/// display, target, count) and its 56-byte layers, and compose them.
+fn compose(h: &mut Host, b: &[u8], post: bool) {
+    let u = |k: usize| b.get(k..k + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()));
+    let (target, count, at) = if u(0) >= 2 { (u(8), u(12), 16) } else { (u(4), u(8), 12) };
+    let mut layers = Vec::new();
+    for k in 0..count as usize {
+        let o = at + 56 * k;
+        if o + 56 > b.len() {
+            break;
+        }
+        let f = |k: usize| f32::from_bits(u(o + k));
+        let cb = u(o);
+        let (tex, size) = h.buffers.get(&cb).map_or((0, (0, 0)), |c| (c.tex, (c.width, c.height)));
+        layers.push(crate::gles::Layer {
+            tex,
+            size,
+            mode: u(o + 4) as i32,
+            frame: [u(o + 8) as i32, u(o + 12) as i32, u(o + 16) as i32, u(o + 20) as i32],
+            crop: [f(24), f(28), f(32), f(36)],
+            blend: u(o + 40) as i32,
+            alpha: f(44),
+            color: [b[o + 48], b[o + 49], b[o + 50], b[o + 51]],
+            transform: u(o + 52) as i32,
+        });
+    }
+    let Some((tex, w, hh)) = h.buffers.get(&target).map(|c| (c.tex, c.width, c.height)) else { return };
+    crate::gles::compose(h, tex, (w, hh), &layers);
+    if post {
+        h.posted = Some(target);
+        h.frames += 1;
+        crate::gles::post(h, tex, w, hh);
+    }
+}
+
+/// The GLES call with this opcode.
+fn gles_entry(op: u32) -> Option<&'static (u32, &'static str, &'static str, usize)> {
+    let t = crate::gles_table::GLES;
+    t.binary_search_by_key(&op, |e| e.0).ok().map(|k| &t[k])
+}
+
+fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
     let none = (Vec::new(), 0);
     match op {
         10000 => (vec![], 1),
@@ -431,7 +544,7 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
                 0x1F00 => "HyperFluid",
                 0x1F01 => "HyperFluid host renderer",
                 0x1F02 => "OpenGL ES 3.0",
-                0x1F03 => HOST_FEATURES,
+                0x1F03 => GL_EXTENSIONS,
                 0x8B8C => "OpenGL ES GLSL ES 3.00",
                 _ => "",
             };
@@ -471,10 +584,12 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
         10008 => {
             let id = h.id();
             h.contexts.insert(id, a[0].u());
+            crate::gles::create_context(h, id);
             (vec![], id as i64)
         }
         10009 => {
             h.contexts.remove(&a[0].u());
+            crate::gles::destroy_context(h, a[0].u());
             none
         }
         10010 => {
@@ -483,14 +598,14 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
             (vec![], id as i64)
         }
         10011 => {
+            crate::gles::destroy_surface(h, a[0].u());
             h.surfaces.remove(&a[0].u());
             none
         }
         10012 | 10035 => (vec![], h.create_buffer(a[0].u(), a[1].u(), a[2].u()) as i64),
         10048 => {
             let id = a[3].u();
-            let len = (a[0].u() as usize * a[1].u() as usize * 4).min(64 << 20);
-            h.buffers.insert(id, ColorBuffer { width: a[0].u(), height: a[1].u(), format: a[2].u(), pixels: vec![0; len], refs: 1 });
+            h.add_buffer(id, a[0].u(), a[1].u(), a[2].u());
             h.next_id = h.next_id.max(id);
             none
         }
@@ -503,7 +618,9 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
             if let Some(b) = h.buffers.get_mut(&id) {
                 b.refs = b.refs.saturating_sub(1);
                 if b.refs == 0 {
+                    let tex = b.tex;
                     h.buffers.remove(&id);
+                    crate::gles::delete_texture(h, tex);
                 }
             }
             none
@@ -512,16 +629,38 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
             h.surfaces.insert(a[0].u(), a[1].u());
             none
         }
-        10016 => (vec![], 0),
-        10017 => (vec![], 1),
+        10016 | 10031 | 10055 => {
+            crate::gles::flush_surface(h, a[0].u());
+            (vec![], 0)
+        }
+        10017 => {
+            *cur = crate::gles::Cur { ctx: a[0].u(), draw: a[1].u(), read: a[2].u() };
+            crate::gles::make_current(h, *cur);
+            (vec![], 1)
+        }
         10018 => {
             h.posted = Some(a[0].u());
             h.frames += 1;
+            if let Some(b) = h.buffers.get(&a[0].u()) {
+                let (t, w, hh) = (b.tex, b.width, b.height);
+                crate::gles::post(h, t, w, hh);
+            }
+            none
+        }
+        10020 | 10021 => {
+            if let Some(t) = h.buffers.get(&a[0].u()).map(|b| b.tex) {
+                crate::gles::bind_color_buffer(h, *cur, t, op == 10021);
+            }
             none
         }
         10023 | 10064 => {
             // Read pixels back (RGBA rows of the requested rectangle).
             let (id, x, y, w, hh) = (a[0].u(), a[1].u() as usize, a[2].u() as usize, a[3].u() as usize, a[4].u() as usize);
+            let tex = h.buffers.get(&id).map_or(0, |b| b.tex);
+            let len = if let Arg::Out(n) = a[7] { n } else { 0 };
+            if let Some(px) = crate::gles::read(h, tex, x as u32, y as u32, w as u32, hh as u32, a[5].u(), a[6].u(), len) {
+                return (vec![px], 0);
+            }
             let mut out = Vec::new();
             if let Some(b) = h.buffers.get(&id) {
                 for row in y..(y + hh).min(b.height as usize) {
@@ -535,6 +674,13 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
         10024 | 10034 => {
             // Write pixels (RGBA: 4 bytes each; other formats are kept as given).
             let (id, x, y, w, hh) = (a[0].u(), a[1].u() as usize, a[2].u() as usize, a[3].u() as usize, a[4].u() as usize);
+            let tex = h.buffers.get(&id).map_or(0, |b| b.tex);
+            if tex != 0 {
+                if let Arg::In(px) = &a[7] {
+                    crate::gles::update(h, tex, x as u32, y as u32, w as u32, hh as u32, a[5].u(), a[6].u(), px);
+                }
+                return (vec![], 0);
+            }
             if let (Some(b), Arg::In(px)) = (h.buffers.get_mut(&id), &a[7]) {
                 let bw = b.width as usize;
                 for row in 0..hh.min((b.height as usize).saturating_sub(y)) {
@@ -543,6 +689,14 @@ fn rc(h: &mut Host, op: u32, a: &[Arg]) -> (Vec<Vec<u8>>, i64) {
                     let n = src.len().min(b.pixels.len().saturating_sub(d));
                     b.pixels[d..d + n].copy_from_slice(&src[..n]);
                 }
+            }
+            (vec![], 0)
+        }
+        10037 | 10058 | 10060 | 10061 => {
+            // rcCompose (and its async / without-post forms): layers into a
+            // target color buffer, then (rcCompose, rcComposeAsync) posted.
+            if let Arg::In(b) = &a[1] {
+                compose(h, b, matches!(op, 10037 | 10058));
             }
             (vec![], 0)
         }

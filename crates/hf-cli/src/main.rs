@@ -20,6 +20,7 @@ USAGE:
         Look inside an Android disk image (GPT, ext4, sparse): list its
         partitions, list a directory, or copy a tree out to a host folder.
     hf bench [--iters N]
+    hf gpu                      (the host OpenGL the renderer would use)
         Run a tight arithmetic loop and report interpreter speed (MIPS).
 ";
 
@@ -194,6 +195,13 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
         Some("image") => cmd_image(&args[1..]),
+        Some("gpu") => {
+            match hf_core::gles::host_info() {
+                Some(s) => println!("{s}"),
+                None => println!("no host OpenGL"),
+            }
+            Ok(0)
+        }
         _ => {
             eprint!("{USAGE}");
             Ok(2)

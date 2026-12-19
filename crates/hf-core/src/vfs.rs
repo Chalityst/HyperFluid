@@ -156,6 +156,11 @@ pub enum Node {
     Binder(Rc<crate::binder::BinderFile>),
     /// A goldfish pipe to the host's graphics (see [`crate::gpu`]).
     Gpu(crate::gpu::ConnRef),
+    /// The goldfish address space device (see [`crate::gpu::AddrSpace`]).
+    AddrSpace(crate::gpu::AddrSpaceRef),
+    /// `/dev/goldfish_sync`, or a fence (sync file) it made. The host runs
+    /// GL synchronously, so every fence is already signaled.
+    Sync,
     File(File),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
@@ -636,6 +641,13 @@ impl Vfs {
             let node = Node::Shm(p.borrow().area(), Rc::new(Cell::new(0)));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
+        if gpath == "/dev/goldfish_sync" {
+            return self.install(Fd { node: Node::Sync, path: gpath, flags, cloexec }, 0);
+        }
+        if gpath == "/dev/goldfish_address_space" {
+            let node = Node::AddrSpace(Default::default());
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
         if is_gpu_pipe(&gpath) {
             let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
@@ -711,6 +723,8 @@ impl Vfs {
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
+            Node::AddrSpace(s) => Node::AddrSpace(s.clone()),
+            Node::Sync => Node::Sync,
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
@@ -761,7 +775,7 @@ impl Vfs {
             Node::Event(e) => Ready::Event(e.clone()),
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
-            Node::Gpu(_) => Ready::Always,
+            Node::Gpu(_) | Node::AddrSpace(_) | Node::Sync => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -871,6 +885,7 @@ impl Vfs {
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
+            Node::AddrSpace(_) | Node::Sync => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -960,6 +975,7 @@ impl Vfs {
                 Ok(WriteTo::Done(data.len() as i64))
             }
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
+            Node::AddrSpace(_) | Node::Sync => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
                 Self::shm_write(s, at, data)?;
@@ -1042,7 +1058,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) {
+        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103 });
         }
         if self.socket_files.borrow().contains_key(&real) {
@@ -1557,6 +1573,24 @@ impl Vfs {
         match &self.fd(fd)?.node {
             Node::Binder(b) => Ok(b.clone()),
             _ => Err(EINVAL),
+        }
+    }
+
+    /// Is `fd` the goldfish sync device or a fence?
+    pub fn is_sync(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Sync))
+    }
+
+    /// A new (signaled) fence.
+    pub fn fence(&mut self) -> Result<i64, i64> {
+        self.install_node(Node::Sync, "sync_file", O_CLOEXEC)
+    }
+
+    /// An open goldfish address space device.
+    pub fn addr_space(&self, fd: i64) -> Result<crate::gpu::AddrSpaceRef, i64> {
+        match &self.fd(fd)?.node {
+            Node::AddrSpace(s) => Ok(s.clone()),
+            _ => Err(ENOTTY),
         }
     }
 

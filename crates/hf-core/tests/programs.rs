@@ -291,3 +291,20 @@ fn unmapped_access_faults() {
     let mut m = boot(&p);
     assert!(matches!(m.run(10), Err(Fault::Unmapped { addr: 0xdead_0000, .. })));
 }
+
+#[test]
+fn shll_widens_and_shifts() {
+    // v1.2s = {5, 7}; SHLL v2.2d, v1.2s, #32; x2 = v2.d[0], x3 = v2.d[1].
+    let p = [
+        movz(0, 5, 0),
+        movk(0, 7, 2),
+        0x9e67_0001, // fmov d1, x0
+        0x2ea1_3822, // shll v2.2d, v1.2s, #32
+        0x4e08_3c42, // mov x2, v2.d[0]
+        0x4e18_3c43, // mov x3, v2.d[1]
+        movz(8, 93, 0),
+        svc(0),
+    ];
+    let (_, _, m) = run(&p);
+    assert_eq!((m.cpu.x[2], m.cpu.x[3]), (5 << 32, 7 << 32));
+}

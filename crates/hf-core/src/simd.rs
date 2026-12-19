@@ -1367,6 +1367,20 @@ impl Machine {
             self.cpu.vr[rd as usize] = r;
             return Ok(());
         }
+        // SHLL/SHLL2: widen the low (high) half's elements, shifted left by
+        // their size.
+        if u && opc == 0b10011 && !scalar {
+            if size == 3 {
+                return Err(self.und(pc));
+            }
+            let off = if q { 8usize >> size } else { 0 };
+            let mut r = 0u128;
+            for i in 0..(8usize >> size) {
+                set_elem(&mut r, size + 1, i, elem(n, size, i + off) << (8 << size));
+            }
+            self.cpu.vr[rd as usize] = r;
+            return Ok(());
+        }
         // SADDLP/UADDLP, and SADALP/UADALP (which add to the destination).
         if opc == 0b00010 || opc == 0b00110 {
             if size == 3 {

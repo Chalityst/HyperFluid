@@ -478,6 +478,9 @@ impl Ctx {
                     br::TRANSACTION
                 };
                 head.extend(cmd.to_le_bytes());
+                if std::env::var_os("HF_BINDER_DEBUG").is_some() && !reply {
+                    eprintln!("[binder] deliver code {:#x} ptr {:#x} cookie {:#x} size {} offs {}", t.code, t.target_ptr, t.cookie, t.data_size, t.offsets_size);
+                }
                 let mut d = [0u8; 64];
                 if !reply {
                     put64(&mut d, 0, t.target_ptr);
@@ -512,6 +515,9 @@ impl State {
             return n;
         }
         let n = self.nodes.len();
+        if std::env::var_os("HF_BINDER_DEBUG").is_some() {
+            eprintln!("[binder] node {n} of {owner}: ptr {ptr:#x} cookie {cookie:#x}");
+        }
         self.nodes.push(Node {
             owner,
             ptr,
@@ -885,6 +891,11 @@ impl State {
                     let (pat, plen) = placed.get(parent).copied().flatten().ok_or(EINVAL)?;
                     if num > 1024 || poff + 4 * num > plen {
                         return Err(EINVAL);
+                    }
+                    if std::env::var_os("HF_BINDER_DEBUG").is_some() {
+                        let hdr: Vec<u32> = (0..3).map(|k| if pat + 4 * k + 4 <= b.len() { u32_at(b, pat + 4 * k) } else { 0 }).collect();
+                        let ints: Vec<String> = (0..12).map(|k| format!("{:#x}", if pat + 4 * k + 4 <= b.len() { u32_at(b, pat + 4 * k) } else { 0 })).collect();
+                        eprintln!("[binder] fda {from}->{to}: num {num} parent {parent} off {poff} parent len {plen} header {hdr:?} words {}", ints.join(" "));
                     }
                     for k in 0..num {
                         let at = pat + poff + 4 * k;

@@ -1532,6 +1532,8 @@ impl Process {
                     Ok(0)
                 })(),
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
+                n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
+                n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(n, a[2]),
                 _ => self.vfs.fd(fd).and(Err(ENOTTY)),
             }),
             nr::MEMFD_CREATE => r(self.read_cstr(a[0]).and_then(|name| self.vfs.memfd(&name, a[1]))),
@@ -2213,6 +2215,14 @@ impl Process {
                 return Ok(at as i64);
             }
         }
+        if flags & MAP_ANONYMOUS == 0 {
+            if let Ok(s) = self.vfs.addr_space(fd) {
+                // A block of the address space device, by its offset.
+                let (obj, at_off) = s.borrow().block(off).ok_or(EINVAL)?;
+                self.m.mem.map_shared(at, len, prot, obj, at_off);
+                return Ok(at as i64);
+            }
+        }
         if flags & MAP_ANONYMOUS == 0 && self.vfs.is_binder(fd) {
             // The binder receive area: the driver copies transactions in.
             let b = self.vfs.binder(fd)?;
@@ -2644,6 +2654,75 @@ impl Process {
     }
 
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
+    /// Fences: `/dev/goldfish_sync` ('@') and sync files ('>'). Every
+    /// fence is signaled (the host's GL work is done when its call returns).
+    fn sync_ioctl(&mut self, cmd: u64, arg: u64) -> Result<i64, i64> {
+        match (cmd >> 8 & 0xff, cmd & 0xff) {
+            // GOLDFISH_SYNC_IOC_QUEUE_WORK {glsync, syncthread, fence_fd_out}
+            (0x40, 0) => {
+                let f = self.vfs.fence()?;
+                self.write_bytes(arg + 16, &(f as i32).to_le_bytes())?;
+            }
+            // SYNC_IOC_MERGE {name[32], fd2, fence_out, flags, pad}
+            (0x3e, 3) => {
+                let f = self.vfs.fence()?;
+                self.write_bytes(arg + 36, &(f as i32).to_le_bytes())?;
+            }
+            // SYNC_IOC_FILE_INFO {name[32], status, flags, num_fences, pad, sync_fence_info}
+            (0x3e, 4) => {
+                let want = self.m.mem.read(arg + 40, 2).map_err(|_| EFAULT)?;
+                let list = self.m.mem.read(arg + 48, 3).map_err(|_| EFAULT)?;
+                let mut name = [0u8; 32];
+                name[..10].copy_from_slice(b"hyperfluid");
+                self.write_bytes(arg, &name)?;
+                self.write_bytes(arg + 32, &1i32.to_le_bytes())?;
+                self.write_bytes(arg + 40, &1u32.to_le_bytes())?;
+                if want >= 1 && list != 0 {
+                    // sync_fence_info {obj_name[32], driver_name[32], status, flags, timestamp_ns}
+                    let mut info = [0u8; 80];
+                    info[..8].copy_from_slice(b"timeline");
+                    info[32..40].copy_from_slice(b"goldfish");
+                    info[64..68].copy_from_slice(&1i32.to_le_bytes());
+                    self.write_bytes(list, &info)?;
+                }
+            }
+            _ => return Err(ENOTTY),
+        }
+        Ok(0)
+    }
+
+    /// The goldfish address space device's ioctls ('G').
+    fn addr_space_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let s = self.vfs.addr_space(fd)?;
+        let u64_at = |m: &Self, k: u64| m.m.mem.read(arg + 8 * k, 3).map_err(|_| EFAULT);
+        match cmd & 0xff {
+            10 => {
+                // ALLOCATE_BLOCK {size, offset, phys_addr}
+                let size = u64_at(self, 0)?;
+                let off = s.borrow_mut().allocate(size);
+                self.write_bytes(arg + 8, &off.to_le_bytes())?;
+                self.write_bytes(arg + 16, &(off + (1 << 32)).to_le_bytes())?;
+            }
+            11 | 14 => {
+                // DEALLOCATE_BLOCK / UNCLAIM_SHARED (offset)
+                let off = u64_at(self, 0)?;
+                s.borrow_mut().blocks.remove(&off);
+            }
+            12 => {
+                // PING {offset, size, metadata, ...}: the host's answer
+                // (metadata) is 0, success.
+                self.write_bytes(arg + 16, &0u64.to_le_bytes())?;
+            }
+            13 => {
+                // CLAIM_SHARED {offset, size}: a region the host shares.
+                let (off, size) = (u64_at(self, 0)?, u64_at(self, 1)?);
+                s.borrow_mut().blocks.entry(off).or_insert_with(|| crate::memory::Shm::new(size as usize, "goldfish_address_space"));
+            }
+            _ => return Err(ENOTTY),
+        }
+        Ok(0)
+    }
+
     fn ashmem_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
         let obj = self.vfs.shm(fd)?;
         match cmd {

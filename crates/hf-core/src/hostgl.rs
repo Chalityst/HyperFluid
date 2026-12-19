@@ -1,0 +1,375 @@
+//! The host's OpenGL ES, for [`crate::gpu`]: on Windows, Google's ANGLE
+//! (`libEGL.dll`, `libGLESv2.dll`; OpenGL ES 3 on Direct3D 11, the
+//! approach Chrome and Google's Android Emulator take). HyperFluid loads
+//! ANGLE from the folder `HF_ANGLE_DIR` names, or from beside `hf.exe`.
+//! `HF_GPU_BACKEND` picks ANGLE's backend: `d3d11` (the default), `warp`
+//! (Direct3D's software renderer: no GPU needed), `vulkan` or `d3d9`.
+//!
+//! One window shows posted frames; every guest context is an EGL context
+//! sharing the root's objects, current on a small pbuffer (guest window
+//! surfaces are framebuffers on color buffer textures, see
+//! [`crate::gles`]). GL functions are looked up by name and called with
+//! the guest's arguments. Without ANGLE ([`Gl::new`] gives `None`) the
+//! renderer answers without drawing.
+
+#[cfg(windows)]
+pub use win::{call, Gl};
+
+#[cfg(not(windows))]
+pub struct Gl;
+
+#[cfg(not(windows))]
+impl Gl {
+    pub fn new() -> Option<Gl> {
+        None
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct WndClass {
+        style: u32,
+        proc_: unsafe extern "system" fn(Handle, u32, usize, isize) -> isize,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: Handle,
+        icon: Handle,
+        cursor: Handle,
+        background: Handle,
+        menu: *const u16,
+        name: *const u16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: usize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: [i32; 2],
+        private: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+        fn GetProcAddress(m: Handle, name: *const u8) -> *const c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(c: *const WndClass) -> u16;
+        fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, inst: Handle, param: *mut c_void) -> Handle;
+        fn DefWindowProcW(h: Handle, m: u32, w: usize, l: isize) -> isize;
+        fn ShowWindow(h: Handle, cmd: i32) -> i32;
+        fn PeekMessageW(m: *mut Msg, h: Handle, a: u32, b: u32, remove: u32) -> i32;
+        fn TranslateMessage(m: *const Msg) -> i32;
+        fn DispatchMessageW(m: *const Msg) -> isize;
+        fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
+        fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
+    }
+
+    unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const EGL_NONE: i32 = 0x3038;
+
+    type GetPlatformDisplay = unsafe extern "system" fn(u32, Handle, *const i32) -> Handle;
+    type Initialize = unsafe extern "system" fn(Handle, *mut i32, *mut i32) -> u32;
+    type ChooseConfig = unsafe extern "system" fn(Handle, *const i32, *mut Handle, i32, *mut i32) -> u32;
+    type CreateContext = unsafe extern "system" fn(Handle, Handle, Handle, *const i32) -> Handle;
+    type CreatePbuffer = unsafe extern "system" fn(Handle, Handle, *const i32) -> Handle;
+    type CreateWindowSurface = unsafe extern "system" fn(Handle, Handle, Handle, *const i32) -> Handle;
+    type MakeCurrent = unsafe extern "system" fn(Handle, Handle, Handle, Handle) -> u32;
+    type DestroyContext = unsafe extern "system" fn(Handle, Handle) -> u32;
+    type SwapBuffers = unsafe extern "system" fn(Handle, Handle) -> u32;
+    type GetProc = unsafe extern "system" fn(*const u8) -> *const c_void;
+
+    struct Egl {
+        initialize: Initialize,
+        choose_config: ChooseConfig,
+        create_context: CreateContext,
+        create_pbuffer: CreatePbuffer,
+        create_window_surface: CreateWindowSurface,
+        make_current: MakeCurrent,
+        destroy_context: DestroyContext,
+        swap_buffers: SwapBuffers,
+        get_proc: GetProc,
+    }
+
+    /// The host GL: ANGLE's display, contexts and functions, and the window.
+    pub struct Gl {
+        hwnd: Handle,
+        egl: Egl,
+        gles: Handle,
+        dpy: Handle,
+        config: Handle,
+        /// A 1x1 pbuffer every context is current on, and the window's surface.
+        pbuffer: Handle,
+        window: Handle,
+        /// The root context (every other context shares its objects).
+        pub root: Handle,
+        current: Handle,
+        procs: HashMap<String, usize>,
+        shown: bool,
+    }
+
+    /// ANGLE's folder: `HF_ANGLE_DIR`, else beside the running program.
+    fn angle_dir() -> Option<std::path::PathBuf> {
+        if let Some(d) = std::env::var_os("HF_ANGLE_DIR") {
+            return Some(d.into());
+        }
+        std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
+    }
+
+    fn load(dir: &std::path::Path, name: &str) -> Handle {
+        // LOAD_WITH_ALTERED_SEARCH_PATH: its own dependencies come from its folder.
+        let p = wide(&dir.join(name).to_string_lossy());
+        unsafe { LoadLibraryExW(p.as_ptr(), std::ptr::null_mut(), 0x8) }
+    }
+
+    impl Gl {
+        pub fn new() -> Option<Gl> {
+            let dir = angle_dir()?;
+            let (egl_dll, gles) = (load(&dir, "libEGL.dll"), load(&dir, "libGLESv2.dll"));
+            if egl_dll.is_null() || gles.is_null() {
+                if std::env::var_os("HF_GPU").is_some() {
+                    eprintln!("[gpu] no ANGLE in {} (set HF_ANGLE_DIR to a folder with libEGL.dll and libGLESv2.dll)", dir.display());
+                }
+                return None;
+            }
+            #[allow(clippy::missing_transmute_annotations)]
+            unsafe {
+                macro_rules! sym {
+                    ($name:literal) => {{
+                        let p = GetProcAddress(egl_dll, concat!($name, "\0").as_ptr());
+                        if p.is_null() {
+                            return None;
+                        }
+                        std::mem::transmute::<*const c_void, _>(p)
+                    }};
+                }
+                let egl = Egl {
+                    initialize: sym!("eglInitialize"),
+                    choose_config: sym!("eglChooseConfig"),
+                    create_context: sym!("eglCreateContext"),
+                    create_pbuffer: sym!("eglCreatePbufferSurface"),
+                    create_window_surface: sym!("eglCreateWindowSurface"),
+                    make_current: sym!("eglMakeCurrent"),
+                    destroy_context: sym!("eglDestroyContext"),
+                    swap_buffers: sym!("eglSwapBuffers"),
+                    get_proc: sym!("eglGetProcAddress"),
+                };
+                let get_platform_display: GetPlatformDisplay = sym!("eglGetPlatformDisplayEXT");
+                // EGL_PLATFORM_ANGLE_TYPE_ANGLE, and for WARP the device type.
+                let backend = std::env::var("HF_GPU_BACKEND").unwrap_or_default();
+                let attrs: Vec<i32> = match backend.as_str() {
+                    "vulkan" => vec![0x3203, 0x3450, EGL_NONE],
+                    "d3d9" => vec![0x3203, 0x3207, EGL_NONE],
+                    "warp" => vec![0x3203, 0x3208, 0x3209, 0x320B, EGL_NONE],
+                    _ => vec![0x3203, 0x3208, EGL_NONE],
+                };
+                let dpy = get_platform_display(0x3202, std::ptr::null_mut(), attrs.as_ptr());
+                let (mut ma, mut mi) = (0, 0);
+                if dpy.is_null() || (egl.initialize)(dpy, &mut ma, &mut mi) == 0 {
+                    return None;
+                }
+                // ES 3, window and pbuffer, RGBA8 with depth and stencil.
+                let want = [0x3040, 0x40, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE];
+                let mut config = std::ptr::null_mut();
+                let mut n = 0;
+                if (egl.choose_config)(dpy, want.as_ptr(), &mut config, 1, &mut n) == 0 || n == 0 {
+                    return None;
+                }
+                let pbuffer = (egl.create_pbuffer)(dpy, config, [0x3057, 1, 0x3056, 1, EGL_NONE].as_ptr());
+                let root = (egl.create_context)(dpy, config, std::ptr::null_mut(), [0x3098, 3, EGL_NONE].as_ptr());
+                if pbuffer.is_null() || root.is_null() || (egl.make_current)(dpy, pbuffer, pbuffer, root) == 0 {
+                    return None;
+                }
+                // The display window (shown on the first posted frame), half
+                // the display's size; it scales when resized.
+                let inst = GetModuleHandleW(std::ptr::null());
+                let cls = wide("HyperFluidDisplay");
+                let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
+                RegisterClassW(&wc);
+                let mut r = Rect { l: 0, t: 0, r: (crate::gpu::WIDTH / 2) as i32, b: (crate::gpu::HEIGHT / 2) as i32 };
+                AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, 0);
+                let title = wide("HyperFluid");
+                let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
+                let window = if hwnd.is_null() { std::ptr::null_mut() } else { (egl.create_window_surface)(dpy, config, hwnd, [EGL_NONE].as_ptr()) };
+                Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false })
+            }
+        }
+
+        /// A new ES 3 context sharing the root's objects.
+        pub fn create_context(&mut self) -> Handle {
+            unsafe { (self.egl.create_context)(self.dpy, self.config, self.root, [0x3098, 3, EGL_NONE].as_ptr()) }
+        }
+
+        // `c` is an opaque EGL handle, given to EGL and never dereferenced.
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub fn delete_context(&mut self, c: Handle) {
+            if c.is_null() || c == self.root {
+                return;
+            }
+            if self.current == c {
+                self.make_current(self.root);
+            }
+            unsafe { (self.egl.destroy_context)(self.dpy, c) };
+        }
+
+        pub fn current(&self) -> Handle {
+            self.current
+        }
+
+        pub fn make_current(&mut self, c: Handle) {
+            let c = if c.is_null() { self.root } else { c };
+            if self.current != c {
+                unsafe { (self.egl.make_current)(self.dpy, self.pbuffer, self.pbuffer, c) };
+                self.current = c;
+            }
+        }
+
+        /// A GL function by name (with the `OES`/`EXT` suffix dropped if
+        /// ANGLE only has the core name); 0 if there is none.
+        pub fn proc_(&mut self, name: &str) -> usize {
+            if let Some(&p) = self.procs.get(name) {
+                return p;
+            }
+            let mut p = self.lookup(name);
+            for suffix in ["OES", "EXT", "KHR"] {
+                if p == 0 {
+                    if let Some(base) = name.strip_suffix(suffix) {
+                        p = self.lookup(base);
+                    }
+                }
+            }
+            self.procs.insert(name.to_string(), p);
+            p
+        }
+
+        fn lookup(&self, name: &str) -> usize {
+            let c = std::ffi::CString::new(name).unwrap();
+            unsafe {
+                let p = GetProcAddress(self.gles, c.as_ptr() as *const u8) as usize;
+                if p != 0 {
+                    return p;
+                }
+                (self.egl.get_proc)(c.as_ptr() as *const u8) as usize
+            }
+        }
+
+        /// Draw to the window next: the root context on the window surface
+        /// (its framebuffer 0). Returns false if there is no window.
+        pub fn begin_present(&mut self) -> bool {
+            if self.window.is_null() {
+                return false;
+            }
+            unsafe { (self.egl.make_current)(self.dpy, self.window, self.window, self.root) };
+            self.current = std::ptr::null_mut();
+            true
+        }
+
+        /// Show what was drawn (and the window, on the first frame).
+        pub fn present(&mut self) {
+            unsafe {
+                if !self.shown && std::env::var("HF_DISPLAY").map_or(true, |v| v != "0") {
+                    ShowWindow(self.hwnd, 5);
+                    self.shown = true;
+                }
+                (self.egl.swap_buffers)(self.dpy, self.window);
+            }
+            self.make_current(self.root);
+            self.pump();
+        }
+
+        pub fn pump(&self) {
+            let mut m = Msg::default();
+            unsafe {
+                while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, 1) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+        }
+
+        /// The window's drawable size.
+        pub fn window_size(&self) -> (i32, i32) {
+            let mut r = Rect::default();
+            unsafe { GetClientRect(self.hwnd, &mut r) };
+            (r.r - r.l, r.b - r.t)
+        }
+    }
+
+    /// Call GL function `f` with up to 16 arguments; `floats` has bit k set
+    /// when argument k (of the first four, which Windows passes in
+    /// registers) is a float. Later arguments go on the stack, where a
+    /// float is its bits in the slot's low half.
+    ///
+    /// # Safety
+    /// `f` must be a GL function taking at most 16 arguments of these kinds,
+    /// with any pointers valid for the call.
+    pub unsafe fn call(f: usize, a: &[u64; 16], floats: u8) -> u64 {
+        trait Arg {
+            fn of(x: u64) -> Self;
+        }
+        impl Arg for u64 {
+            fn of(x: u64) -> u64 {
+                x
+            }
+        }
+        impl Arg for f32 {
+            fn of(x: u64) -> f32 {
+                f32::from_bits(x as u32)
+            }
+        }
+        type U = u64;
+        macro_rules! go {
+            ($t0:ty, $t1:ty, $t2:ty, $t3:ty) => {{
+                let g: extern "system" fn($t0, $t1, $t2, $t3, U, U, U, U, U, U, U, U, U, U, U, U) -> u64 = unsafe { std::mem::transmute(f) };
+                g(<$t0>::of(a[0]), <$t1>::of(a[1]), <$t2>::of(a[2]), <$t3>::of(a[3]), a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15])
+            }};
+        }
+        match floats & 15 {
+            0 => go!(U, U, U, U),
+            1 => go!(f32, U, U, U),
+            2 => go!(U, f32, U, U),
+            3 => go!(f32, f32, U, U),
+            4 => go!(U, U, f32, U),
+            5 => go!(f32, U, f32, U),
+            6 => go!(U, f32, f32, U),
+            7 => go!(f32, f32, f32, U),
+            8 => go!(U, U, U, f32),
+            9 => go!(f32, U, U, f32),
+            10 => go!(U, f32, U, f32),
+            11 => go!(f32, f32, U, f32),
+            12 => go!(U, U, f32, f32),
+            13 => go!(f32, U, f32, f32),
+            14 => go!(U, f32, f32, f32),
+            _ => go!(f32, f32, f32, f32),
+        }
+    }
+}
