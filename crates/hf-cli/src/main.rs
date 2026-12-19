@@ -21,6 +21,7 @@ USAGE:
         partitions, list a directory, or copy a tree out to a host folder.
     hf bench [--iters N]
     hf gpu                      (the host OpenGL the renderer would use)
+    hf hv                       (test the Windows Hypervisor Platform engine)
         Run a tight arithmetic loop and report interpreter speed (MIPS).
 ";
 
@@ -195,6 +196,13 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
         Some("image") => cmd_image(&args[1..]),
+        Some("hv") => {
+            #[cfg(windows)]
+            let r = hf_core::whp::self_test().map(|r| print!("Windows Hypervisor Platform: working\n{r}"));
+            #[cfg(not(windows))]
+            let r = hf_core::whp::available();
+            r.map(|_| 0).map_err(|e| format!("hypervisor: {e}"))
+        }
         Some("gpu") => {
             match hf_core::gles::host_info() {
                 Some(s) => println!("{s}"),

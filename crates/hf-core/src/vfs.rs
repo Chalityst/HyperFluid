@@ -1164,6 +1164,7 @@ impl Vfs {
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                 Ok(Stat { ino: ino(&f.path), mode: S_IFREG | 0o755, size: md.len(), mtime, rdev: 0 })
             }
+            Node::Dir(Some(_), _) if f.path.starts_with("/proc/") => Ok(Self::dir_stat(&f.path)),
             _ => self.stat_path(&f.path),
         }
     }
@@ -1538,6 +1539,25 @@ impl Vfs {
 
     /// `memfd_create(name, flags)`.
     /// Open generated contents (a `/proc` file) as a read-only file.
+    /// A generated directory (in /proc): its entries as (name, d_type).
+    pub fn open_listing(&mut self, gpath: &str, names: Vec<(String, u8)>, flags: u64) -> Result<i64, i64> {
+        let parent = normalize(gpath, "..");
+        let mut v = vec![(ino(gpath), 4u8, ".".to_string()), (ino(&parent), 4, "..".to_string())];
+        v.extend(names.into_iter().map(|(n, t)| (ino(&normalize(gpath, &n)), t, n)));
+        let node = Node::Dir(Some(v), 0);
+        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0 }, 0)
+    }
+
+    /// The open file descriptor numbers, in order.
+    pub fn open_fds(&self) -> Vec<usize> {
+        self.fds.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(k, _)| k).collect()
+    }
+
+    /// A directory's stat (for generated directories).
+    pub fn dir_stat(gpath: &str) -> Stat {
+        Stat { ino: ino(gpath), mode: S_IFDIR | 0o555, size: 0, mtime: 0, rdev: 0 }
+    }
+
     pub fn open_bytes(&mut self, gpath: &str, data: &[u8], flags: u64) -> Result<i64, i64> {
         let s = Shm::new(0, "");
         s.borrow_mut().write_at(0, data);

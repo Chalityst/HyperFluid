@@ -1,0 +1,484 @@
+//! Windows Hypervisor Platform: x86-64 guest code at native speed.
+//!
+//! HyperFluid runs x86-64 Android programs inside a hypervisor partition
+//! with no guest kernel at all: the guest only ever runs in ring 3, and
+//! everything a kernel would do comes back to HyperFluid as a VM exit.
+//!
+//! - `syscall` is left disabled (EFER.SCE clear), so it raises #UD; that
+//!   exception is intercepted and HyperFluid's own Linux layer serves the
+//!   call, as gVisor does on KVM.
+//! - Page faults (#PF) are intercepted too: guest page tables are filled
+//!   on demand from HyperFluid's memory model, so copy-on-write, shared
+//!   memory and `mprotect` stay HyperFluid's.
+//! - Guest-physical memory is host memory mapped into the partition.
+//!
+//! This module is the thin layer over `WinHvPlatform.dll` (loaded at run
+//! time, so HyperFluid still starts where the feature is off) plus the
+//! x86-64 state a ring-3-only guest needs.
+
+/// Map flags for [`Vm::map`].
+pub const MAP_R: u32 = 1;
+pub const MAP_W: u32 = 2;
+pub const MAP_X: u32 = 4;
+
+/// Register names (`WHV_REGISTER_NAME`).
+pub mod reg {
+    pub const RAX: u32 = 0x00;
+    pub const RCX: u32 = 0x01;
+    pub const RDX: u32 = 0x02;
+    pub const RBX: u32 = 0x03;
+    pub const RSP: u32 = 0x04;
+    pub const RBP: u32 = 0x05;
+    pub const RSI: u32 = 0x06;
+    pub const RDI: u32 = 0x07;
+    pub const R8: u32 = 0x08;
+    pub const R9: u32 = 0x09;
+    pub const R10: u32 = 0x0A;
+    pub const R11: u32 = 0x0B;
+    pub const R12: u32 = 0x0C;
+    pub const R13: u32 = 0x0D;
+    pub const R14: u32 = 0x0E;
+    pub const R15: u32 = 0x0F;
+    pub const RIP: u32 = 0x10;
+    pub const RFLAGS: u32 = 0x11;
+    pub const ES: u32 = 0x12;
+    pub const CS: u32 = 0x13;
+    pub const SS: u32 = 0x14;
+    pub const DS: u32 = 0x15;
+    pub const FS: u32 = 0x16;
+    pub const GS: u32 = 0x17;
+    pub const LDTR: u32 = 0x18;
+    pub const TR: u32 = 0x19;
+    pub const IDTR: u32 = 0x1A;
+    pub const GDTR: u32 = 0x1B;
+    pub const CR0: u32 = 0x1C;
+    pub const CR2: u32 = 0x1D;
+    pub const CR3: u32 = 0x1E;
+    pub const CR4: u32 = 0x1F;
+    pub const EFER: u32 = 0x2001;
+    pub const PAT: u32 = 0x2004;
+}
+
+/// The 16-byte `WHV_REGISTER_VALUE`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Value(pub [u64; 2]);
+
+impl Value {
+    pub fn u64(v: u64) -> Self {
+        Value([v, 0])
+    }
+
+    /// A segment register: base, limit, selector, attributes.
+    pub fn segment(base: u64, limit: u32, selector: u16, attr: u16) -> Self {
+        Value([base, limit as u64 | (selector as u64) << 32 | (attr as u64) << 48])
+    }
+
+    /// A descriptor table register (GDTR, IDTR).
+    pub fn table(base: u64, limit: u16) -> Self {
+        Value([(limit as u64) << 48, base])
+    }
+}
+
+/// Why the guest stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exit {
+    /// An intercepted exception: vector, error code, parameter (the
+    /// faulting address for #PF), the instruction's address and bytes.
+    Exception { vector: u8, error: u32, param: u64, rip: u64, bytes: Vec<u8> },
+    /// An access to guest-physical memory with nothing mapped there.
+    Memory { gpa: u64, gva: u64, write: bool, rip: u64 },
+    /// [`Canceler::cancel`] from another thread.
+    Canceled,
+    /// Anything else (`WHV_RUN_VP_EXIT_REASON`), with the instruction's address.
+    Other { reason: u32, rip: u64 },
+}
+
+/// Exception vectors.
+pub const UD: u8 = 6;
+pub const PF: u8 = 14;
+
+/// Segment attributes: 64-bit ring-3 code, ring-3 data, a busy TSS.
+pub const ATTR_CODE3: u16 = 0xA0FB;
+pub const ATTR_DATA3: u16 = 0xC0F3;
+pub const ATTR_TSS: u16 = 0x008B;
+pub const SEL_CODE3: u16 = 0x33;
+pub const SEL_DATA3: u16 = 0x2B;
+pub const SEL_TSS: u16 = 0x40;
+
+/// Control registers for ring-3 long mode: paging, write protect, SSE.
+pub const CR0: u64 = 0x8005_0033; // PG | WP | NE | ET | MP | PE
+pub const CR4: u64 = 0x0620; // OSXMMEXCPT | OSFXSR | PAE
+/// LME | LMA | NXE, and no SCE: `syscall` faults (#UD) and comes to us.
+pub const EFER: u64 = 0x0D00;
+
+/// Exceptions brought out of the guest. The guest has no IDT: anything not
+/// listed here would triple-fault.
+pub const EXCEPTIONS: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 16) | (1 << 17) | (1 << 19);
+
+/// Page table entry bits.
+pub const PTE_P: u64 = 1;
+pub const PTE_W: u64 = 2;
+pub const PTE_U: u64 = 4;
+pub const PTE_NX: u64 = 1 << 63;
+
+#[cfg(windows)]
+pub use win::{available, Canceler, Vm};
+
+#[cfg(not(windows))]
+pub fn available() -> Result<(), String> {
+    Err("Windows Hypervisor Platform needs Windows".into())
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    type Hresult = i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> Handle;
+        fn GetProcAddress(m: Handle, name: *const u8) -> *const c_void;
+    }
+
+    struct Api {
+        get_capability: unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> Hresult,
+        create_partition: unsafe extern "system" fn(*mut Handle) -> Hresult,
+        setup_partition: unsafe extern "system" fn(Handle) -> Hresult,
+        delete_partition: unsafe extern "system" fn(Handle) -> Hresult,
+        set_property: unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> Hresult,
+        map: unsafe extern "system" fn(Handle, *mut c_void, u64, u64, u32) -> Hresult,
+        unmap: unsafe extern "system" fn(Handle, u64, u64) -> Hresult,
+        create_vp: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
+        run_vp: unsafe extern "system" fn(Handle, u32, *mut c_void, u32) -> Hresult,
+        cancel_vp: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
+        get_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *mut Value) -> Hresult,
+        set_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *const Value) -> Hresult,
+    }
+
+    fn api() -> Result<&'static Api, String> {
+        static API: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
+        API.get_or_init(|| {
+            let name: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
+            // SAFETY: loading a system library by name.
+            let dll = unsafe { LoadLibraryW(name.as_ptr()) };
+            if dll.is_null() {
+                return Err("WinHvPlatform.dll is missing (turn on the Windows Hypervisor Platform feature)".into());
+            }
+            macro_rules! f {
+                ($n:literal) => {{
+                    // SAFETY: a WinHvPlatform export, called with its documented signature.
+                    let p = unsafe { GetProcAddress(dll, concat!($n, "\0").as_ptr()) };
+                    if p.is_null() {
+                        return Err(format!("WinHvPlatform.dll has no {}", $n));
+                    }
+                    #[allow(clippy::missing_transmute_annotations)]
+                    unsafe {
+                        std::mem::transmute(p)
+                    }
+                }};
+            }
+            Ok(Api {
+                get_capability: f!("WHvGetCapability"),
+                create_partition: f!("WHvCreatePartition"),
+                setup_partition: f!("WHvSetupPartition"),
+                delete_partition: f!("WHvDeletePartition"),
+                set_property: f!("WHvSetPartitionProperty"),
+                map: f!("WHvMapGpaRange"),
+                unmap: f!("WHvUnmapGpaRange"),
+                create_vp: f!("WHvCreateVirtualProcessor"),
+                run_vp: f!("WHvRunVirtualProcessor"),
+                cancel_vp: f!("WHvCancelRunVirtualProcessor"),
+                get_regs: f!("WHvGetVirtualProcessorRegisters"),
+                set_regs: f!("WHvSetVirtualProcessorRegisters"),
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    fn check(what: &str, hr: Hresult) -> Result<(), String> {
+        if hr < 0 {
+            Err(format!("{what} failed: HRESULT {:#010x}", hr as u32))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether a hypervisor partition can be made here (Ok) or why not.
+    pub fn available() -> Result<(), String> {
+        let a = api()?;
+        let mut present = 0u32;
+        let mut n = 0u32;
+        // WHvCapabilityCodeHypervisorPresent
+        check("WHvGetCapability", unsafe { (a.get_capability)(0, &mut present as *mut u32 as *mut c_void, 4, &mut n) })?;
+        if present == 0 {
+            return Err("no hypervisor is running (turn on Windows Hypervisor Platform and reboot)".into());
+        }
+        Ok(())
+    }
+
+    /// A partition with one virtual processor.
+    pub struct Vm {
+        a: &'static Api,
+        part: Handle,
+    }
+
+    /// Stops a running [`Vm::run`] from another thread (time slices).
+    #[derive(Clone, Copy)]
+    pub struct Canceler(usize);
+
+    // SAFETY: WHvCancelRunVirtualProcessor is meant to be called from
+    // another thread; the handle is only used for that.
+    unsafe impl Send for Canceler {}
+
+    impl Canceler {
+        pub fn cancel(&self) {
+            if let Ok(a) = api() {
+                unsafe { (a.cancel_vp)(self.0 as Handle, 0, 0) };
+            }
+        }
+    }
+
+    impl Vm {
+        pub fn new() -> Result<Vm, String> {
+            available()?;
+            let a = api()?;
+            let mut part: Handle = std::ptr::null_mut();
+            check("WHvCreatePartition", unsafe { (a.create_partition)(&mut part) })?;
+            let vm = Vm { a, part };
+            let one = 1u32;
+            // WHvPartitionPropertyCodeProcessorCount
+            vm.property(0x1fff, &one as *const u32 as *const c_void, 4)?;
+            // ExtendedVmExits: ExceptionExit (bit 2).
+            let ext = 1u64 << 2;
+            vm.property(0x1, &ext as *const u64 as *const c_void, 8)?;
+            check("WHvSetupPartition", unsafe { (a.setup_partition)(part) })?;
+            // ExceptionExitBitmap: after setup.
+            vm.property(0x2, &EXCEPTIONS as *const u64 as *const c_void, 8)?;
+            check("WHvCreateVirtualProcessor", unsafe { (a.create_vp)(part, 0, 0) })?;
+            Ok(vm)
+        }
+
+        fn property(&self, code: u32, p: *const c_void, size: u32) -> Result<(), String> {
+            check(&format!("WHvSetPartitionProperty({code:#x})"), unsafe { (self.a.set_property)(self.part, code, p, size) })
+        }
+
+        pub fn canceler(&self) -> Canceler {
+            Canceler(self.part as usize)
+        }
+
+        /// Map `size` bytes of host memory at `host` to guest-physical `gpa`.
+        ///
+        /// # Safety
+        /// The host memory must stay allocated while mapped.
+        pub unsafe fn map(&self, host: *mut u8, gpa: u64, size: u64, flags: u32) -> Result<(), String> {
+            check("WHvMapGpaRange", unsafe { (self.a.map)(self.part, host as *mut c_void, gpa, size, flags) })
+        }
+
+        pub fn unmap(&self, gpa: u64, size: u64) -> Result<(), String> {
+            check("WHvUnmapGpaRange", unsafe { (self.a.unmap)(self.part, gpa, size) })
+        }
+
+        pub fn set(&self, regs: &[(u32, Value)]) -> Result<(), String> {
+            let names: Vec<u32> = regs.iter().map(|r| r.0).collect();
+            let vals: Vec<Value> = regs.iter().map(|r| r.1).collect();
+            check("WHvSetVirtualProcessorRegisters", unsafe { (self.a.set_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_ptr()) })
+        }
+
+        pub fn get(&self, names: &[u32]) -> Result<Vec<Value>, String> {
+            let mut vals = vec![Value::default(); names.len()];
+            check("WHvGetVirtualProcessorRegisters", unsafe { (self.a.get_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_mut_ptr()) })?;
+            Ok(vals)
+        }
+
+        /// Ring-3 long mode with page tables at `cr3`; the GDT, IDT and TSS
+        /// are empty placeholders at `sys` (one page, mapped readable).
+        pub fn setup_long_mode(&self, cr3: u64, sys: u64) -> Result<(), String> {
+            self.set(&[
+                (reg::CR0, Value::u64(CR0)),
+                (reg::CR4, Value::u64(CR4)),
+                (reg::EFER, Value::u64(EFER)),
+                (reg::CR3, Value::u64(cr3)),
+                (reg::PAT, Value::u64(0x0007_0406_0007_0406)),
+                (reg::CS, Value::segment(0, 0xffff_ffff, SEL_CODE3, ATTR_CODE3)),
+                (reg::SS, Value::segment(0, 0xffff_ffff, SEL_DATA3, ATTR_DATA3)),
+                (reg::DS, Value::segment(0, 0xffff_ffff, SEL_DATA3, ATTR_DATA3)),
+                (reg::ES, Value::segment(0, 0xffff_ffff, SEL_DATA3, ATTR_DATA3)),
+                (reg::FS, Value::segment(0, 0xffff_ffff, SEL_DATA3, ATTR_DATA3)),
+                (reg::GS, Value::segment(0, 0xffff_ffff, SEL_DATA3, ATTR_DATA3)),
+                (reg::TR, Value::segment(sys + 0x800, 0x67, SEL_TSS, ATTR_TSS)),
+                (reg::LDTR, Value::segment(0, 0, 0, 0)),
+                (reg::GDTR, Value::table(sys, 0x4f)),
+                (reg::IDTR, Value::table(sys + 0x400, 0)),
+                (reg::RFLAGS, Value::u64(0x202)),
+            ])
+        }
+
+        /// Run until the guest stops.
+        pub fn run(&self) -> Result<Exit, String> {
+            #[repr(C, align(16))]
+            struct Ctx([u8; 256]);
+            let mut c = Ctx([0; 256]);
+            check("WHvRunVirtualProcessor", unsafe { (self.a.run_vp)(self.part, 0, c.0.as_mut_ptr() as *mut c_void, 256) })?;
+            let b = &c.0;
+            let u32_at = |k: usize| u32::from_le_bytes(b[k..k + 4].try_into().unwrap());
+            let u64_at = |k: usize| u64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+            let rip = u64_at(32);
+            Ok(match u32_at(0) {
+                // WHvRunVpExitReasonException
+                0x1002 => {
+                    let n = (b[48] as usize).min(16);
+                    Exit::Exception { vector: b[72], error: u32_at(76), param: u64_at(80), rip, bytes: b[52..52 + n].to_vec() }
+                }
+                // WHvRunVpExitReasonMemoryAccess
+                0x1 => Exit::Memory { gpa: u64_at(72), gva: u64_at(80), write: u32_at(68) & 3 == 1, rip },
+                // WHvRunVpExitReasonCanceled
+                0x2001 => Exit::Canceled,
+                reason => Exit::Other { reason, rip },
+            })
+        }
+    }
+
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            unsafe { (self.a.delete_partition)(self.part) };
+        }
+    }
+}
+
+/// Host memory for a guest: page-aligned, zeroed, committed.
+#[cfg(windows)]
+pub struct HostMem {
+    pub ptr: *mut u8,
+    pub size: usize,
+}
+
+#[cfg(windows)]
+impl HostMem {
+    pub fn new(size: usize) -> Option<HostMem> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut std::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut std::ffi::c_void;
+        }
+        // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04) } as *mut u8;
+        (!p.is_null()).then_some(HostMem { ptr: p, size })
+    }
+
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `size` bytes, committed and owned by this object.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostMem {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, kind: u32) -> i32;
+        }
+        unsafe { VirtualFree(self.ptr as *mut std::ffi::c_void, 0, 0x8000) };
+    }
+}
+
+/// Four-level page tables built in a flat guest-physical buffer: `mem` is
+/// mapped at guest-physical `base`, and tables come from its first `tables`
+/// bytes.
+pub struct PageTables {
+    pub base: u64,
+    next: u64,
+    end: u64,
+}
+
+impl PageTables {
+    /// The PML4 goes at `base`; later tables follow it.
+    pub fn new(mem: &mut [u8], base: u64, tables: u64) -> Self {
+        mem[..4096].fill(0);
+        PageTables { base, next: base + 4096, end: base + tables }
+    }
+
+    /// Map 4 KiB page `gva` to `gpa` with entry bits `flags` (P is added).
+    pub fn map(&mut self, mem: &mut [u8], gva: u64, gpa: u64, flags: u64) -> Result<(), String> {
+        let mut table = self.base;
+        for level in (1..4).rev() {
+            let idx = (gva >> (12 + 9 * level)) & 0x1ff;
+            let at = (table - self.base + idx * 8) as usize;
+            let e = u64::from_le_bytes(mem[at..at + 8].try_into().unwrap());
+            table = if e & PTE_P != 0 {
+                e & 0x000f_ffff_ffff_f000
+            } else {
+                if self.next >= self.end {
+                    return Err("out of page table space".into());
+                }
+                let t = self.next;
+                self.next += 4096;
+                let o = (t - self.base) as usize;
+                mem[o..o + 4096].fill(0);
+                // Upper levels allow everything; the leaf decides.
+                mem[at..at + 8].copy_from_slice(&(t | PTE_P | PTE_W | PTE_U).to_le_bytes());
+                t
+            };
+        }
+        let at = (table - self.base + ((gva >> 12) & 0x1ff) * 8) as usize;
+        mem[at..at + 8].copy_from_slice(&(gpa | flags | PTE_P).to_le_bytes());
+        Ok(())
+    }
+}
+
+/// Run a few instructions in ring 3 and check that `syscall` and a page
+/// fault both come back out (`hf hv`). Returns a report.
+#[cfg(windows)]
+pub fn self_test() -> Result<String, String> {
+    let vm = Vm::new()?;
+    // Guest-physical layout: 0..64K page tables, 64K system page, then data.
+    let mut mem = HostMem::new(1 << 20).ok_or("VirtualAlloc failed")?;
+    unsafe { vm.map(mem.ptr, 0, mem.size as u64, MAP_R | MAP_W | MAP_X)? };
+    let m = mem.bytes();
+    let mut pt = PageTables::new(m, 0, 0x10000);
+    let (sys, code, stack, data) = (0x10000u64, 0x11000u64, 0x12000u64, 0x13000u64);
+    // mov eax, [0x500000]; mov edi, 42; syscall; jmp $
+    let prog = [0x8b, 0x04, 0x25, 0x00, 0x00, 0x50, 0x00, 0xbf, 0x2a, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xfe];
+    m[code as usize..code as usize + prog.len()].copy_from_slice(&prog);
+    m[data as usize..data as usize + 4].copy_from_slice(&0x1234u32.to_le_bytes());
+    pt.map(m, 0x400000, code, PTE_U)?;
+    pt.map(m, 0x7fff_f000, stack, PTE_U | PTE_W | PTE_NX)?;
+    vm.setup_long_mode(0, sys)?;
+    vm.set(&[(reg::RIP, Value::u64(0x400000)), (reg::RSP, Value::u64(0x7fff_fff0))])?;
+    let t = std::time::Instant::now();
+    let mut report = String::new();
+    // 1: the load faults (nothing at 0x500000 yet); map it and go on.
+    match vm.run()? {
+        Exit::Exception { vector: PF, param: 0x500000, .. } => report += "page fault: caught at 0x500000\n",
+        e => return Err(format!("expected a page fault at 0x500000, got {e:?}")),
+    }
+    pt.map(m, 0x500000, data, PTE_U | PTE_NX)?;
+    // 2: syscall raises #UD with rax from the load.
+    match vm.run()? {
+        Exit::Exception { vector: UD, rip: 0x40000c, ref bytes, .. } if bytes.starts_with(&[0x0f, 0x05]) => {}
+        e => return Err(format!("expected syscall (#UD at 0x40000c), got {e:?}")),
+    }
+    let r = vm.get(&[reg::RAX, reg::RDI])?;
+    if (r[0].0[0], r[1].0[0]) != (0x1234, 42) {
+        return Err(format!("registers after syscall: rax {:#x} rdi {}", r[0].0[0], r[1].0[0]));
+    }
+    report += "syscall: caught, rax 0x1234 (loaded), rdi 42\n";
+    // 3: round trips, the cost of each syscall exit.
+    let n = 20000;
+    let t2 = std::time::Instant::now();
+    for _ in 0..n {
+        vm.set(&[(reg::RIP, Value::u64(0x40000c))])?;
+        match vm.run()? {
+            Exit::Exception { vector: UD, .. } => {}
+            e => return Err(format!("round trip: {e:?}")),
+        }
+    }
+    let each = t2.elapsed().as_secs_f64() / n as f64;
+    report += &format!("syscall round trip: {:.2} us ({} exits)\n", each * 1e6, n);
+    report += &format!("total {:.1} ms\n", t.elapsed().as_secs_f64() * 1e3);
+    Ok(report)
+}

@@ -655,13 +655,25 @@ impl Process {
             m.load(sp, bytes)?;
             Ok(sp)
         };
+        // As Linux lays them out: the argument strings, then the
+        // environment's, one after another in order (programs such as
+        // Android's zygote rewrite argv[0] over the whole block).
+        let mut block = Vec::new();
+        let mut at = Vec::new();
+        for s in args.iter().chain(env) {
+            at.push(block.len() as u64);
+            block.extend_from_slice(s.as_bytes());
+            block.push(0);
+        }
+        let start = push(&mut self.m, &block)?;
+        let mut addrs = at.into_iter().map(|o| start + o);
+        let argv: Vec<u64> = addrs.by_ref().take(args.len()).collect();
+        let envp: Vec<u64> = addrs.collect();
         let mut cstr = |m: &mut Machine, s: &str| {
             let mut b = s.as_bytes().to_vec();
             b.push(0);
             push(m, &b)
         };
-        let argv: Vec<u64> = args.iter().map(|a| cstr(&mut self.m, a)).collect::<Result<_, _>>()?;
-        let envp: Vec<u64> = env.iter().map(|a| cstr(&mut self.m, a)).collect::<Result<_, _>>()?;
         let platform = cstr(&mut self.m, "aarch64")?;
         let random: [u8; 16] = std::array::from_fn(|_| self.next_random() as u8);
         let random_at = push(&mut self.m, &random)?;
@@ -1310,8 +1322,8 @@ impl Process {
     /// one (Android's runtime relies on this), else kill the process. `None`
     /// means the first process crashed: the run ends with the fault.
     fn fault(&mut self, f: Fault) -> Option<Flow> {
-        if self.trace {
-            eprintln!("[strace {}] fault: {f}", self.tid());
+        if self.trace || std::env::var_os("HF_FAULTS").is_some() {
+            eprintln!("[strace {}] fault in {}: {f}", self.tid(), self.exe);
             self.backtrace("fault");
         }
         let (sig, pc, addr) = match f {
@@ -1487,6 +1499,15 @@ impl Process {
                 if g == format!("{SELINUXFS}/create") {
                     return self.vfs.open_txn(&g, selinux_create, a[2]);
                 }
+                if g == format!("{SELINUXFS}/context") {
+                    // security_check_context: every context is valid (echoed back).
+                    return self.vfs.open_txn(&g, |req| req.to_vec(), a[2]);
+                }
+                if g == format!("{SELINUXFS}/access") {
+                    // security_compute_av: allowed, decided, auditallow,
+                    // auditdeny, seqno, flags; all allowed (permissive).
+                    return self.vfs.open_txn(&g, |_| b"ffffffff ffffffff 0 ffffffff 1 0\0".to_vec(), a[2]);
+                }
                 if let (Some(root), Some((dir, "cgroup.procs" | "tasks"))) = (crate::cgroup::root_of(&g), g.rsplit_once('/')) {
                     // Group membership, kept for real (see crate::cgroup).
                     self.vfs.stat_path(dir)?;
@@ -1501,6 +1522,9 @@ impl Process {
                 }
                 if let Some(data) = self.proc_file(&g) {
                     return self.vfs.open_bytes(&g, &data, a[2]);
+                }
+                if let Some(names) = self.proc_dir(&g) {
+                    return self.vfs.open_listing(&g, names, a[2]);
                 }
                 self.vfs.open(AT_FDCWD, &g, a[2])
             })()),
@@ -1554,7 +1578,9 @@ impl Process {
                 } else {
                     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
                     let g = self.vfs.resolve(fd, &path)?;
-                    if a[3] & AT_SYMLINK_NOFOLLOW != 0 && self.proc_link(&g).is_none() {
+                    if self.proc_dir(&g).is_some() {
+                        crate::vfs::Vfs::dir_stat(&g)
+                    } else if a[3] & AT_SYMLINK_NOFOLLOW != 0 && self.proc_link(&g).is_none() {
                         self.vfs.lstat_path(&g)?
                     } else {
                         self.vfs.stat_path(&self.exe_path(g))?
@@ -2495,6 +2521,21 @@ impl Process {
 
     /// Generated files: `/proc` of this process (`maps`, `cmdline`, the
     /// SELinux context) and a permissive selinuxfs with no policy loaded.
+    /// Generated /proc directories of this process: `task` (its threads)
+    /// and `fd` (its open files), as (name, d_type).
+    fn proc_dir(&self, g: &str) -> Option<Vec<(String, u8)>> {
+        let (who, what) = g.strip_prefix("/proc/")?.split_once('/')?;
+        let me = who == "self" || who.parse::<u64>().ok() == Some(self.pid);
+        if !me {
+            return None;
+        }
+        match what {
+            "task" => Some(self.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).map(|t| (t.tid.to_string(), 4)).collect()),
+            "fd" => Some(self.vfs.open_fds().into_iter().map(|k| (k.to_string(), 10)).collect()),
+            _ => None,
+        }
+    }
+
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
         if g == ODM_BUILD_PROP && self.vfs.root.is_some() {
             // The image's own ODM properties (if any), then HyperFluid's.
@@ -2574,7 +2615,7 @@ impl Process {
                 f[5] = self.pid.to_string();
                 f[13] = ticks.to_string();
                 f[17] = "20".into();
-                f[19] = self.threads.len().to_string();
+                f[19] = self.live_threads().to_string();
                 f[27] = (ADDR_TOP - PAGE).to_string();
                 Some((f.join(" ") + "\n").into_bytes())
             }

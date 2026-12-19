@@ -34,6 +34,7 @@ pub mod props;
 pub mod signal;
 pub mod simd;
 pub mod vfs;
+pub mod whp;
 
 pub use machine::{Cpu, Exit, Fault, Machine};
 pub use memory::Memory;
