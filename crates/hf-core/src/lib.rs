@@ -40,6 +40,7 @@ pub mod signal;
 pub mod simd;
 pub mod vdso;
 pub mod vfs;
+pub mod waits;
 pub mod whp;
 
 pub use machine::{Cpu, Exit, Fault, Machine};

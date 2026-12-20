@@ -12,6 +12,7 @@ use std::rc::{Rc, Weak};
 
 use crate::vfs::errno::*;
 use crate::vfs::Fd;
+use crate::waits::{changed, key_of, reshaped, Needs};
 
 pub const POLLIN: i16 = 1;
 pub const POLLOUT: i16 = 4;
@@ -116,6 +117,7 @@ impl PipeEnd {
             p.readers += 1;
         }
         p.gen += 1;
+        changed(key_of(&*p));
         Self { pipe: pipe.clone(), write }
     }
 
@@ -165,6 +167,7 @@ impl PipeEnd {
         }
         p.head += used as u64;
         p.gen += 1;
+        changed(key_of(p));
         let fds = if here && (used > 0 || p.msgs.is_some()) { p.rights.pop_front().unwrap().1 } else { Vec::new() };
         // Descriptors attached to bytes that are gone now (never happens
         // unless a message was empty) are dropped.
@@ -207,6 +210,7 @@ impl PipeEnd {
             p.rights.push_back((at, fds));
         }
         p.gen += 1;
+        changed(key_of(p));
         Ok(n)
     }
 
@@ -234,6 +238,7 @@ impl Drop for PipeEnd {
             p.readers -= 1;
         }
         p.gen += 1;
+        changed(key_of(&*p));
     }
 }
 
@@ -373,6 +378,57 @@ impl Ready {
         }
     }
 
+    /// Its name in diagnostics.
+    pub fn kind(&self) -> String {
+        match self {
+            Ready::Always => "always".into(),
+            Ready::Pipe(..) => "pipe".into(),
+            Ready::Sock { .. } => "socket".into(),
+            Ready::Unconnected => "unconnected".into(),
+            Ready::Listen(_) => "listener".into(),
+            Ready::Event(_) => "eventfd".into(),
+            Ready::Timer(_) => "timerfd".into(),
+            Ready::Signal(_) => "signalfd".into(),
+            Ready::Epoll(e) => format!("epoll of {:?}", e.borrow().list.iter().filter(|i| i.reportable().is_some()).map(|i| i.ready.kind()).collect::<Vec<_>>()),
+            Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
+            Ready::Gpu(_) => "gpu".into(),
+        }
+    }
+
+    /// What has to change for this to become ready.
+    pub fn needs(&self, now: u64, out: &mut Needs) {
+        self.needs_at(now, out, 0)
+    }
+
+    fn needs_at(&self, now: u64, out: &mut Needs, depth: u32) {
+        match self {
+            Ready::Always | Ready::Unconnected => {}
+            Ready::Pipe(p, _) => out.keys.push(p.as_ptr() as usize),
+            Ready::Sock { rx, tx } => out.keys.extend(rx.iter().chain(tx).map(|p| p.as_ptr() as usize)),
+            Ready::Listen(l) => out.keys.push(l.as_ptr() as usize),
+            Ready::Event(e) => out.keys.push(e.as_ptr() as usize),
+            Ready::Signal(s) => out.keys.push(s.as_ptr() as usize),
+            Ready::Timer(t) => {
+                out.keys.push(t.as_ptr() as usize);
+                match t.borrow().deadline {
+                    Some(d) if d > now => out.deadlines.push(d),
+                    // Expired, and not read: an edge-triggered waiter sees
+                    // each further interval.
+                    Some(_) => out.always = true,
+                    None => {}
+                }
+            }
+            Ready::Binder(_, p, _) => out.keys.push(crate::binder::key(*p)),
+            Ready::Gpu(_) => out.always = true,
+            Ready::Epoll(e) => {
+                out.keys.push(e.as_ptr() as usize);
+                if depth < 4 {
+                    e.borrow().list.iter().filter(|i| !i.disabled).for_each(|i| i.ready.needs_at(now, out, depth + 1));
+                }
+            }
+        }
+    }
+
     /// When this becomes ready by itself as time passes (an armed timer).
     pub fn deadline(&self) -> Option<u64> {
         self.deadline_at(0)
@@ -423,6 +479,7 @@ impl EventFd {
         let v = if self.semaphore { 1 } else { self.count };
         self.count -= v;
         self.gen += 1;
+        changed(key_of(self));
         buf[..8].copy_from_slice(&v.to_le_bytes());
         Ok(8)
     }
@@ -440,6 +497,7 @@ impl EventFd {
         }
         self.count += v;
         self.gen += 1;
+        changed(key_of(self));
         Ok(8)
     }
 
@@ -469,6 +527,7 @@ impl SignalFd {
         if sig >= 32 || !self.queue.iter().any(|q| q.0 == sig) {
             self.queue.push_back((sig, code, pid, status));
             self.gen += 1;
+        changed(key_of(self));
         }
     }
 
@@ -491,6 +550,7 @@ impl SignalFd {
             n += 128;
         }
         self.gen += 1;
+        changed(key_of(self));
         Ok(n)
     }
 }
@@ -537,6 +597,7 @@ impl TimerFd {
             _ => None,
         };
         self.gen += 1;
+        reshaped(key_of(self));
         buf[..8].copy_from_slice(&n.to_le_bytes());
         Ok(8)
     }
@@ -560,6 +621,7 @@ impl TimerFd {
             Some(now.saturating_add(value))
         };
         self.gen += 1;
+        reshaped(key_of(self));
         old
     }
 }
@@ -611,6 +673,7 @@ impl Epoll {
     /// `epoll_ctl`: 1 = ADD, 2 = DEL, 3 = MOD.
     pub fn ctl(&mut self, op: u64, fd: i64, ready: Ready, events: u32, data: u64) -> Result<(), i64> {
         let pos = self.list.iter().position(|i| i.fd == fd && i.ready.same(&ready));
+        reshaped(key_of(self));
         match (op, pos) {
             (1, Some(_)) => Err(EEXIST),
             (1, None) => {
@@ -777,6 +840,7 @@ impl Sock {
         let (client, server) = Sock::pair(stype, self.name(), Some(l.name.clone()));
         l.backlog.push_back(server);
         l.gen += 1;
+        changed(key_of(&*l));
         *self = client;
         Ok(())
     }
@@ -787,6 +851,7 @@ impl Sock {
         let mut l = l.borrow_mut();
         let s = l.backlog.pop_front().ok_or_else(|| would_block(nonblock))?;
         l.gen += 1;
+        changed(key_of(&*l));
         Ok(s)
     }
 

@@ -36,6 +36,7 @@ use crate::machine::{Arch, Cpu, Exit, Fault, Machine};
 use crate::memory::{Memory, PROT_R, PROT_W};
 use crate::signal::*;
 use crate::ipc::{Clock, Wait};
+use crate::waits::{Entry, Needs, Waits};
 use crate::vfs::{errno::*, Vfs, WriteTo, AT_FDCWD, O_CLOEXEC};
 
 /// First guest address; everything below faults (catches NULL dereferences).
@@ -339,12 +340,22 @@ struct Thread {
     /// use. While the thread runs, its own table is the process's and this
     /// holds the shared one; otherwise the reverse.
     fds: Option<Vec<Option<crate::vfs::Fd>>>,
+    /// The number of its current (or last) wait, see [`crate::waits`].
+    wait: u64,
 }
 
 impl Thread {
     fn new(tid: u64, cpu: Cpu, clear_tid: u64, mask: u64) -> Self {
-        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false, fds: None }
+        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false, fds: None, wait: 0 }
     }
+}
+
+/// How a blocked thread goes on.
+enum Wake {
+    Rerun,
+    /// Rerun, reporting that the timeout passed.
+    RerunTimedOut,
+    Ret(i64),
 }
 
 /// The first unblocked signal with a handler that is waiting for `th`.
@@ -464,6 +475,10 @@ pub struct Process {
     cred: Cred,
     // ---- shared
     procs: Vec<Parked>,
+    /// What blocked threads wait for.
+    waits: Waits,
+    /// `HF_SCHED=check`: verify each switch with a full scan.
+    sched_check: bool,
     next_tid: u64,
     rng: u64,
     /// The virtual clock (shared with timers in every process's files).
@@ -707,6 +722,8 @@ impl Process {
             alarm: None,
             ended: None,
             procs: Vec::new(),
+            waits: Waits::default(),
+            sched_check: std::env::var("HF_SCHED").is_ok_and(|v| v == "check"),
             next_tid: PID + 1,
             rng: 0x9e37_79b9_7f4a_7c15,
             clock,
@@ -813,6 +830,9 @@ impl Process {
         std::mem::swap(&mut self.alarm, &mut p.alarm);
         std::mem::swap(&mut self.ended, &mut p.ended);
         std::mem::swap(&mut self.cred, &mut p.cred);
+        // (The one leaving may have runnable threads: `pick_next` looks.)
+        self.waits.runnable.insert(p.pid);
+        self.waits.runnable.remove(&self.pid);
         self.m.switched_in();
         // Another thread may have written the reserved address: drop the reservation.
         self.m.cpu.excl = None;
@@ -1113,77 +1133,219 @@ impl Process {
         }
     }
 
-    /// Make every thread whose wait is over runnable: its syscall reruns,
-    /// or returns a result (EINTR, ETIMEDOUT, 0 for a finished sleep).
-    fn wake_ready(&mut self) {
-        enum Wake {
-            Rerun,
-            /// Rerun, reporting that the timeout passed.
-            RerunTimedOut,
-            Ret(i64),
-        }
+    /// The running thread waits from now on.
+    fn park(&mut self, state: TState) -> Flow {
+        let th = &mut self.threads[self.cur];
+        th.state = state;
+        th.wait = self.waits.begin(th.tid);
+        self.waits.fresh.push((self.pid, th.tid, th.wait));
+        Flow::Switch
+    }
+
+    /// Where the thread of a wait is, if it is still in that wait: the
+    /// parked process (None: the running one) and the thread's index.
+    fn waiting(&self, &(pid, tid, wait): &Entry) -> Option<(Option<usize>, usize)> {
+        let (k, threads) = if pid == self.pid {
+            (None, &self.threads)
+        } else {
+            let k = self.procs.iter().position(|p| p.pid == pid)?;
+            (Some(k), &self.procs[k].threads)
+        };
+        let t = threads.iter().position(|t| t.tid == tid)?;
+        (threads[t].wait == wait && matches!(threads[t].state, TState::Blocked(_) | TState::Futex { .. })).then_some((k, t))
+    }
+
+    /// Whether thread `t` of process `k` can go on, and how.
+    fn wake_for(&self, k: Option<usize>, t: usize) -> Option<Wake> {
+        let (pid, th, sigpend, sigact) = match k {
+            None => (self.pid, &self.threads[t], self.sigpend, &self.sigact),
+            Some(k) => {
+                let p = &self.procs[k];
+                (p.pid, &p.threads[t], p.sigpend, &p.sigact)
+            }
+        };
         let now = self.clock.get();
         let due = |d: &Option<u64>| d.is_some_and(|d| now >= d);
-        // None = the running process, Some(k) = parked process k.
-        let mut ready = Vec::new();
-        let all = std::iter::once((None, self.pid, &self.threads, self.sigpend, &self.sigact))
-            .chain(self.procs.iter().enumerate().map(|(k, p)| (Some(k), p.pid, &p.threads, p.sigpend, &p.sigact)));
-        for (k, pid, threads, sigpend, sigact) in all {
-            for (t, th) in threads.iter().enumerate() {
-                // A caught, unblocked signal interrupts any wait (SA_RESTART
-                // reruns I/O and wait4 after the handler, as on Linux).
-                // A wait that is already satisfied completes first (the
-                // signal is then delivered on the way out), as on Linux.
-                let sig = deliverable(th, sigpend, sigact);
-                let wake = match (&th.state, sig) {
-                    (TState::Blocked(b), _) if self.block_ready(pid, b) => Some(Wake::Rerun),
-                    (TState::Blocked(Block::SigWait { set, .. }), _) if (th.pending | sigpend) & set != 0 => Some(Wake::Rerun),
-                    (TState::Blocked(Block::SigWait { deadline, .. }), _) if due(deadline) => Some(Wake::Ret(-EAGAIN)),
-                    (TState::Blocked(Block::Sleep(d)), _) if now >= *d => Some(Wake::Ret(0)),
-                    (TState::Blocked(Block::Poll { deadline, .. }), _) if due(deadline) => Some(Wake::RerunTimedOut),
-                    (TState::Futex { deadline, .. }, _) if due(deadline) => Some(Wake::Ret(-ETIMEDOUT)),
-                    // Sleeps, polls and futex waits are never restarted.
-                    (TState::Blocked(Block::Signal | Block::Sleep(_) | Block::Poll { .. }), Some(_)) | (TState::Futex { .. }, Some(_)) => {
-                        Some(Wake::Ret(-EINTR))
+        // A caught, unblocked signal interrupts any wait (SA_RESTART
+        // reruns I/O and wait4 after the handler, as on Linux).
+        // A wait that is already satisfied completes first (the
+        // signal is then delivered on the way out), as on Linux.
+        let sig = deliverable(th, sigpend, sigact);
+        match (&th.state, sig) {
+            (TState::Blocked(b), _) if self.block_ready(pid, b) => Some(Wake::Rerun),
+            (TState::Blocked(Block::SigWait { set, .. }), _) if (th.pending | sigpend) & set != 0 => Some(Wake::Rerun),
+            (TState::Blocked(Block::SigWait { deadline, .. }), _) if due(deadline) => Some(Wake::Ret(-EAGAIN)),
+            (TState::Blocked(Block::Sleep(d)), _) if now >= *d => Some(Wake::Ret(0)),
+            (TState::Blocked(Block::Poll { deadline, .. }), _) if due(deadline) => Some(Wake::RerunTimedOut),
+            (TState::Futex { deadline, .. }, _) if due(deadline) => Some(Wake::Ret(-ETIMEDOUT)),
+            // Sleeps, polls and futex waits are never restarted.
+            (TState::Blocked(Block::Signal | Block::Sleep(_) | Block::Poll { .. }), Some(_)) | (TState::Futex { .. }, Some(_)) => Some(Wake::Ret(-EINTR)),
+            (TState::Blocked(_), Some(s)) if sigact[s].flags & SA_RESTART != 0 => Some(Wake::Rerun),
+            (TState::Blocked(_), Some(_)) => Some(Wake::Ret(-EINTR)),
+            _ => None,
+        }
+    }
+
+    /// What the wait of thread `t` of process `k` depends on.
+    fn needs(&self, k: Option<usize>, t: usize) -> Needs {
+        let th = k.map_or(&self.threads, |k| &self.procs[k].threads);
+        let now = self.clock.get();
+        let mut n = Needs::default();
+        match &th[t].state {
+            TState::Futex { deadline, .. } | TState::Blocked(Block::SigWait { deadline, .. }) => n.deadlines.extend(deadline),
+            TState::Blocked(Block::Sleep(d)) => n.deadlines.push(*d),
+            TState::Blocked(Block::Io(w)) => w.ready.needs(now, &mut n),
+            TState::Blocked(Block::Poll { waits, deadline }) => {
+                n.deadlines.extend(deadline);
+                waits.iter().for_each(|w| w.ready.needs(now, &mut n));
+            }
+            // (Few threads wait for children.)
+            TState::Blocked(Block::Child(_)) => n.always = true,
+            TState::Blocked(Block::Signal) | TState::Runnable | TState::Dead => {}
+        }
+        n
+    }
+
+    /// Look at a wait: Some(true) if it is over (the thread is runnable
+    /// now), Some(false) if it goes on, None if it was over already.
+    fn look(&mut self, w: &mut Waits, e: &Entry) -> Option<bool> {
+        if !w.current(e) {
+            return None;
+        }
+        let (k, t) = self.waiting(e)?;
+        let Some(wake) = self.wake_for(k, t) else { return Some(false) };
+        self.wake(w, k, t, wake);
+        Some(true)
+    }
+
+    fn wake(&mut self, w: &mut Waits, k: Option<usize>, t: usize, wake: Wake) {
+        let (m, threads, cur) = match k {
+            None => (&mut self.m, &mut self.threads, self.cur),
+            Some(k) => {
+                let p = &mut self.procs[k];
+                w.runnable.insert(p.pid);
+                (&mut p.m, &mut p.threads, p.cur)
+            }
+        };
+        let th = &mut threads[t];
+        th.state = TState::Runnable;
+        let cpu = if t == cur { &mut m.cpu } else { &mut th.cpu };
+        match wake {
+            Wake::Rerun => cpu.pc -= cpu.syscall_len(),
+            Wake::RerunTimedOut => {
+                cpu.pc -= cpu.syscall_len();
+                th.timed_out = true;
+            }
+            Wake::Ret(v) => cpu.x[0] = v as u64,
+        }
+    }
+
+    /// Make every thread whose wait is over runnable: its syscall reruns,
+    /// or returns a result (EINTR, ETIMEDOUT, 0 for a finished sleep).
+    /// Only waits that may be over are looked at (see [`crate::waits`]).
+    fn wake_ready(&mut self) {
+        let mut w = std::mem::take(&mut self.waits);
+        let now = self.clock.get();
+        loop {
+            // (Looking can cause changes: binder finishes what it put off.)
+            let changes = crate::waits::take_changed();
+            if changes.is_empty() {
+                break;
+            }
+            for (key, reshaped) in changes {
+                let mut v = w.take(key);
+                v.retain(|e| match self.look(&mut w, e) {
+                    Some(false) if reshaped => {
+                        // It may depend on other things now: start over.
+                        let (k, t) = self.waiting(e).unwrap();
+                        let e = (e.0, e.1, w.begin(e.1));
+                        match k {
+                            None => self.threads[t].wait = e.2,
+                            Some(k) => self.procs[k].threads[t].wait = e.2,
+                        }
+                        w.register(e, self.needs(k, t));
+                        false
                     }
-                    (TState::Blocked(_), Some(s)) if sigact[s].flags & SA_RESTART != 0 => Some(Wake::Rerun),
-                    (TState::Blocked(_), Some(_)) => Some(Wake::Ret(-EINTR)),
-                    _ => None,
-                };
-                if let Some(w) = wake {
-                    ready.push((k, t, w));
-                }
+                    r => r == Some(false),
+                });
+                w.put_back(key, v);
             }
         }
-        for (k, t, wake) in ready {
-            let (m, threads, cur) = match k {
-                None => (&mut self.m, &mut self.threads, self.cur),
-                Some(k) => {
-                    let p = &mut self.procs[k];
-                    (&mut p.m, &mut p.threads, p.cur)
+        for pid in std::mem::take(&mut w.poked) {
+            let threads = if pid == self.pid { Some(&self.threads) } else { self.procs.iter().find(|p| p.pid == pid).map(|p| &p.threads) };
+            let all: Vec<Entry> = threads.into_iter().flatten().map(|t| (pid, t.tid, t.wait)).collect();
+            for e in all {
+                self.look(&mut w, &e);
+            }
+        }
+        while let Some(e) = w.pop_due(now) {
+            self.look(&mut w, &e);
+        }
+        let mut v = std::mem::take(&mut w.always);
+        v.retain(|e| self.look(&mut w, e) == Some(false));
+        w.always = v;
+        for e in std::mem::take(&mut w.fresh) {
+            if self.look(&mut w, &e) == Some(false) {
+                let (k, t) = self.waiting(&e).unwrap();
+                w.register(e, self.needs(k, t));
+            }
+        }
+        if self.sched_check {
+            self.check_wakes(&mut w);
+        }
+        self.waits = w;
+    }
+
+    /// `HF_SCHED=check`: look at every thread, and report what was missed.
+    fn check_wakes(&mut self, w: &mut Waits) {
+        for k in std::iter::once(None).chain((0..self.procs.len()).map(Some)) {
+            let n = k.map_or(&self.threads, |k| &self.procs[k].threads).len();
+            for t in 0..n {
+                if let Some(wake) = self.wake_for(k, t) {
+                    let (pid, th) = k.map_or((self.pid, &self.threads[t]), |k| (self.procs[k].pid, &self.procs[k].threads[t]));
+                    let what = match &th.state {
+                        TState::Futex { .. } => "futex".to_string(),
+                        TState::Blocked(Block::Io(w)) => format!("io {}", w.ready.kind()),
+                        TState::Blocked(Block::Poll { waits, .. }) => format!("poll {:?}", waits.iter().map(|w| w.ready.kind()).collect::<Vec<_>>()),
+                        _ => "sleep, child or signal".into(),
+                    };
+                    eprintln!("[sched] MISSED WAKE: thread {} of {pid}, {what}", th.tid);
+                    self.wake(w, k, t, wake);
                 }
-            };
-            let th = &mut threads[t];
-            th.state = TState::Runnable;
-            let cpu = if t == cur { &mut m.cpu } else { &mut th.cpu };
-            match wake {
-                Wake::Rerun => cpu.pc -= cpu.syscall_len(),
-                Wake::RerunTimedOut => {
-                    cpu.pc -= cpu.syscall_len();
-                    th.timed_out = true;
+            }
+            if let Some(p) = k.map(|k| &self.procs[k]) {
+                if p.threads.iter().any(|t| t.state.runnable()) && !w.runnable.contains(&p.pid) {
+                    eprintln!("[sched] MISSED PROCESS: {} can run", p.pid);
+                    w.runnable.insert(p.pid);
                 }
-                Wake::Ret(v) => cpu.x[0] = v as u64,
             }
         }
     }
 
     /// The earliest virtual time at which something waiting becomes ready
     /// by itself: a sleep, a timeout, an armed timer, an alarm.
-    fn next_deadline(&self) -> Option<u64> {
+    fn next_deadline(&mut self) -> Option<u64> {
+        let mut w = std::mem::take(&mut self.waits);
+        let d = w.first_due(|e| self.waiting(e).is_some());
+        let d = [d, w.alarm].into_iter().flatten().min();
+        self.waits = w;
+        if self.sched_check {
+            let now = self.clock.get();
+            let full = self.full_deadline().filter(|&f| f > now);
+            if full.is_some_and(|f| d.is_none_or(|d| f < d)) {
+                eprintln!("[sched] MISSED DEADLINE: {full:?}, not {d:?} (now {now})");
+                return full;
+            }
+        }
+        d
+    }
+
+    /// [`Process::next_deadline`] from a look at every thread.
+    fn full_deadline(&self) -> Option<u64> {
         let all = std::iter::once((&self.threads, self.alarm)).chain(self.procs.iter().filter(|p| p.ended.is_none()).map(|p| (&p.threads, p.alarm)));
         let mut best: Option<u64> = None;
         let mut see = |d: Option<u64>| {
-            if let Some(d) = d {
+            if let Some(d) = d.filter(|&d| d > self.clock.get()) {
                 best = Some(best.map_or(d, |b| b.min(d)));
             }
         };
@@ -1209,6 +1371,9 @@ impl Process {
     /// Send SIGALRM to every process whose `setitimer` alarm is due.
     fn fire_alarms(&mut self) {
         let now = self.clock.get();
+        if self.waits.alarm.is_none_or(|d| now < d) {
+            return;
+        }
         let mut due = Vec::new();
         let step = |alarm: &mut Option<(u64, u64)>, pid: u64, due: &mut Vec<u64>| {
             if let Some((d, iv)) = *alarm {
@@ -1222,6 +1387,7 @@ impl Process {
         for p in self.procs.iter_mut().filter(|p| p.ended.is_none()) {
             step(&mut p.alarm, p.pid, &mut due);
         }
+        self.waits.alarm = self.procs.iter().filter(|p| p.ended.is_none()).filter_map(|p| p.alarm).chain(self.alarm).map(|a| a.0).min();
         for pid in due {
             if let f @ (Flow::Exit(_) | Flow::Signal(_)) = self.signal(pid, None, SIGALRM) {
                 self.halt = Some(f);
@@ -1274,13 +1440,18 @@ impl Process {
         // the current thread itself.
         let mut pick = here(self, self.cur + 1..n).map(|t| (None, t));
         if pick.is_none() {
-            let mut order: Vec<usize> = (0..self.procs.len()).collect();
-            order.sort_by_key(|&k| self.procs[k].pid.wrapping_sub(self.pid + 1));
-            pick = order.into_iter().find_map(|k| {
-                let p = &self.procs[k];
-                let n = p.threads.len();
-                (0..n).map(|i| (p.cur + i) % n).find(|&t| p.threads[t].state.runnable()).map(|t| (Some(k), t))
-            });
+            let order: Vec<u64> = self.waits.runnable.range(self.pid + 1..).chain(self.waits.runnable.range(..=self.pid)).copied().collect();
+            for pid in order {
+                pick = self.procs.iter().position(|p| p.pid == pid).and_then(|k| {
+                    let p = &self.procs[k];
+                    let n = p.threads.len();
+                    (0..n).map(|i| (p.cur + i) % n).find(|&t| p.threads[t].state.runnable()).map(|t| (Some(k), t))
+                });
+                if pick.is_some() {
+                    break;
+                }
+                self.waits.runnable.remove(&pid);
+            }
         }
         if pick.is_none() {
             pick = here(self, 0..(self.cur + 1).min(n)).map(|t| (None, t));
@@ -1303,8 +1474,7 @@ impl Process {
 
     /// Block the current thread until `b` is ready; the syscall then reruns.
     fn block(&mut self, b: Block) -> Flow {
-        self.threads[self.cur].state = TState::Blocked(b);
-        Flow::Switch
+        self.park(TState::Blocked(b))
     }
 
     /// End the running process. The first process ending ends the run;
@@ -1328,6 +1498,7 @@ impl Process {
         if let Some(p) = self.procs.iter_mut().find(|p| p.pid == parent && p.ended.is_none()) {
             if p.sigact[SIGCHLD].caught() {
                 p.sigpend |= bit(SIGCHLD);
+                self.waits.poked.push(parent);
             } else {
                 // A parent reading SIGCHLD from a signalfd (Android's init).
                 let (code, status) = match how {
@@ -1339,6 +1510,7 @@ impl Process {
         }
         for t in &mut self.threads {
             t.state = TState::Dead;
+            self.waits.forget(t.tid);
         }
         // Free its memory and close its files (pipe readers then see EOF).
         self.retired_other += self.m.retired;
@@ -1399,6 +1571,7 @@ impl Process {
                     if let TState::Futex { addr: a, bitset: b, .. } = p.threads[t].state {
                         if b & bitset != 0 && p.m.mem.shared_key(a) == Some(key) {
                             p.threads[t].state = TState::Runnable;
+                            self.waits.runnable.insert(p.pid);
                             if t == p.cur {
                                 p.m.cpu.x[0] = 0;
                             } else {
@@ -1430,6 +1603,7 @@ impl Process {
                 if let TState::Futex { addr, .. } = p.threads[t].state {
                     if p.m.mem.shared_key(addr).is_some() {
                         p.threads[t].state = TState::Runnable;
+                        self.waits.runnable.insert(p.pid);
                         if t == p.cur {
                             p.m.cpu.x[0] = 0;
                         } else {
@@ -1818,6 +1992,7 @@ impl Process {
                     self.futex_wake(clear, 1, u32::MAX);
                 }
                 self.threads[t].state = TState::Dead;
+                self.waits.forget(self.threads[t].tid);
                 self.last_exit = a[0] as i32;
                 if self.live_threads() == 0 {
                     return self.exit_process(Term::Code(self.last_exit));
@@ -2156,6 +2331,7 @@ impl Process {
                     let mut act = SigAct::from_bytes(&self.read_bytes(a[1], 32)?);
                     act.mask &= !UNBLOCKABLE;
                     self.sigact[sig] = act;
+                    self.waits.poked.push(self.pid);
                     if !act.caught() {
                         // Signals that would now be dropped are discarded.
                         self.sigpend &= !bit(sig);
@@ -2321,6 +2497,7 @@ impl Process {
                     let b = self.read_bytes(new, 32)?;
                     let (interval, value) = (tv(&b[0..16]), tv(&b[16..32]));
                     self.alarm = (value > 0).then_some((now.saturating_add(value), interval));
+                    self.waits.alarm = [self.waits.alarm, self.alarm.map(|a| a.0)].into_iter().flatten().min();
                 }
                 if old != 0 {
                     let (iv, left) = prev.map_or((0, 0), |(d, iv)| (iv, d.saturating_sub(now)));
@@ -3616,8 +3793,7 @@ impl Process {
                     Ok(Some(ns)) => Some(ns.saturating_sub(self.clock_ns(if a[1] & 256 != 0 { 0 } else { 1 }) - self.clock.get())),
                     Err(e) => return Flow::Ret(-e),
                 };
-                self.threads[self.cur].state = TState::Futex { addr, bitset, deadline };
-                Flow::Switch
+                self.park(TState::Futex { addr, bitset, deadline })
             }
             WAKE | WAKE_BITSET => {
                 let bitset = if op == WAKE_BITSET { a[5] as u32 } else { u32::MAX };
@@ -3759,6 +3935,7 @@ impl Process {
             Some(th) => th.pending |= bit(sig),
             None => *sigpend |= bit(sig),
         }
+        self.waits.poked.push(pid);
         Flow::Ret(0)
     }
 
@@ -3793,6 +3970,7 @@ impl Process {
         let mut thread = Thread::new(pid, cpu, clear_tid, self.cur_mask());
         thread.alt = self.threads[self.cur].alt;
         self.vfs.cgroups.borrow_mut().fork(self.pid, pid);
+        self.waits.runnable.insert(pid);
         self.procs.push(Parked {
             pid,
             ppid: self.pid,

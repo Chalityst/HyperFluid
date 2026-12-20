@@ -182,7 +182,7 @@ enum Frame {
 
 #[derive(Default)]
 struct Thread {
-    todo: VecDeque<Work>,
+    todo: Queue,
     stack: Vec<Frame>,
     looper: bool,
     /// Blocked in a read, free to take the process's work.
@@ -203,6 +203,40 @@ struct Txn {
     offsets_size: u64,
     fds: Vec<(usize, Fd)>,
     secctx: Option<u64>,
+}
+
+/// Work for a thread or process. Adding to it wakes the process's waiters
+/// (see [`crate::waits`]).
+#[derive(Default)]
+struct Queue {
+    q: VecDeque<Work>,
+    proc: u64,
+}
+
+impl Queue {
+    fn push_back(&mut self, w: Work) {
+        self.q.push_back(w);
+        crate::waits::changed(key(self.proc));
+    }
+}
+
+impl std::ops::Deref for Queue {
+    type Target = VecDeque<Work>;
+    fn deref(&self) -> &VecDeque<Work> {
+        &self.q
+    }
+}
+
+impl std::ops::DerefMut for Queue {
+    fn deref_mut(&mut self) -> &mut VecDeque<Work> {
+        &mut self.q
+    }
+}
+
+/// What waiters on binder process `proc` register under. (Processes of
+/// other devices may share it: they are just looked at too.)
+pub fn key(proc: u64) -> usize {
+    1 << 63 | (proc as usize) << 4
 }
 
 enum Work {
@@ -239,7 +273,7 @@ struct Proc {
     refs: BTreeMap<u32, Ref>,
     by_node: HashMap<NodeId, u32>,
     nodes: HashMap<u64, NodeId>,
-    todo: VecDeque<Work>,
+    todo: Queue,
     threads: HashMap<u64, Thread>,
     /// Pool threads the driver may ask for (`BINDER_SET_MAX_THREADS`).
     max_threads: u32,
@@ -251,7 +285,10 @@ struct Proc {
 
 impl Proc {
     fn thread(&mut self, tid: u64) -> &mut Thread {
-        self.threads.entry(tid).or_default()
+        let proc = self.todo.proc;
+        let t = self.threads.entry(tid).or_default();
+        t.todo.proc = proc;
+        t
     }
 
     /// Reserve `len` bytes of the receive area (first fit).
@@ -312,6 +349,7 @@ impl Drop for BinderFile {
             Ok(mut s) => s.release(self.proc),
             Err(_) => self.ctx.released.borrow_mut().push(self.proc),
         }
+        crate::waits::changed(key(self.proc));
         self.ctx.gen.set(self.ctx.gen.get() + 1);
     }
 }
@@ -327,7 +365,7 @@ pub fn open(hub: &Hub, path: &str) -> Option<Rc<BinderFile>> {
     let ctx = hub.borrow_mut().entry(path.to_string()).or_default().clone();
     let id = ctx.next_proc.get() + 1;
     ctx.next_proc.set(id);
-    ctx.state.borrow_mut().procs.insert(id, Proc::default());
+    ctx.state.borrow_mut().procs.insert(id, Proc { todo: Queue { proc: id, ..Default::default() }, ..Default::default() });
     Some(Rc::new(BinderFile { ctx, proc: id }))
 }
 
@@ -1098,6 +1136,7 @@ impl State {
             }
         }
         let mut waiting = Vec::new();
+        crate::waits::changed(key(id));
         for w in p.todo.drain(..).chain(p.threads.values_mut().flat_map(|t| t.todo.drain(..))) {
             if let Work::Txn(t) = w {
                 waiting.extend(t.from);

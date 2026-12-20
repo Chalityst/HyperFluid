@@ -1,0 +1,207 @@
+//! What blocked threads wait for, indexed, so that a thread switch looks
+//! only at threads whose wait may be over.
+//!
+//! Android keeps well over a thousand threads blocked, and switches threads
+//! thousands of times a second. Instead of asking every thread each time:
+//!
+//! - Every object a wait can depend on (pipe, eventfd, timer, listener,
+//!   signalfd, epoll set, binder process) calls [`changed`] with its key
+//!   whenever its readiness may have changed.
+//! - A thread that blocks is looked at once by the next switch, and if it
+//!   really has to wait, is registered under the keys it depends on and
+//!   under its deadline.
+//! - A switch looks at the threads registered under the changed keys, those
+//!   whose deadline has passed, and those of processes that got a signal.
+//!
+//! Entries are never searched for and removed when a thread wakes: each
+//! wait has a number, and an entry whose number is no longer the thread's
+//! is dropped when it turns up. An extra look is harmless; a missing one
+//! would hang a thread. `HF_SCHED=check` does the full scan after each
+//! switch as well, and reports any thread it finds that this missed.
+
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+
+/// What a waiter is registered under: the object's address (even), or for
+/// binder see [`crate::binder::key`].
+pub type Key = usize;
+
+thread_local! {
+    // (One guest per host thread. Another guest's keys on the same thread
+    // would only cause extra looks.)
+    static CHANGED: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Readiness of the object `key` may have changed.
+pub fn changed(key: Key) {
+    // (Objects may be dropped while the thread ends.)
+    let _ = CHANGED.try_with(|c| {
+        let mut c = c.borrow_mut();
+        if c.last() != Some(&key) {
+            if c.len() >= 1 << 16 {
+                c.sort_unstable();
+                c.dedup();
+            }
+            c.push(key);
+        }
+    });
+}
+
+/// As [`changed`], and what its waiters depend on may be different now (a
+/// timer was set, an epoll set got another member).
+pub fn reshaped(key: Key) {
+    changed(key | 1);
+}
+
+/// The key of an object inside its `Rc<RefCell<_>>`.
+pub fn key_of<T>(object: &T) -> Key {
+    object as *const T as usize
+}
+
+/// The changes since the last call: (key, reshaped).
+pub fn take_changed() -> Vec<(Key, bool)> {
+    CHANGED.with(|c| {
+        let mut c = c.borrow_mut();
+        c.sort_unstable();
+        c.dedup();
+        c.drain(..).map(|k| (k & !1, k & 1 != 0)).collect()
+    })
+}
+
+/// What one wait depends on.
+#[derive(Default)]
+pub struct Needs {
+    pub keys: Vec<Key>,
+    pub deadlines: Vec<u64>,
+    /// On something that doesn't announce its changes.
+    pub always: bool,
+}
+
+/// One wait of one thread: (pid, tid, the wait's number).
+pub type Entry = (u64, u64, u64);
+
+#[derive(Default)]
+pub struct Waits {
+    watch: HashMap<Key, Vec<Entry>>,
+    /// The current wait of each thread that has blocked.
+    live: HashMap<u64, u64>,
+    due: BinaryHeap<Reverse<(u64, Entry)>>,
+    /// Blocked since the last switch: not registered yet.
+    pub fresh: Vec<Entry>,
+    /// Looked at on every switch.
+    pub always: Vec<Entry>,
+    /// Processes whose signals changed.
+    pub poked: Vec<u64>,
+    next: u64,
+    /// Parked processes that may have a runnable thread.
+    pub runnable: BTreeSet<u64>,
+    /// No alarm is due before this.
+    pub alarm: Option<u64>,
+}
+
+impl Waits {
+    /// Thread `tid` starts a wait: its number.
+    pub fn begin(&mut self, tid: u64) -> u64 {
+        self.next += 1;
+        self.live.insert(tid, self.next);
+        self.next
+    }
+
+    /// The thread exited.
+    pub fn forget(&mut self, tid: u64) {
+        self.live.remove(&tid);
+    }
+
+    pub fn current(&self, e: &Entry) -> bool {
+        self.live.get(&e.1) == Some(&e.2)
+    }
+
+    pub fn register(&mut self, e: Entry, mut needs: Needs) {
+        needs.keys.sort_unstable();
+        needs.keys.dedup();
+        for k in needs.keys {
+            let live = &self.live;
+            let v = self.watch.entry(k).or_default();
+            if v.len() >= 16 && v.len() == v.capacity() {
+                v.retain(|x| live.get(&x.1) == Some(&x.2));
+            }
+            v.push(e);
+        }
+        if self.due.len() > 1024 && self.due.len() == self.due.capacity() {
+            let live = &self.live;
+            self.due.retain(|Reverse((_, x))| live.get(&x.1) == Some(&x.2));
+        }
+        for d in needs.deadlines {
+            self.due.push(Reverse((d, e)));
+        }
+        if needs.always {
+            self.always.push(e);
+        }
+    }
+
+    /// Take the waiters registered under `key`; [`Waits::put_back`] those
+    /// that go on waiting.
+    pub fn take(&mut self, key: Key) -> Vec<Entry> {
+        self.watch.remove(&key).unwrap_or_default()
+    }
+
+    pub fn put_back(&mut self, key: Key, v: Vec<Entry>) {
+        if !v.is_empty() {
+            self.watch.entry(key).or_default().extend(v);
+        }
+    }
+
+    /// The next wait whose deadline is `now` or earlier.
+    pub fn pop_due(&mut self, now: u64) -> Option<Entry> {
+        self.due.peek().is_some_and(|Reverse((d, _))| *d <= now).then(|| self.due.pop().unwrap().0 .1)
+    }
+
+    /// The earliest deadline, dropping those for which `valid` is false.
+    pub fn first_due(&mut self, valid: impl Fn(&Entry) -> bool) -> Option<u64> {
+        while let Some(Reverse((d, e))) = self.due.peek() {
+            if self.live.get(&e.1) == Some(&e.2) && valid(e) {
+                return Some(*d);
+            }
+            self.due.pop();
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_waits_drop_out() {
+        let mut w = Waits::default();
+        let a = (1, 10, w.begin(10));
+        w.register(a, Needs { keys: vec![8, 8, 16], deadlines: vec![100], always: false });
+        assert_eq!(w.take(8), [a], "registered once");
+        w.put_back(8, vec![a]);
+        assert_eq!(w.first_due(|_| true), Some(100));
+        let b = (1, 10, w.begin(10));
+        assert!(!w.current(&a) && w.current(&b));
+        assert_eq!(w.first_due(|_| true), None, "the first wait is over");
+        w.register(b, Needs { deadlines: vec![50, 70], ..Default::default() });
+        assert_eq!((w.pop_due(49), w.pop_due(60), w.pop_due(60)), (None, Some(b), None));
+        // A key that never changes doesn't collect old waits.
+        for _ in 0..10_000 {
+            let e = (1, 10, w.begin(10));
+            w.register(e, Needs { keys: vec![24], ..Default::default() });
+        }
+        assert!(w.take(24).len() <= 64);
+    }
+
+    #[test]
+    fn changes_are_taken_once() {
+        take_changed();
+        changed(8);
+        changed(16);
+        changed(8);
+        reshaped(32);
+        assert_eq!(take_changed(), [(8, false), (16, false), (32, true)]);
+        assert_eq!(take_changed(), []);
+    }
+}
