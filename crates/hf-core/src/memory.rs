@@ -154,6 +154,8 @@ pub struct Shm {
     pub seals: u32,
     /// ashmem's region name.
     pub name: String,
+    /// Where pages not made yet come from (read-only files; zeros if None).
+    src: Option<crate::pack::Source>,
 }
 
 pub type ShmRef = Rc<RefCell<Shm>>;
@@ -161,6 +163,11 @@ pub type ShmRef = Rc<RefCell<Shm>>;
 impl Shm {
     pub fn new(len: usize, name: &str) -> ShmRef {
         Rc::new(RefCell::new(Shm { len, name: name.into(), ..Default::default() }))
+    }
+
+    /// An object with these contents, copied page by page when touched.
+    pub fn from_source(src: crate::pack::Source, name: &str) -> ShmRef {
+        Rc::new(RefCell::new(Shm { len: src.bytes().len(), name: name.into(), src: Some(src), ..Default::default() }))
     }
 
     pub fn len(&self) -> usize {
@@ -176,7 +183,25 @@ impl Shm {
         if self.pages.len() <= i {
             self.pages.resize(i + 1, None);
         }
-        self.pages[i].get_or_insert_with(Page::new).clone()
+        let src = &self.src;
+        self.pages[i]
+            .get_or_insert_with(|| {
+                let p = Page::new();
+                if let Some(b) = src.as_ref().and_then(|s| s.bytes().get(i * PAGE..)) {
+                    p.write_from(0, &b[..b.len().min(PAGE)]);
+                }
+                p
+            })
+            .clone()
+    }
+
+    /// Page `i` if it costs no more than a copy: it exists, or is a
+    /// read-only file's.
+    fn at_hand(&mut self, i: usize) -> Option<PageRef> {
+        if self.src.is_some() && i * PAGE < self.len {
+            return Some(self.page(i));
+        }
+        self.existing(i)
     }
 
     /// Where page `i` is in host memory, if it exists.
@@ -210,7 +235,10 @@ impl Shm {
             let k = (PAGE - at % PAGE).min(n - done);
             match self.pages.get(at / PAGE) {
                 Some(Some(p)) => p.read_into(at % PAGE, &mut buf[done..done + k]),
-                _ => buf[done..done + k].fill(0),
+                _ => match &self.src {
+                    Some(s) => buf[done..done + k].copy_from_slice(&s.bytes()[at..at + k]),
+                    None => buf[done..done + k].fill(0),
+                },
             }
             done += k;
         }
@@ -774,11 +802,11 @@ impl Memory {
                     Backing::Anon if filling && p > vpn && prot & PROT_W != 0 => Pte { page: Page::new(), prot, cow: false, shared: false },
                     Backing::Anon => continue,
                     Backing::Shm(o, off) => {
-                        let Some(page) = o.borrow().existing((off >> PAGE_SHIFT) as usize + at()) else { continue };
+                        let Some(page) = o.borrow_mut().at_hand((off >> PAGE_SHIFT) as usize + at()) else { continue };
                         Pte { page, prot, cow: false, shared: true }
                     }
                     Backing::File(o, off) => {
-                        let Some(page) = o.borrow().existing((off >> PAGE_SHIFT) as usize + at()) else { continue };
+                        let Some(page) = o.borrow_mut().at_hand((off >> PAGE_SHIFT) as usize + at()) else { continue };
                         Pte { page, prot, cow: true, shared: false }
                     }
                 };

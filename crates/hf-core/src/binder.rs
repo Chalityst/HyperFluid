@@ -452,10 +452,11 @@ impl Ctx {
     pub fn thread_exit(&self, proc: u64, tid: u64) {
         let mut s = self.st();
         let Some(t) = s.procs.get_mut(&proc).and_then(|p| p.threads.remove(&tid)) else { return };
-        for f in t.stack {
-            if let Frame::In(from) = f {
-                s.dead_reply(from);
-            }
+        // Calls it had not read yet, then those it was handling.
+        let unread: Vec<ThreadId> = t.todo.iter().filter_map(|w| if let Work::Txn(t) = w { t.from } else { None }).collect();
+        let handled = t.stack.iter().filter_map(|f| if let Frame::In(from) = f { Some(*from) } else { None });
+        for from in unread.into_iter().chain(handled) {
+            s.dead_reply(from);
         }
     }
 
@@ -1285,6 +1286,28 @@ mod tests {
         assert!(cmds(&ctx, client.proc, 3).is_empty(), "the strong hold isn't confirmed");
         ctx.write(client.proc, 2, bc::ACQUIRE_DONE, &who, &mem).unwrap();
         assert_eq!(cmds(&ctx, client.proc, 3), [br::RELEASE, br::DECREFS]);
+    }
+
+    #[test]
+    fn a_thread_that_exits_fails_the_calls_it_never_read() {
+        let hub = Hub::default();
+        let (sm, client) = (open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap());
+        let ctx = sm.ctx.clone();
+        ctx.set_buffer(sm.proc, 0x10000, 0x10000).unwrap();
+        ctx.set_buffer(client.proc, 0x20000, 0x10000).unwrap();
+        ctx.set_context_mgr(sm.proc, 0, 0, 0).unwrap();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        let mem = Flat(m);
+        ctx.write(sm.proc, 1, bc::ENTER_LOOPER, &[], &mem).unwrap();
+        // Client thread 2 calls; while it waits it is called back, and exits.
+        ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, 0, (0, 24), (100, 8)), &mem).unwrap();
+        assert!(ctx.read(sm.proc, 1, 1024).is_some());
+        ctx.write(sm.proc, 1, bc::TRANSACTION, &txn(1, 9, 0, (0, 4), (0, 0)), &Flat(vec![0; 64])).unwrap();
+        assert_eq!(cmds(&ctx, sm.proc, 1), [br::TRANSACTION_COMPLETE]);
+        ctx.thread_exit(client.proc, 2);
+        assert_eq!(cmds(&ctx, sm.proc, 1), [br::DEAD_REPLY]);
     }
 
     #[test]

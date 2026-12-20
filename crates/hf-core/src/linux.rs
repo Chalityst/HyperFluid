@@ -2124,7 +2124,7 @@ impl Process {
                         // anything else (pipe, socket) as a duplicate.
                         let (path, file) = {
                             let f = self.vfs.fd(n)?;
-                            (f.path.clone(), matches!(f.node, crate::vfs::Node::File(_)))
+                            (f.path.clone(), matches!(f.node, crate::vfs::Node::File(_) | crate::vfs::Node::Image(..)))
                         };
                         return if file && path.starts_with('/') {
                             self.vfs.open(AT_FDCWD, &path, a[2])
@@ -3137,6 +3137,9 @@ impl Process {
         if flags & MAP_ANONYMOUS == 0 && shared {
             // Shared file mapping: the file's page-cache pages, shared by
             // every process that maps the file (init's property areas).
+            if a[2] & 2 != 0 && matches!(self.vfs.fd(fd)?.node, crate::vfs::Node::Image(..)) {
+                return Err(EACCES); // PROT_WRITE on a file open for reading
+            }
             let obj = self.vfs.file_pages(fd)?;
             self.m.mem.map_shared(at, len, prot, obj, off);
             let path = self.vfs.fd(fd)?.path.clone();
@@ -3149,7 +3152,7 @@ impl Process {
             // so every process mapping a library shares one copy (and its
             // decoded and translated code).
             let f = self.vfs.fd(fd)?;
-            if !matches!(f.node, crate::vfs::Node::File(_)) {
+            if !matches!(f.node, crate::vfs::Node::File(_) | crate::vfs::Node::Image(..)) {
                 return Err(ENODEV);
             }
             let obj = self.vfs.file_pages(fd)?;
@@ -4156,7 +4159,7 @@ impl Process {
         // /proc files can (init watches /proc/mounts for EPOLLPRI, which
         // never comes: nothing is ever mounted).
         let f = self.vfs.fd(fd)?;
-        if matches!(f.node, crate::vfs::Node::File(_) | crate::vfs::Node::Shm(..) | crate::vfs::Node::Dir(..)) && !f.path.starts_with("/proc/") {
+        if matches!(f.node, crate::vfs::Node::File(_) | crate::vfs::Node::Image(..) | crate::vfs::Node::Shm(..) | crate::vfs::Node::Dir(..)) && !f.path.starts_with("/proc/") {
             return Err(EPERM);
         }
         let ready = self.vfs.ready_of(fd)?;

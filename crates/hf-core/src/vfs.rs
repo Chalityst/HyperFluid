@@ -163,6 +163,9 @@ pub enum Node {
     /// GL synchronously, so every fence is already signaled.
     Sync,
     File(File),
+    /// A file on a read-only partition, from the system pack (see
+    /// [`crate::pack`]), with its file position.
+    Image(ShmRef, Rc<Cell<u64>>),
     /// A directory; entries are listed when first read: (inode, d_type, name).
     Dir(Option<Vec<(u64, u8, String)>>, usize),
 }
@@ -312,6 +315,8 @@ pub struct Vfs {
     /// exist. Everything that makes a file goes through this type and
     /// takes its path out again.
     missing: Rc<RefCell<HashSet<String>>>,
+    /// The contents of the read-only partitions' files.
+    pack: Rc<RefCell<Option<crate::pack::Pack>>>,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -633,6 +638,7 @@ impl Vfs {
             binds: Default::default(),
             ro_stats: Default::default(),
             missing: Default::default(),
+            pack: Rc::new(RefCell::new(root_dir.as_deref().and_then(crate::pack::Pack::load))),
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
@@ -890,7 +896,20 @@ impl Vfs {
         }
         let is_dir = if read_only_fs(&gpath) {
             match self.host_stat(&gpath) {
-                Ok(st) => st.is_dir(),
+                Ok(st) if st.is_dir() => true,
+                Ok(_) if flags & O_ACCMODE != 0 => return Err(EROFS),
+                Ok(st) => {
+                    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+                        return Err(EEXIST);
+                    }
+                    if flags & O_DIRECTORY != 0 {
+                        return Err(ENOTDIR);
+                    }
+                    if let Some(o) = self.image(&gpath, &st)? {
+                        return self.install(Fd { node: Node::Image(o, Rc::new(Cell::new(0))), path: gpath, flags, cloexec }, 0);
+                    }
+                    false
+                }
                 Err(e) => return Err(if flags & O_CREAT != 0 && e == ENOENT { EROFS } else { e }),
             }
         } else {
@@ -959,6 +978,7 @@ impl Vfs {
             Node::Sync => Node::Sync,
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
+            Node::Image(s, pos) => Node::Image(s.clone(), pos.clone()),
             Node::Binder(b) => Node::Binder(b.clone()),
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
@@ -974,7 +994,7 @@ impl Vfs {
             Ok(Node::Dev(_)) => "dev",
             Ok(Node::Pipe(_)) => "pipe",
             Ok(Node::Sock(_)) => "sock",
-            Ok(Node::File(_)) => "file",
+            Ok(Node::File(_) | Node::Image(..)) => "file",
             Ok(Node::Gpu(_)) => "gpu",
             Ok(Node::Event(_)) => "event",
             Ok(Node::Shm(..)) => "shm",
@@ -1024,6 +1044,7 @@ impl Vfs {
             binds: self.binds.clone(),
             ro_stats: self.ro_stats.clone(),
             missing: self.missing.clone(),
+            pack: self.pack.clone(),
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
@@ -1057,7 +1078,7 @@ impl Vfs {
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
             Node::Binder(b) => Ready::Binder(b.ctx.clone(), b.proc, None),
-            Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::Shm(..) | Node::File(_) | Node::Dir(..) => Ready::Always,
+            Node::Stdin | Node::Stdout | Node::Stderr | Node::Dev(_) | Node::Shm(..) | Node::File(_) | Node::Image(..) | Node::Dir(..) => Ready::Always,
         })
     }
 
@@ -1163,7 +1184,7 @@ impl Vfs {
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::AddrSpace(_) | Node::Sync => Err(EINVAL),
-            Node::Shm(s, pos) => {
+            Node::Shm(s, pos) | Node::Image(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
                 Ok(n)
@@ -1189,7 +1210,7 @@ impl Vfs {
                 h.seek(SeekFrom::Start(cur)).map_err(|e| io_errno(&e))?;
                 Ok(n)
             }
-            Node::Shm(s, _) => Ok(s.borrow().read_at(off as usize, buf)),
+            Node::Shm(s, _) | Node::Image(s, _) => Ok(s.borrow().read_at(off as usize, buf)),
             Node::Dir(..) => Err(EISDIR),
             _ => Err(ESPIPE),
         }
@@ -1211,7 +1232,7 @@ impl Vfs {
         let done = |r: Result<usize, i64>| r.map(|n| WriteTo::Done(n as i64));
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
-            Node::Stdin | Node::Dir(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
+            Node::Stdin | Node::Dir(..) | Node::Image(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
             Node::Binder(_) | Node::Bpf(_) => Err(EINVAL),
             Node::Inet(..) => Err(ENOTCONN),
             Node::CgroupProcs(root, dir, me) => {
@@ -1273,6 +1294,7 @@ impl Vfs {
                 r.map(|_| data.len())
             }
             Node::Shm(s, _) => Self::shm_write(s, off, data).map(|_| data.len()),
+            Node::Image(..) => Err(EBADF),
             _ => Err(ESPIPE),
         }
     }
@@ -1292,7 +1314,7 @@ impl Vfs {
                 *p = 0;
                 Ok(0)
             }
-            Node::Shm(s, pos) => {
+            Node::Shm(s, pos) | Node::Image(s, pos) => {
                 let base = match whence {
                     0 => 0,
                     1 => pos.get() as i64,
@@ -1363,6 +1385,14 @@ impl Vfs {
         let r = Self::stat_host(real, &self.map(real)?);
         self.ro_stats.borrow_mut().insert(real.to_string(), r.clone());
         r
+    }
+
+    /// The contents of `real`, a file on a read-only partition, from the
+    /// system pack (None: there is no pack).
+    fn image(&self, real: &str, st: &Stat) -> Result<Option<ShmRef>, i64> {
+        let mut pack = self.pack.borrow_mut();
+        let Some(p) = pack.as_mut() else { return Ok(None) };
+        p.file(real, &self.map(real)?, st.size, st.mtime).map(Some).map_err(|e| io_errno(&e))
     }
 
     /// `st` with the owner and permissions the guest set on `gpath`.
@@ -1544,7 +1574,7 @@ impl Vfs {
                         names.push((ino(p), 10, rest.to_string()));
                     }
                 }
-                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE);
+                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME);
                 names.sort_by(|a, b| a.2.cmp(&b.2));
                 v.extend(names);
             }
@@ -2021,6 +2051,9 @@ impl Vfs {
     /// `page_cache`), filled from the file when first mapped.
     pub fn file_pages(&self, fd: i64) -> Result<ShmRef, i64> {
         let f = self.fd(fd)?;
+        if let Node::Image(o, _) = &f.node {
+            return Ok(o.clone());
+        }
         let Node::File(file) = &f.node else { return Err(ENODEV) };
         let host = self.host(&f.path, true)?;
         let md = file.metadata().map_err(|e| io_errno(&e))?;
@@ -2109,7 +2142,7 @@ impl Vfs {
                 let len = h.metadata().map_err(|e| io_errno(&e))?.len();
                 Ok(len.saturating_sub(pos) as usize)
             }
-            Node::Shm(s, pos) => Ok((s.borrow().len() as u64).saturating_sub(pos.get()) as usize),
+            Node::Shm(s, pos) | Node::Image(s, pos) => Ok((s.borrow().len() as u64).saturating_sub(pos.get()) as usize),
             Node::Dev(_) | Node::Stdin => Ok(0),
             _ => Err(ENOTTY),
         }
@@ -2117,7 +2150,15 @@ impl Vfs {
 
     /// Read a whole guest file (used to load the dynamic linker).
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
-        fs::read(self.host(gpath, true)?).map_err(|e| io_errno(&e))
+        let real = self.walk(gpath, true)?;
+        if read_only_fs(&real) {
+            if let Some(o) = self.image(&real, &self.host_stat(&real)?)? {
+                let mut b = vec![0; o.borrow().len()];
+                o.borrow().read_at(0, &mut b);
+                return Ok(b);
+            }
+        }
+        fs::read(self.map(&real)?).map_err(|e| io_errno(&e))
     }
 }
 
