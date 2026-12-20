@@ -240,6 +240,7 @@ mod auxv {
     pub const AT_SECURE: u64 = 23;
     pub const AT_RANDOM: u64 = 25;
     pub const AT_EXECFN: u64 = 31;
+    pub const AT_SYSINFO_EHDR: u64 = 33;
     pub const HWCAP_FP: u64 = 1 << 0;
     pub const HWCAP_ASIMD: u64 = 1 << 1;
     pub const HWCAP_PMULL: u64 = 1 << 4;
@@ -732,6 +733,59 @@ impl Process {
         v
     }
 
+    /// Print what every waiting thread waits for and where it is: for a
+    /// hang (`HF_STALL_DUMP=1`, when a process kills itself with SIGKILL,
+    /// as system_server's watchdog does).
+    fn stall_dump(&self) {
+        use crate::ipc::Ready;
+        let now = self.clock.get();
+        let left = |d: &Option<u64>| d.map_or("no timeout".into(), |d| format!("{} ms left", (d as i64 - now as i64) / 1_000_000));
+        let wait = |w: &Wait| {
+            let what = match &w.ready {
+                Ready::Always => "always".into(),
+                Ready::Pipe(..) => "pipe".into(),
+                Ready::Sock { .. } => "socket".into(),
+                Ready::Unconnected => "unconnected".into(),
+                Ready::Listen(_) => "listener".into(),
+                Ready::Event(_) => "eventfd".into(),
+                Ready::Timer(_) => "timerfd".into(),
+                Ready::Signal(_) => "signalfd".into(),
+                Ready::Epoll(_) => "epoll".into(),
+                Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
+                Ready::Gpu(_) => "gpu".into(),
+            };
+            format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
+        };
+        let all = std::iter::once((self.pid, &self.exe, &self.m, &self.threads, self.cur)).chain(self.procs.iter().filter(|p| p.ended.is_none()).map(|p| (p.pid, &p.exe, &p.m, &p.threads, p.cur)));
+        for (pid, exe, m, threads, cur) in all {
+            eprintln!("[stall] process {pid} {exe}");
+            for (i, t) in threads.iter().enumerate() {
+                let cpu = if i == cur { &m.cpu } else { &t.cpu };
+                let state = match &t.state {
+                    TState::Dead => continue,
+                    TState::Runnable => "runnable".into(),
+                    TState::Futex { addr, deadline, .. } => format!("futex {addr:#x} = {:x?} shared {} {}", m.mem.read(*addr, 2), m.mem.shared_key(*addr).is_some(), left(deadline)),
+                    TState::Blocked(Block::Io(w)) => wait(w),
+                    TState::Blocked(Block::Poll { waits, deadline }) => format!("poll {:?} {}", waits.iter().map(wait).collect::<Vec<_>>(), left(deadline)),
+                    TState::Blocked(Block::Sleep(d)) => format!("sleep {}", left(&Some(*d))),
+                    TState::Blocked(_) => "child or signal".into(),
+                };
+                // No frame pointers in most libraries: return addresses are
+                // the stack words that point into mapped code.
+                let mut at = vec![m.mem.symbolize(cpu.pc)];
+                let sp = cpu.sp() & !7;
+                for k in 0..400 {
+                    let Ok(v) = m.mem.read(sp + k * 8, 3) else { break };
+                    if at.len() < 14 && m.mem.prot_at(v).is_some_and(|p| p & crate::memory::PROT_X != 0) {
+                        let s = m.mem.symbolize(v);
+                        at.push(s.rsplit('/').next().unwrap_or("").into());
+                    }
+                }
+                eprintln!("[stall]   {} {state} @ {}", t.tid, at.join(" "));
+            }
+        }
+    }
+
     /// Guest instructions retired so far, over all processes.
     pub fn instructions(&self) -> u64 {
         self.retired_other + self.m.retired + self.procs.iter().map(|p| p.m.retired).sum::<u64>()
@@ -850,6 +904,15 @@ impl Process {
         let execfn = argv.first().copied().unwrap_or(0);
 
         use auxv::*;
+        // The vDSO (see crate::vdso); HF_VDSO=0 leaves it out.
+        let vdso = (x64 && std::env::var("HF_VDSO").as_deref() != Ok("0")).then(|| self.alloc_mmap(crate::vdso::SIZE)).flatten();
+        if let Some(at) = vdso {
+            let mem = &self.m.mem;
+            mem.map_shared(at, PAGE, PROT_R, crate::vdso::object(), 0);
+            mem.map_file(at + PAGE, PAGE, PROT_R | crate::memory::PROT_X, crate::vdso::object(), PAGE); // (private)
+            mem.name(at, PAGE, "[vvar]", 0);
+            mem.name(at + PAGE, PAGE, "[vdso]", 0);
+        }
         let aux = [
             (AT_PHDR, e.phdr),
             (AT_PHENT, e.phent),
@@ -868,6 +931,7 @@ impl Process {
             (AT_SECURE, 0),
             (AT_RANDOM, random_at),
             (AT_EXECFN, execfn),
+            (if vdso.is_some() { AT_SYSINFO_EHDR } else { AT_NULL }, vdso.map_or(0, |at| at + PAGE)),
             (AT_NULL, 0),
         ];
         let mut words = vec![args.len() as u64];
@@ -1169,13 +1233,29 @@ impl Process {
     /// process's threads, then the other processes in pid order).
     /// Returns false if nothing can run.
     fn schedule(&mut self) -> bool {
+        if !crate::hv::stats::on() {
+            return self.reschedule();
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.reschedule();
+        crate::hv::stats::add(&crate::hv::stats::SCHED, 1);
+        crate::hv::stats::add(&crate::hv::stats::SCHED_NS, t0.elapsed().as_nanos() as u64);
+        r
+    }
+
+    fn reschedule(&mut self) -> bool {
         self.slice_used = 0;
         loop {
             self.fire_alarms();
             if self.halt.is_some() {
                 return true; // the run loop ends the run
             }
+            let t0 = crate::hv::stats::on().then(std::time::Instant::now);
             self.wake_ready();
+            if let Some(t0) = t0 {
+                crate::hv::stats::add(&crate::hv::stats::WAKE, 1);
+                crate::hv::stats::add(&crate::hv::stats::WAKE_NS, t0.elapsed().as_nanos() as u64);
+            }
             if self.pick_next() {
                 return true;
             }
@@ -1383,6 +1463,9 @@ impl Process {
                 None => {
                     // Slices also let timers and alarms fire on time.
                     let start = self.m.retired;
+                    if self.x64() {
+                        crate::vdso::set_now(self.clock.get(), self.wall_base);
+                    }
                     let res = self.m.run(budget.min(SLICE - self.slice_used.min(SLICE - 1)));
                     let ran = self.m.retired - start;
                     self.slice_used += ran;
@@ -1517,8 +1600,13 @@ impl Process {
     /// one (Android's runtime relies on this), else kill the process. `None`
     /// means the first process crashed: the run ends with the fault.
     fn fault(&mut self, f: Fault) -> Option<Flow> {
-        if self.trace || std::env::var_os("HF_FAULTS").is_some() {
+        // HF_FAULTS=1: every fault; =wild: only bad addresses that aren't
+        // near null (ART turns those into NullPointerExceptions).
+        let wild = !matches!(f, Fault::Unmapped { addr, .. } if addr < 1 << 16);
+        if self.trace || std::env::var_os("HF_FAULTS").is_some_and(|v| v != "wild" || wild) {
             eprintln!("[strace {}] fault in {}: {f}", self.tid(), self.exe);
+            let c = &self.m.cpu;
+            eprintln!("[strace {}] registers {:x?} insn {:x?}", self.tid(), &c.x[..18], self.m.mem.read(c.pc, 3));
             self.backtrace("fault");
         }
         let (sig, pc, addr) = match f {
@@ -1934,6 +2022,8 @@ impl Process {
                     let g = self.vfs.resolve(fd, &path)?;
                     if self.proc_dir(&g).is_some() {
                         crate::vfs::Vfs::dir_stat(&g)
+                    } else if g.starts_with("/proc/") && self.proc_file(&g).is_some() {
+                        crate::vfs::Vfs::file_stat(&g)
                     } else if a[3] & AT_SYMLINK_NOFOLLOW != 0 && self.proc_link(&g).is_none() {
                         self.vfs.lstat_path(&g)?
                     } else {
@@ -3026,7 +3116,8 @@ impl Process {
         match cmd {
             BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
             BINDER_VERSION => r(self.write_bytes(arg, &PROTOCOL_VERSION.to_le_bytes())),
-            BINDER_SET_MAX_THREADS | BINDER_ENABLE_ONEWAY_SPAM_DETECTION => Flow::Ret(0),
+            BINDER_SET_MAX_THREADS => r(self.read_u32(arg).map(|n| ctx.set_max_threads(me, n))),
+            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => Flow::Ret(0),
             BINDER_SET_CONTEXT_MGR => r(ctx.set_context_mgr(me, 0, 0, 0)),
             BINDER_SET_CONTEXT_MGR_EXT => r((|| {
                 // struct flat_binder_object: type, flags, binder, cookie
@@ -3071,6 +3162,7 @@ impl Process {
                 out.extend(crate::binder::br::NOOP.to_le_bytes());
             }
             let empty = out.len();
+            ctx.set_waiting(me, tid, false);
             let mut proc_ok = true;
             while let Some(item) = ctx.read_in(me, tid, (r_size - r_done) as usize - out.len(), &mut proc_ok) {
                 if let Some((addr, mut bytes, fds)) = item.mem {
@@ -3089,8 +3181,12 @@ impl Process {
                 if self.vfs.fd(fd)?.flags & crate::vfs::O_NONBLOCK != 0 {
                     return Err(EAGAIN);
                 }
+                ctx.set_waiting(me, tid, true);
                 let wait = Wait { ready: crate::ipc::Ready::Binder(ctx.clone(), me, Some(tid)), events: crate::vfs::POLLIN };
                 return Ok(Some(self.block(Block::Io(wait))));
+            }
+            if r_done == 0 && ctx.spawn_looper(me, tid) {
+                out[..4].copy_from_slice(&crate::binder::br::SPAWN_LOOPER.to_le_bytes()); // (in place of the no-op)
             }
             self.write_bytes(r_buf + r_done, &out)?;
             self.write_bytes(arg + 32, &(r_done + out.len() as u64).to_le_bytes())?;
@@ -3180,6 +3276,12 @@ impl Process {
                 ("VmallocUsed", 0),
             ];
             return Some(rows.iter().map(|(k, v)| format!("{:<16}{v:>8} kB\n", format!("{k}:"))).collect::<String>().into_bytes());
+        }
+        if g == "/proc/stat" {
+            // The guest's clock stands still while it idles: all user time.
+            let t = format!("{} 0 0 0 0 0 0 0 0 0", self.clock.get() / 10_000_000);
+            let (boot, n) = (self.wall_base / 1_000_000_000, self.procs.len() + 1);
+            return Some(format!("cpu  {t}\ncpu0 {t}\nintr 0\nctxt 0\nbtime {boot}\nprocesses {n}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n").into_bytes());
         }
         if g == "/proc/cpuinfo" {
             let cpus = 1;
@@ -3626,6 +3728,9 @@ impl Process {
         if sig == 0 {
             return Flow::Ret(0);
         }
+        if sig == SIGKILL && target.is_none() && std::env::var_os("HF_STALL_DUMP").is_some() {
+            self.stall_dump();
+        }
         let vfs = match target {
             None => &self.vfs,
             Some(k) => &self.procs[k].vfs,
@@ -3734,7 +3839,7 @@ impl Process {
     /// The virtual time on clock `id`, in nanoseconds.
     fn clock_ns(&self, id: u64) -> u64 {
         match id {
-            0 | 8 | 11 => self.wall_base + self.clock.get(), // REALTIME (and _ALARM, TAI)
+            0 | 5 | 8 | 11 => self.wall_base + self.clock.get(), // REALTIME (and _COARSE, _ALARM, TAI)
             _ => self.clock.get(), // MONOTONIC, BOOTTIME, CPUTIME and friends
         }
     }

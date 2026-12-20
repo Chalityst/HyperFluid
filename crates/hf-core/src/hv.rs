@@ -52,6 +52,26 @@ mod imp {
         /// The registers the virtual processor holds (as `load` would set
         /// them), from the last load or save: a load sets only what differs.
         held: Option<Vec<(u32, Value)>>,
+        /// The guest's time stamp counter less the host's, and the length
+        /// of a tick (ns * 2^32).
+        tsc_offset: u64,
+        tick: u64,
+    }
+
+    fn tsc() -> u64 {
+        // SAFETY: every x86-64 processor has it.
+        unsafe { std::arch::x86_64::_rdtsc() }
+    }
+
+    /// The length of a counter tick in ns * 2^32, measured once.
+    fn tick() -> u64 {
+        static TICK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TICK.get_or_init(|| {
+            let (t, c) = (std::time::Instant::now(), tsc());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (ns, ticks) = (t.elapsed().as_nanos(), (tsc() - c) as u128);
+            ((ns << 32) / ticks) as u64
+        })
     }
 
     thread_local! {
@@ -86,7 +106,16 @@ mod imp {
                 }
             });
         }
-        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None })
+        // The guest's counter, read between two reads of the host's: the
+        // offset is taken from the earlier one, so a time computed in the
+        // guest is never ahead of the host's.
+        let mut best = (u64::MAX, 0);
+        for _ in 0..20 {
+            let a = tsc();
+            let g = vm.get(&[0x2000])?[0].0[0]; // WHvX64RegisterTsc
+            best = best.min((tsc() - a, g.wrapping_sub(a)));
+        }
+        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, tsc_offset: best.1, tick: tick() })
     }
 
     impl Drop for Engine {
@@ -227,8 +256,10 @@ mod imp {
         }
         let ns_per = crate::linux::NS_PER_INSN;
         e.slice_ns.store(budget.saturating_mul(ns_per).clamp(1_000_000, 20_000_000), Ordering::Relaxed);
-        let t0 = std::time::Instant::now();
-        let account = |m: &mut Machine| m.retired += (t0.elapsed().as_nanos() as u64 / ns_per).max(1);
+        let (t0, tick) = (tsc(), e.tick);
+        crate::vdso::enter(t0.wrapping_add(e.tsc_offset), tick);
+        // (Rounded up: the clock must not fall behind what the guest read.)
+        let account = |m: &mut Machine| m.retired += ((((tsc() - t0) as u128 * tick as u128) >> 32) as u64).div_ceil(ns_per).max(1);
         loop {
             let stale = m.mem.gpt.borrow().as_ref().is_some_and(|g| g.stale);
             if stale {
@@ -328,6 +359,10 @@ pub mod stats {
     pub static SVC: AtomicU64 = AtomicU64::new(0);
     pub static CANCEL: AtomicU64 = AtomicU64::new(0);
     pub static CR3: AtomicU64 = AtomicU64::new(0);
+    pub static SCHED: AtomicU64 = AtomicU64::new(0);
+    pub static SCHED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static WAKE: AtomicU64 = AtomicU64::new(0);
+    pub static WAKE_NS: AtomicU64 = AtomicU64::new(0);
     /// syscall number -> (count, host ns)
     pub static SYS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
@@ -374,12 +409,18 @@ pub mod stats {
             "[hv] {} runs: load {:.0} ms, save {:.0} ms, in VM {:.0} ms; {} page faults ({:.0} ms handling), {} syscalls, {} slices ended, {} CR3 reloads\n",
             g(&RUNS), ms(&LOAD_NS), ms(&SAVE_NS), ms(&VM_NS), g(&PF), ms(&PF_NS), g(&SVC), g(&CANCEL), g(&CR3)
         );
+        s += &format!("[hv] {} schedules: {:.0} ms, of it {} scans for ready threads: {:.0} ms\n", g(&SCHED), ms(&SCHED_NS), g(&WAKE), ms(&WAKE_NS));
         let sys = SYS.lock().unwrap();
         let mut v: Vec<(usize, (u64, u64))> = sys.iter().copied().enumerate().filter(|x| x.1 .0 > 0).collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1 .1));
         let total: u64 = v.iter().map(|x| x.1 .1).sum();
         s += &format!("[hv] syscall handling {:.0} ms; top (x86 nr: count, ms):", total as f64 / 1e6);
         for (nr, (n, ns)) in v.iter().take(15) {
+            s += &format!(" {nr}:{n},{:.0}", *ns as f64 / 1e6);
+        }
+        v.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+        s += "\n[hv] most frequent (x86 nr: count, ms):";
+        for (nr, (n, ns)) in v.iter().take(20) {
             s += &format!(" {nr}:{n},{:.0}", *ns as f64 / 1e6);
         }
         s += "\n[hv] by kind (count, ms):";

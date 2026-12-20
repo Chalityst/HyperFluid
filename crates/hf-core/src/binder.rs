@@ -70,6 +70,7 @@ pub mod br {
     pub const RELEASE: u32 = 0x8010_7209;
     pub const DECREFS: u32 = 0x8010_720a;
     pub const NOOP: u32 = 0x720c;
+    pub const SPAWN_LOOPER: u32 = 0x720d;
     pub const DEAD_BINDER: u32 = 0x8008_720f;
     pub const CLEAR_DEATH_NOTIFICATION_DONE: u32 = 0x8008_7210;
     pub const FAILED_REPLY: u32 = 0x7211;
@@ -153,6 +154,16 @@ struct Node {
     /// What the owner was told (BR_INCREFS / BR_ACQUIRE outstanding).
     told_weak: bool,
     told_strong: bool,
+    /// ... and has not confirmed yet (BC_INCREFS_DONE / BC_ACQUIRE_DONE).
+    /// Until then it is not told to let go: another of its threads could
+    /// do that first, and free the object under the one taking the hold.
+    pending_weak: bool,
+    pending_strong: bool,
+    /// One-way calls to an object are handled one at a time and in order,
+    /// whatever the number of threads: one is out (its buffer not freed
+    /// yet), and these wait for it.
+    one_way_busy: bool,
+    one_way: VecDeque<Box<Txn>>,
 }
 
 struct Ref {
@@ -174,6 +185,8 @@ struct Thread {
     todo: VecDeque<Work>,
     stack: Vec<Frame>,
     looper: bool,
+    /// Blocked in a read, free to take the process's work.
+    waiting: bool,
 }
 
 struct Txn {
@@ -209,6 +222,11 @@ enum Work {
 struct Alloc {
     len: u64,
     held: Vec<(u32, bool)>,
+    /// Holds a one-way call to this object: freeing it lets the next go.
+    one_way: Option<NodeId>,
+    /// The object a call is for, held until the buffer is freed (the
+    /// caller may drop its handle while the call is being handled).
+    target: Option<NodeId>,
 }
 
 #[derive(Default)]
@@ -223,6 +241,12 @@ struct Proc {
     nodes: HashMap<u64, NodeId>,
     todo: VecDeque<Work>,
     threads: HashMap<u64, Thread>,
+    /// Pool threads the driver may ask for (`BINDER_SET_MAX_THREADS`).
+    max_threads: u32,
+    /// Asked for (`BR_SPAWN_LOOPER`), not registered yet.
+    requested: u32,
+    /// Registered so far at the driver's request.
+    started: u32,
 }
 
 impl Proc {
@@ -244,7 +268,7 @@ impl Proc {
         if base + size - cur < len {
             return None;
         }
-        self.allocs.insert(cur, Alloc { len, held: Vec::new() });
+        self.allocs.insert(cur, Alloc { len, held: Vec::new(), one_way: None, target: None });
         Some(cur)
     }
 }
@@ -337,6 +361,34 @@ impl Ctx {
         }
     }
 
+    pub fn set_max_threads(&self, proc: u64, n: u32) {
+        if let Some(p) = self.st().procs.get_mut(&proc) {
+            p.max_threads = n;
+        }
+    }
+
+    /// `tid` enters a read (`blocked` false) or blocks in it for want of
+    /// work: a blocked looper thread with nothing in progress is free to
+    /// take the process's next call.
+    pub fn set_waiting(&self, proc: u64, tid: u64, blocked: bool) {
+        if let Some(p) = self.st().procs.get_mut(&proc) {
+            let t = p.thread(tid);
+            t.waiting = blocked && t.looper && t.stack.is_empty() && t.todo.is_empty();
+        }
+    }
+
+    /// Whether `tid`, about to return from a read with work, should be told
+    /// to start another pool thread (`BR_SPAWN_LOOPER`): no thread is left
+    /// waiting, none is on its way, and the limit allows one. Without it
+    /// two processes calling each other soon wait for each other forever.
+    pub fn spawn_looper(&self, proc: u64, tid: u64) -> bool {
+        let mut s = self.st();
+        let Some(p) = s.procs.get_mut(&proc) else { return false };
+        let spawn = p.requested == 0 && p.started < p.max_threads && p.thread(tid).looper && !p.threads.values().any(|t| t.waiting);
+        p.requested += spawn as u32;
+        spawn
+    }
+
     /// The receive area, from `mmap`.
     pub fn set_buffer(&self, proc: u64, addr: u64, len: u64) -> Result<(), i64> {
         let mut s = self.st();
@@ -367,6 +419,19 @@ impl Ctx {
                 s.dead_reply(from);
             }
         }
+    }
+
+    /// What `tid` is doing and has queued (diagnostics).
+    pub fn describe(&self, proc: u64, tid: Option<u64>) -> String {
+        let mut s = self.st();
+        let Some(p) = s.procs.get_mut(&proc) else { return "released".into() };
+        let queued = p.todo.len();
+        let Some(t) = tid.and_then(|t| p.threads.get(&t)) else { return format!("process queue {queued}") };
+        let stack: Vec<String> = t.stack.iter().map(|f| match f {
+            Frame::Out => "out".into(),
+            Frame::In(x) => format!("in from {}/{}", x.0, x.1),
+        }).collect();
+        format!("proc {proc} stack {stack:?} todo {} looper {} process queue {queued}", t.todo.len(), t.looper)
     }
 
     /// Is there work for `tid` (or, for `poll`, for the process)?
@@ -415,8 +480,17 @@ impl Ctx {
                 };
                 s.ref_change(proc, u32_at(arg, 0), ds, dw)?;
             }
-            bc::INCREFS_DONE | bc::ACQUIRE_DONE | bc::DEAD_BINDER_DONE => {}
-            bc::REGISTER_LOOPER | bc::ENTER_LOOPER => s.procs.get_mut(&proc).unwrap().thread(tid).looper = true,
+            bc::INCREFS_DONE | bc::ACQUIRE_DONE => s.confirmed(proc, u64_at(arg, 0), u64_at(arg, 8), cmd == bc::ACQUIRE_DONE),
+            bc::DEAD_BINDER_DONE => {}
+            bc::REGISTER_LOOPER => {
+                let p = s.procs.get_mut(&proc).unwrap();
+                p.thread(tid).looper = true;
+                if p.requested > 0 {
+                    p.requested -= 1;
+                    p.started += 1;
+                }
+            }
+            bc::ENTER_LOOPER => s.procs.get_mut(&proc).unwrap().thread(tid).looper = true,
             bc::EXIT_LOOPER => s.procs.get_mut(&proc).unwrap().thread(tid).looper = false,
             bc::REQUEST_DEATH_NOTIFICATION | bc::CLEAR_DEATH_NOTIFICATION => {
                 let (handle, cookie) = (u32_at(arg, 0), u64_at(arg, 4));
@@ -569,6 +643,10 @@ impl State {
             strong: 0,
             told_weak: false,
             told_strong: false,
+            pending_weak: false,
+            pending_strong: false,
+            one_way_busy: false,
+            one_way: VecDeque::new(),
         });
         p.nodes.insert(ptr, n);
         n
@@ -591,17 +669,19 @@ impl State {
         let mut cmds = Vec::new();
         if node.weak > 0 && !node.told_weak {
             node.told_weak = true;
+            node.pending_weak = true;
             cmds.push(br::INCREFS);
         }
         if node.strong > 0 && !node.told_strong {
             node.told_strong = true;
+            node.pending_strong = true;
             cmds.push(br::ACQUIRE);
         }
-        if node.strong == 0 && node.told_strong {
+        if node.strong == 0 && node.told_strong && !node.pending_strong {
             node.told_strong = false;
             cmds.push(br::RELEASE);
         }
-        if node.weak == 0 && node.told_weak {
+        if node.weak == 0 && node.told_weak && !node.pending_weak && !node.told_strong {
             node.told_weak = false;
             cmds.push(br::DECREFS);
         }
@@ -616,6 +696,19 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The owner took the hold it was told to take.
+    fn confirmed(&mut self, owner: u64, ptr: u64, cookie: u64, strong: bool) {
+        let known = self.procs.get(&owner).and_then(|p| p.nodes.get(&ptr).copied()).filter(|&n| self.nodes[n].cookie == cookie);
+        // (An address reused by a newer object: look for the older one.)
+        let Some(n) = known.or_else(|| self.nodes.iter().rposition(|n| (n.owner, n.ptr, n.cookie) == (owner, ptr, cookie))) else { return };
+        if strong {
+            self.nodes[n].pending_strong = false;
+        } else {
+            self.nodes[n].pending_weak = false;
+        }
+        self.tell(n);
     }
 
     /// `proc`'s handle for node `n`, created if needed.
@@ -666,6 +759,17 @@ impl State {
 
     fn free_buffer(&mut self, proc: u64, addr: u64) {
         let Some(a) = self.procs.get_mut(&proc).and_then(|p| p.allocs.remove(&addr)) else { return };
+        if let Some(n) = a.one_way {
+            match self.nodes[n].one_way.pop_front() {
+                Some(t) => self.procs.get_mut(&proc).unwrap().todo.push_back(Work::Txn(t)),
+                None => self.nodes[n].one_way_busy = false,
+            }
+        }
+        if let Some(n) = a.target {
+            self.nodes[n].strong -= 1;
+            self.nodes[n].weak -= 1;
+            self.tell(n);
+        }
         for (h, strong) in a.held {
             let _ = self.ref_change(proc, h, -(strong as i32), -(!strong as i32));
         }
@@ -759,15 +863,29 @@ impl State {
                         eprintln!("[binder] reply from {:?} to gone thread {:?}", me, to);
                     }
                     self.push_thread(to, Work::Reply(Box::new(t)));
+                    self.push_thread(me, Work::Complete);
+                    return;
+                }
+                let n = node.unwrap();
+                self.procs.get_mut(&to_proc).unwrap().allocs.get_mut(&t.addr).unwrap().target = Some(n);
+                self.nodes[n].strong += 1;
+                self.nodes[n].weak += 1;
+                self.tell(n);
+                if one_way {
+                    let p = self.procs.get_mut(&to_proc).unwrap();
+                    p.allocs.get_mut(&t.addr).unwrap().one_way = Some(n);
+                    if std::mem::replace(&mut self.nodes[n].one_way_busy, true) {
+                        self.nodes[n].one_way.push_back(Box::new(t));
+                    } else {
+                        p.todo.push_back(Work::Txn(Box::new(t)));
+                    }
                 } else {
                     let p = self.procs.get_mut(&to_proc).unwrap();
                     match to_thread {
                         Some(to) => p.thread(to.1).todo.push_back(Work::Txn(Box::new(t))),
                         None => p.todo.push_back(Work::Txn(Box::new(t))),
                     }
-                    if !one_way {
-                        self.procs.get_mut(&me.0).unwrap().thread(me.1).stack.push(Frame::Out);
-                    }
+                    self.procs.get_mut(&me.0).unwrap().thread(me.1).stack.push(Frame::Out);
                 }
                 self.push_thread(me, Work::Complete);
             }
@@ -968,6 +1086,7 @@ impl State {
         }
         for n in self.nodes.iter_mut().filter(|n| n.owner == id) {
             n.dead = true;
+            n.one_way.clear();
         }
         for q in self.procs.values_mut() {
             for r in q.refs.values_mut() {
@@ -1039,6 +1158,94 @@ mod tests {
             v.push(u32_at(&i.head, 0));
         }
         v
+    }
+
+    #[test]
+    fn asks_for_pool_threads_when_none_is_free() {
+        let hub = Hub::default();
+        let f = open(&hub, "/dev/binder").unwrap();
+        let (ctx, p, none) = (f.ctx.clone(), f.proc, Flat(vec![]));
+        ctx.write(p, 1, bc::ENTER_LOOPER, &[], &none).unwrap();
+        assert!(!ctx.spawn_looper(p, 1), "no limit set: no pool");
+        ctx.set_max_threads(p, 2);
+        assert!(!ctx.spawn_looper(p, 9), "only a looper thread is asked");
+        assert!(ctx.spawn_looper(p, 1));
+        assert!(!ctx.spawn_looper(p, 1), "one at a time");
+        ctx.write(p, 2, bc::REGISTER_LOOPER, &[], &none).unwrap();
+        ctx.set_waiting(p, 2, true);
+        assert!(!ctx.spawn_looper(p, 1), "thread 2 is free");
+        ctx.set_waiting(p, 2, false);
+        assert!(ctx.spawn_looper(p, 1));
+        ctx.write(p, 3, bc::REGISTER_LOOPER, &[], &none).unwrap();
+        assert!(!ctx.spawn_looper(p, 1), "the limit is reached");
+    }
+
+    #[test]
+    fn one_way_calls_to_an_object_stay_in_order() {
+        let hub = Hub::default();
+        let (sm, client) = (open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap());
+        let (ctx, none) = (sm.ctx.clone(), Flat(vec![0; 64]));
+        ctx.set_buffer(sm.proc, 0x10000, 0x10000).unwrap();
+        ctx.set_context_mgr(sm.proc, 0, 0, 0).unwrap();
+        for t in [1, 2] {
+            ctx.write(sm.proc, t, bc::ENTER_LOOPER, &[], &none).unwrap();
+        }
+        for code in [7, 8, 9] {
+            ctx.write(client.proc, 5, bc::TRANSACTION, &txn(0, code, TF_ONE_WAY, (0, 4), (0, 0)), &none).unwrap();
+        }
+        // While thread 1 handles the first, thread 2 gets none of the rest.
+        for (code, thread, other) in [(7, 1, 2), (8, 2, 1), (9, 1, 2)] {
+            let i = ctx.read(sm.proc, thread, 1024).unwrap();
+            assert_eq!(u32_at(&i.head, 4 + 16), code);
+            assert!(ctx.read(sm.proc, other, 1024).is_none());
+            // A two-way call isn't held up by them.
+            ctx.write(client.proc, 6, bc::TRANSACTION, &txn(0, 1, 0, (0, 4), (0, 0)), &none).unwrap();
+            let c = ctx.read(sm.proc, other, 1024).unwrap();
+            assert_eq!(u32_at(&c.head, 4 + 16), 1);
+            ctx.write(sm.proc, other, bc::REPLY, &txn(0, 0, 0, (0, 0), (0, 0)), &none).unwrap();
+            cmds(&ctx, sm.proc, other);
+            cmds(&ctx, client.proc, 6);
+            ctx.write(sm.proc, thread, bc::FREE_BUFFER, &i.mem.unwrap().0.to_le_bytes(), &none).unwrap();
+        }
+        assert!(ctx.read(sm.proc, 1, 1024).is_none());
+    }
+
+    /// An object is let go of only after the hold on it was confirmed, and
+    /// not while a call to it is being handled.
+    #[test]
+    fn objects_outlive_calls_and_unconfirmed_holds() {
+        let hub = Hub::default();
+        let (sm, client) = (open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap());
+        let ctx = sm.ctx.clone();
+        ctx.set_buffer(sm.proc, 0x10000, 0x10000).unwrap();
+        ctx.set_buffer(client.proc, 0x20000, 0x10000).unwrap();
+        ctx.set_context_mgr(sm.proc, 0, 0, 0).unwrap();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        put64(&mut m, 16, 0xc0);
+        let mem = Flat(m);
+        ctx.write(sm.proc, 1, bc::ENTER_LOOPER, &[], &mem).unwrap();
+        ctx.write(client.proc, 3, bc::ENTER_LOOPER, &[], &mem).unwrap();
+        let free = |p: u64, t: u64, i: Item| ctx.write(p, t, bc::FREE_BUFFER, &i.mem.unwrap().0.to_le_bytes(), &mem).unwrap();
+        // The client sends its object; the receiver drops it at once.
+        ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, TF_ONE_WAY, (0, 24), (100, 8)), &mem).unwrap();
+        assert_eq!(cmds(&ctx, client.proc, 2), [br::INCREFS, br::ACQUIRE, br::TRANSACTION_COMPLETE]);
+        let i = ctx.read(sm.proc, 1, 1024).unwrap();
+        // (It calls the object first, one way, then lets go of it.)
+        ctx.write(sm.proc, 1, bc::TRANSACTION, &txn(1, 9, TF_ONE_WAY, (0, 4), (0, 0)), &mem).unwrap();
+        free(sm.proc, 1, i);
+        let call = ctx.read(client.proc, 3, 1024).unwrap();
+        assert_eq!(u32_at(&call.head, 0), br::TRANSACTION);
+        let mut who = 0xb0u64.to_le_bytes().to_vec();
+        who.extend(0xc0u64.to_le_bytes());
+        assert!(cmds(&ctx, client.proc, 3).is_empty(), "a call is being handled");
+        free(client.proc, 3, call);
+        assert!(cmds(&ctx, client.proc, 3).is_empty(), "the holds aren't confirmed");
+        ctx.write(client.proc, 2, bc::INCREFS_DONE, &who, &mem).unwrap();
+        assert!(cmds(&ctx, client.proc, 3).is_empty(), "the strong hold isn't confirmed");
+        ctx.write(client.proc, 2, bc::ACQUIRE_DONE, &who, &mem).unwrap();
+        assert_eq!(cmds(&ctx, client.proc, 3), [br::RELEASE, br::DECREFS]);
     }
 
     #[test]

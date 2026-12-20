@@ -43,12 +43,13 @@ pub fn control_files(root: &str, is_root: bool) -> Vec<(&'static str, &'static s
     let mut v: Vec<(&str, &str)> = vec![("cgroup.procs", ""), ("tasks", "")];
     for c in *ctrls {
         match *c {
+            // (Android mounts it with `noprefix`.)
             "cpuset" => v.extend([
-                ("cpuset.cpus", "0\n"),
-                ("cpuset.mems", "0\n"),
-                ("cpuset.effective_cpus", "0\n"),
-                ("cpuset.cpu_exclusive", "0\n"),
-                ("cpuset.sched_load_balance", "1\n"),
+                ("cpus", "0\n"),
+                ("mems", "0\n"),
+                ("effective_cpus", "0\n"),
+                ("cpu_exclusive", "0\n"),
+                ("sched_load_balance", "1\n"),
                 ("notify_on_release", "0\n"),
             ]),
             "cpu" => v.extend([

@@ -2,7 +2,7 @@
 //! address space (see [`crate::hv`]).
 //!
 //! They are a cache of [`crate::memory::Memory`]'s own page table: filled
-//! one page at a time on guest page faults, cleared wherever the memory
+//! on guest page faults (the page and its neighbours), cleared wherever the memory
 //! model changes a translation (unmap, mprotect, copy-on-write, fork). A
 //! cleared or downgraded entry sets [`Gpt::stale`]: the hypervisor's TLB
 //! must be flushed before the guest runs again.
@@ -67,6 +67,19 @@ impl Gpt {
             self.stale = true;
         }
         unsafe { *e = leaf };
+    }
+
+    /// The 4 KiB entry for `va` (0 if there is none).
+    pub fn get(&self, va: u64) -> u64 {
+        let mut t = self.root.0;
+        for level in (1..4).rev() {
+            let v = unsafe { *entry(t, (va >> (12 + 9 * level)) & 0x1ff) };
+            if v & P == 0 {
+                return 0;
+            }
+            t = frames::host(v & ADDR);
+        }
+        unsafe { *entry(t, (va >> 12) & 0x1ff) }
     }
 
     /// Drop the entries for `[start, end)` (page-aligned), looking only at

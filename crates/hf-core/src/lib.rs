@@ -38,6 +38,7 @@ pub mod netfilter;
 pub mod props;
 pub mod signal;
 pub mod simd;
+pub mod vdso;
 pub mod vfs;
 pub mod whp;
 

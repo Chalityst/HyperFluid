@@ -6,7 +6,7 @@
 //! Without a root, only the virtual devices exist.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::rc::Rc;
 
@@ -308,6 +308,10 @@ pub struct Vfs {
     /// probing for libraries that aren't) for paths on the read-only
     /// partitions, which never change; each Windows lookup costs ~100 µs.
     ro_stats: Rc<RefCell<HashMap<String, Result<Stat, i64>>>>,
+    /// Guest paths (symlinks resolved) elsewhere that the host said don't
+    /// exist. Everything that makes a file goes through this type and
+    /// takes its path out again.
+    missing: Rc<RefCell<HashSet<String>>>,
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -431,6 +435,28 @@ fn guest_name(h: &str) -> String {
 /// Kernel tunables (`/proc/sys`) with Linux's defaults. They are plain
 /// files for the run: what the guest writes, it reads back; tunables not
 /// listed are created when first written (as init.rc does).
+/// `/sys/devices/system/cpu` of a machine with one processor. Android's
+/// CpuMonitorService reports an error without it, early in system_server's
+/// start: the report needs the dropbox service, whose absence is an error to
+/// report too, and so on thousands of times until dropbox starts.
+const SYS_CPU: &[(&str, &str)] = &[
+    ("possible", "0"),
+    ("present", "0"),
+    ("online", "0"),
+    ("offline", ""),
+    ("kernel_max", "0"),
+    ("cpufreq/policy0/affected_cpus", "0"),
+    ("cpufreq/policy0/related_cpus", "0"),
+    ("cpufreq/policy0/cpuinfo_min_freq", "2000000"),
+    ("cpufreq/policy0/cpuinfo_max_freq", "2000000"),
+    ("cpufreq/policy0/cpuinfo_cur_freq", "2000000"),
+    ("cpufreq/policy0/scaling_min_freq", "2000000"),
+    ("cpufreq/policy0/scaling_max_freq", "2000000"),
+    ("cpufreq/policy0/scaling_cur_freq", "2000000"),
+    ("cpufreq/policy0/scaling_available_frequencies", "2000000"),
+    ("cpufreq/policy0/scaling_governor", "performance"),
+];
+
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/kptr_restrict", "0"),
     ("kernel/dmesg_restrict", "0"),
@@ -561,6 +587,14 @@ impl Vfs {
                 }
                 m.push(("/proc/sys".to_string(), Rc::new(sys)));
             }
+            if let Ok(cpu) = TempDir::new("cpu") {
+                for (path, value) in SYS_CPU {
+                    let p = cpu.0.join(path);
+                    let _ = fs::create_dir_all(p.parent().unwrap());
+                    let _ = fs::write(p, format!("{value}\n"));
+                }
+                m.push(("/sys/devices/system/cpu".to_string(), Rc::new(cpu)));
+            }
             // The unified cgroup hierarchy (the others live in /dev).
             if let Ok(cg) = TempDir::new("cgroup") {
                 m.push(("/sys/fs/cgroup".to_string(), Rc::new(cg)));
@@ -598,6 +632,7 @@ impl Vfs {
             link_cache: Default::default(),
             binds: Default::default(),
             ro_stats: Default::default(),
+            missing: Default::default(),
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
@@ -713,6 +748,27 @@ impl Vfs {
         Ok(format!("/{}", done.join("/")))
     }
 
+    /// Note the host's answer about `real`, and pass it on.
+    fn noting<T>(&self, real: &str, r: Result<T, i64>) -> Result<T, i64> {
+        if matches!(r, Err(ENOENT)) {
+            self.missing.borrow_mut().insert(real.to_string());
+        }
+        r
+    }
+
+    /// The file at guest path `real` (at `host`) was made, removed or
+    /// replaced: forget what was known about the name. With `tree`, about
+    /// everything (a directory moved, or came with files in it).
+    fn changed(&self, real: &str, host: &Path, tree: bool) {
+        if tree {
+            self.link_cache.borrow_mut().clear();
+            self.missing.borrow_mut().clear();
+        } else {
+            self.link_cache.borrow_mut().remove(host);
+            self.missing.borrow_mut().remove(real);
+        }
+    }
+
     /// `mount --bind source target` for directories: from now on `target`
     /// names `source`. Binding a directory onto itself, or onto something
     /// inside it, changes nothing.
@@ -814,8 +870,23 @@ impl Vfs {
             return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
         }
         let host = self.map(&gpath)?;
+        if flags & O_CREAT != 0 {
+            self.changed(&gpath, &host, false);
+        } else if self.missing.borrow().contains(&gpath) {
+            return Err(ENOENT);
+        }
         if nofollow && fs::symlink_metadata(&host).is_ok_and(|m| is_link(&m)) {
             return Err(ELOOP);
+        }
+        if cfg!(windows) && flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_DIRECTORY) == 0 && !read_only_fs(&gpath) {
+            // Most opens: an existing file, to read. Windows refuses to
+            // open a directory this way, so one call tells all there is
+            // to know (only a directory needs the checks below).
+            match self.noting(&gpath, File::open(&host).map_err(|e| io_errno(&e))) {
+                Ok(f) => return self.install(Fd { node: Node::File(f), path: gpath, flags, cloexec }, 0),
+                Err(ENOENT) => return Err(ENOENT),
+                Err(_) => {}
+            }
         }
         let is_dir = if read_only_fs(&gpath) {
             match self.host_stat(&gpath) {
@@ -952,6 +1023,7 @@ impl Vfs {
             link_cache: self.link_cache.clone(),
             binds: self.binds.clone(),
             ro_stats: self.ro_stats.clone(),
+            missing: self.missing.clone(),
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
@@ -1280,7 +1352,10 @@ impl Vfs {
     /// cached on the read-only partitions.
     fn host_stat(&self, real: &str) -> Result<Stat, i64> {
         if !read_only_fs(real) {
-            return Self::stat_host(real, &self.map(real)?);
+            if self.missing.borrow().contains(real) {
+                return Err(ENOENT);
+            }
+            return self.noting(real, Self::stat_host(real, &self.map(real)?));
         }
         if let Some(r) = self.ro_stats.borrow().get(real) {
             return r.clone();
@@ -1361,9 +1436,9 @@ impl Vfs {
     /// Where the host can't make symlinks (Windows without Developer Mode
     /// or admin rights), the link goes in the guest's symlink table.
     pub fn symlink(&self, target: &str, gpath: &str) -> Result<(), i64> {
-        self.link_cache.borrow_mut().clear();
         let real = self.walk(gpath, false)?;
         let host = self.map(&real)?;
+        self.changed(&real, &host, false);
         if fs::symlink_metadata(&host).is_ok() || self.links.borrow().contains_key(&real) {
             return Err(EEXIST);
         }
@@ -1394,6 +1469,7 @@ impl Vfs {
     /// Hard link `to` -> the file at `from`.
     pub fn link(&self, from: &str, to: &str, follow: bool) -> Result<(), i64> {
         let (a, b) = (self.host(from, follow)?, self.host(to, false)?);
+        self.changed(&self.walk(to, false)?, &b, false);
         fs::hard_link(a, b).map_err(|e| io_errno(&e))
     }
 
@@ -1500,9 +1576,11 @@ impl Vfs {
     pub fn mkdir(&self, gpath: &str) -> Result<(), i64> {
         let host = self.host(gpath, false)?;
         fs::create_dir(&host).map_err(|e| io_errno(&e))?;
-        // A new cgroup comes with its control files.
         let real = self.walk(gpath, false)?;
+        self.changed(&real, &host, false);
+        // A new cgroup comes with its control files.
         if let Some(root) = crate::cgroup::root_of(&real) {
+            self.changed(&real, &host, true);
             for (name, text) in crate::cgroup::control_files(root, real == root) {
                 let _ = fs::write(host.join(name), text);
             }
@@ -1515,6 +1593,7 @@ impl Vfs {
     pub fn cgroup_mounted(&self, gpath: &str) {
         let (Ok(real), Ok(host)) = (self.walk(gpath, true), self.host(gpath, true)) else { return };
         if let Some(root) = crate::cgroup::root_of(&real).filter(|r| *r == real) {
+            self.changed(&real, &host, true);
             for (name, text) in crate::cgroup::control_files(root, true) {
                 if !host.join(name).exists() {
                     let _ = fs::write(host.join(name), text);
@@ -1530,8 +1609,8 @@ impl Vfs {
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
-        self.link_cache.borrow_mut().clear();
         let real = self.walk(gpath, false)?;
+        self.changed(&real, &self.map(&real)?, false);
         let mut meta = self.meta.borrow_mut();
         if meta.map.remove(&real).is_some() {
             meta.changed();
@@ -1574,11 +1653,12 @@ impl Vfs {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), i64> {
-        self.link_cache.borrow_mut().clear();
-        let (a, b) = (self.host(from, false)?, self.host(to, false)?);
-        fs::rename(a, b).map_err(|e| io_errno(&e))?;
-        // A pinned BPF object moves with its name.
         let (from, to) = (self.walk(from, false)?, self.walk(to, false)?);
+        let (a, b) = (self.map(&from)?, self.map(&to)?);
+        fs::rename(&a, &b).map_err(|e| io_errno(&e))?;
+        self.changed(&from, &a, false);
+        self.changed(&to, &b, b.is_dir());
+        // A pinned BPF object moves with its name.
         let mut pins = self.bpf_pins.borrow_mut();
         if let Some(o) = pins.remove(&from) {
             pins.insert(to.clone(), o);
@@ -1633,6 +1713,7 @@ impl Vfs {
             return Err(EPERM);
         }
         let host = self.host(&real, false)?;
+        self.changed(&real, &host, false);
         fs::OpenOptions::new().write(true).create_new(true).open(&host).map_err(|e| io_errno(&e))?;
         self.bpf_pins.borrow_mut().insert(real, obj);
         Ok(())
@@ -1814,6 +1895,7 @@ impl Vfs {
             // Like Linux, a socket bound to a path is a file there (init
             // then sets its owner and mode).
             let host = self.host(name, false)?;
+            self.changed(&self.walk(name, false)?, &host, false);
             fs::File::create(&host).map_err(|e| io_errno(&e))?;
             self.socket_files.borrow_mut().insert(name.to_string(), None);
         }
@@ -1866,6 +1948,11 @@ impl Vfs {
     }
 
     /// A directory's stat (for generated directories).
+    /// A generated (`/proc`) file's `stat`: no size, as on Linux.
+    pub fn file_stat(gpath: &str) -> Stat {
+        Stat { ino: ino(gpath), mode: S_IFREG | 0o444, ..Default::default() }
+    }
+
     pub fn dir_stat(gpath: &str) -> Stat {
         Stat { ino: ino(gpath), mode: S_IFDIR | 0o555, size: 0, mtime: 0, rdev: 0, ..Default::default() }
     }
@@ -2040,4 +2127,68 @@ pub fn read_only_fs(path: &str) -> bool {
     const RO: [&str; 8] = ["/system", "/system_ext", "/product", "/vendor", "/odm", "/vendor_dlkm", "/odm_dlkm", "/system_dlkm"];
     let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
     RO.iter().any(|p| under(p)) || path.strip_prefix("/apex/").is_some_and(|r| r.contains('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name once reported missing is found as soon as it exists, however
+    /// it came to be, and missing again once it is gone.
+    #[test]
+    fn missing_files_are_noticed_when_made() {
+        let dir = TempDir::new("missing").unwrap();
+        let mut v = Vfs::new(Some(dir.0.clone()));
+        let gone = |v: &mut Vfs, p: &str| {
+            for _ in 0..2 {
+                assert_eq!(v.stat_path(p).map(|s| s.size), Err(ENOENT), "{p}");
+                assert_eq!(v.open(AT_FDCWD, p, 0), Err(ENOENT), "{p}");
+            }
+        };
+        let there = |v: &mut Vfs, p: &str| {
+            assert!(v.stat_path(p).is_ok(), "{p}");
+            let fd = v.open(AT_FDCWD, p, 0).unwrap_or_else(|e| panic!("{p}: {e}"));
+            v.close(fd).unwrap();
+        };
+        for p in ["/d", "/d/a", "/d/b", "/d/c", "/e", "/e/a", "/l"] {
+            gone(&mut v, p);
+        }
+        v.mkdir("/d").unwrap();
+        there(&mut v, "/d");
+        gone(&mut v, "/d/a");
+        let fd = v.open(AT_FDCWD, "/d/a", 1 | O_CREAT).unwrap();
+        v.close(fd).unwrap();
+        there(&mut v, "/d/a");
+        v.link("/d/a", "/d/c", false).unwrap();
+        there(&mut v, "/d/c");
+        v.rename("/d/a", "/d/b").unwrap();
+        there(&mut v, "/d/b");
+        gone(&mut v, "/d/a");
+        v.rename("/d", "/e").unwrap();
+        there(&mut v, "/e/b");
+        gone(&mut v, "/d/b");
+        gone(&mut v, "/d");
+        gone(&mut v, "/l/b");
+        v.symlink("/e", "/l").unwrap();
+        there(&mut v, "/l/b");
+        v.unlink("/l", false).unwrap();
+        gone(&mut v, "/l/b");
+        v.unlink("/e/b", false).unwrap();
+        gone(&mut v, "/e/b");
+        // A socket's name and a pinned BPF object are files too.
+        gone(&mut v, "/e/s");
+        let s = v.socket(1).unwrap();
+        v.bind(s, "/e/s").unwrap();
+        assert!(v.stat_path("/e/s").is_ok());
+        for d in ["/sys", "/sys/fs", "/sys/fs/bpf"] {
+            if v.stat_path(d).is_err() {
+                v.mkdir(d).unwrap();
+            }
+        }
+        gone(&mut v, "/sys/fs/bpf/m");
+        let map = crate::bpf::Obj::Map(Rc::new(RefCell::new(crate::bpf::Map::new(1, 4, 8, 2, 0, [0; 16]).unwrap())));
+        let b = v.bpf_fd(map, false).unwrap();
+        v.bpf_pin(b, "/sys/fs/bpf/m").unwrap();
+        assert!(v.stat_path("/sys/fs/bpf/m").is_ok());
+    }
 }

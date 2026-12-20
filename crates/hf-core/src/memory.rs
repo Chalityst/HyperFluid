@@ -179,6 +179,16 @@ impl Shm {
         self.pages[i].get_or_insert_with(Page::new).clone()
     }
 
+    /// Where page `i` is in host memory, if it exists.
+    pub fn host_page(&self, i: usize) -> Option<*mut u8> {
+        self.existing(i).map(|p| p.bytes())
+    }
+
+    /// Page `i`, if it exists already.
+    fn existing(&self, i: usize) -> Option<PageRef> {
+        self.pages.get(i)?.clone()
+    }
+
     /// Grow (with zeros) or shrink.
     pub fn set_len(&mut self, len: usize) {
         if len < self.len {
@@ -271,6 +281,14 @@ pub struct MapInfo {
     pub file: Option<(Rc<str>, u64)>,
 }
 
+/// Pages entered in the guest page tables per fault, at most (an aligned
+/// window): each fault is a costly exit from the hypervisor.
+/// `HF_FAULT_AROUND=1` maps only the page that faulted.
+fn fault_around() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("HF_FAULT_AROUND").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 512))
+}
+
 #[derive(Clone)]
 struct Pte {
     page: PageRef,
@@ -279,6 +297,21 @@ struct Pte {
     cow: bool,
     /// From a shared mapping (never copied).
     shared: bool,
+}
+
+impl Pte {
+    /// The guest page table entry that stands for this page.
+    fn leaf(&self) -> u64 {
+        use crate::gpt::{NX, P, U, W};
+        let mut e = self.page.gpa | P | U;
+        if self.prot & PROT_W != 0 && !self.cow {
+            e |= W;
+        }
+        if self.prot & PROT_X == 0 {
+            e |= NX;
+        }
+        e
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -687,7 +720,7 @@ impl Memory {
     /// this access would, and enter it in the guest page tables. False if
     /// the access is not allowed (the guest gets SIGSEGV).
     pub(crate) fn guest_fault(&self, va: u64, write: bool, exec: bool) -> bool {
-        use crate::gpt::{Gpt, NX, P, U, W};
+        use crate::gpt::{Gpt, NX, P, U};
         let vpn = (va & TAG_MASK) >> PAGE_SHIFT;
         let access = if write {
             Access::Write
@@ -702,16 +735,7 @@ impl Memory {
         let leaf = {
             let s = self.space.borrow();
             match s.ptes.get(&vpn) {
-                Some(p) => {
-                    let mut e = p.page.gpa | P | U;
-                    if p.prot & PROT_W != 0 && !p.cow {
-                        e |= W;
-                    }
-                    if p.prot & PROT_X == 0 {
-                        e |= NX;
-                    }
-                    e
-                }
+                Some(p) => p.leaf(),
                 // Untouched anonymous memory: the shared zero frame, read-only.
                 None => {
                     let prot = s.find(vpn << PAGE_SHIFT).map_or(0, |(_, v)| v.prot);
@@ -720,7 +744,58 @@ impl Memory {
             }
         };
         self.gpt.borrow_mut().get_or_insert_with(Gpt::new).set(vpn << PAGE_SHIFT, leaf);
+        if fault_around() > 1 {
+            self.map_around(vpn, write, fault_around());
+        }
         true
+    }
+
+    /// After a fault on page `vpn`, enter its neighbours in the guest page
+    /// tables too: those of the same mapping, in the aligned window of `n`
+    /// pages, that need no copying or reading. Where anonymous memory is
+    /// being filled upwards, the pages ahead are allocated as well.
+    fn map_around(&self, vpn: u64, write: bool, n: u64) {
+        let mut s = self.space.borrow_mut();
+        let mut g = self.gpt.borrow_mut();
+        let Some(g) = g.as_mut() else { return };
+        let Some((start, end, prot, backing)) = s.find(vpn << PAGE_SHIFT).map(|(a, v)| (a, v.end, v.prot, v.backing.clone())) else { return };
+        let window = vpn - vpn % n;
+        let first = window.max(start >> PAGE_SHIFT);
+        let last = (window + n).min(end >> PAGE_SHIFT);
+        let filling = write && vpn > start >> PAGE_SHIFT && s.ptes.contains_key(&(vpn - 1));
+        for p in (first..last).filter(|&p| p != vpn) {
+            let old = g.get(p << PAGE_SHIFT);
+            if old & crate::gpt::P != 0 && (old & crate::gpt::W != 0 || !write) {
+                continue;
+            }
+            if !s.ptes.contains_key(&p) {
+                let at = || (((p << PAGE_SHIFT) - start) >> PAGE_SHIFT) as usize;
+                let pte = match &backing {
+                    Backing::Anon if filling && p > vpn && prot & PROT_W != 0 => Pte { page: Page::new(), prot, cow: false, shared: false },
+                    Backing::Anon => continue,
+                    Backing::Shm(o, off) => {
+                        let Some(page) = o.borrow().existing((off >> PAGE_SHIFT) as usize + at()) else { continue };
+                        Pte { page, prot, cow: false, shared: true }
+                    }
+                    Backing::File(o, off) => {
+                        let Some(page) = o.borrow().existing((off >> PAGE_SHIFT) as usize + at()) else { continue };
+                        Pte { page, prot, cow: true, shared: false }
+                    }
+                };
+                s.ptes.insert(p, pte);
+                // The host may have cached the page as untouched (zeros).
+                self.rtlb[p as usize % TLB].set(EMPTY);
+            }
+            let pte = s.ptes.get_mut(&p).unwrap();
+            if write && pte.cow && pte.prot & PROT_W != 0 && Rc::strong_count(&pte.page) == 1 {
+                pte.cow = false; // the other side of the fork is gone: ours alone
+            }
+            let leaf = pte.leaf();
+            // (no access at all: leave it to fault)
+            if pte.prot != 0 && leaf != old {
+                g.set(p << PAGE_SHIFT, leaf);
+            }
+        }
     }
 
     fn page(&self, vpn: u64) -> PageRef {
@@ -893,6 +968,47 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fault maps its neighbours, and only as its own mapping allows.
+    #[test]
+    fn fault_around_neighbours() {
+        use crate::gpt::{P, W};
+        let m = Memory::empty(0x1_0000, 1 << 40);
+        let at = |i: u64| 0x10_0000_0000 + i * 4096;
+        let entry = |m: &Memory, i: u64| m.gpt.borrow().as_ref().unwrap().get(at(i));
+        // A file of three existing pages, mapped at pages 1..9, privately.
+        let obj = Shm::new(8 * 4096, "f");
+        obj.borrow_mut().write_at(0, &[7; 3 * 4096]);
+        m.map_file(at(1), 8 * 4096, PROT_R | PROT_W, obj.clone(), 0);
+        assert!(m.guest_fault(at(1), false, false));
+        assert!((1..4).all(|i| entry(&m, i) & (P | W) == P), "read-only: copied when written");
+        assert_eq!(entry(&m, 4), 0, "not in the file's cache");
+        assert_eq!(entry(&m, 0), 0, "outside the mapping");
+        assert!(m.guest_fault(at(2), true, false));
+        assert_eq!(entry(&m, 2) & W, W);
+        assert_eq!(entry(&m, 3) & W, 0, "still the file's own page");
+        // Anonymous memory filled upwards is allocated ahead; a lone write isn't.
+        m.map_anon(at(32), 32 * 4096, PROT_R | PROT_W);
+        assert_eq!(m.read(at(34), 0), Ok(0)); // (cached as zeros)
+        assert!(m.guest_fault(at(32), true, false));
+        assert_eq!(entry(&m, 33), 0);
+        assert!(m.guest_fault(at(33), true, false));
+        assert!((32..48).all(|i| entry(&m, i) & W == W));
+        assert_eq!(entry(&m, 48), 0, "past the window");
+        unsafe { *crate::frames::host(entry(&m, 34) & 0x000f_ffff_ffff_f000) = 9 };
+        assert_eq!(m.read(at(34), 0), Ok(9), "the host sees the guest's write");
+        // After fork everything is copy-on-write again, on both sides.
+        let c = m.fork();
+        assert!(m.guest_fault(at(33), true, false));
+        assert_eq!(entry(&m, 34) & W, 0);
+        drop(c);
+        assert!(m.guest_fault(at(35), true, false));
+        assert_eq!(entry(&m, 34) & W, W, "the only owner again");
+        // Protection holds for neighbours.
+        assert!(m.protect(at(34), 4096, 0));
+        assert!(m.guest_fault(at(36), true, false));
+        assert_eq!(entry(&m, 34), 0);
+    }
 
     #[test]
     fn demand_paging_cow_and_protection() {
