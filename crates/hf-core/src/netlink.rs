@@ -1,11 +1,15 @@
 //! Netlink sockets: what the kernel answers to requests about the network.
 //!
-//! The only interface is loopback. Its routes and the routing rules are
+//! There are loopback, the idle `dummy0` of every Linux, and tunnels made
+//! with `/dev/tun`. Addresses, routes and the routing rules are
 //! kept as userspace wrote them (Android's `netd` installs its policy at
 //! boot, reads it back and removes it), and never applied: there is no
 //! packet path. Changes are acknowledged; they are not announced to the
 //! multicast groups. Families other than NETLINK_ROUTE have nothing to
 //! list, and accept what they are told.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
@@ -48,6 +52,10 @@ const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 /// Loopback's interface index.
 const LO: u32 = 1;
+
+const ARPHRD_ETHER: u16 = 1;
+const ARPHRD_LOOPBACK: u16 = 772;
+const ARPHRD_NONE: u16 = 0xfffe;
 
 /// Size of a datagram of a dump, about.
 const CHUNK: usize = 8192;
@@ -122,6 +130,8 @@ impl Entry {
 
 /// The network as netlink shows it, one for the whole system.
 pub struct Net {
+    pub links: Vec<Link>,
+    last_link: u32,
     /// In order of priority.
     rules: Vec<Entry>,
     routes: Vec<Entry>,
@@ -144,6 +154,12 @@ impl Default for Net {
         let mut v4 = addr(AF_INET, 8, &[127, 0, 0, 1]);
         v4.attrs.push((3, b"lo\0".to_vec()));
         Net {
+            links: vec![
+                Link { index: LO, name: "lo".into(), kind: ARPHRD_LOOPBACK, flags: 8 | UP | RUNNING | LOWER_UP, mtu: 65536 },
+                // (Broadcast, no ARP; down.)
+                Link { index: 2, name: "dummy0".into(), kind: ARPHRD_ETHER, flags: 0x82, mtu: 1500 },
+            ],
+            last_link: 2,
             rules: vec![rule(AF_INET, 255, 0), rule(AF_INET6, 255, 0), rule(AF_INET, 254, 32766), rule(AF_INET6, 254, 32766), rule(AF_INET, 253, 32767)],
             routes: vec![route(AF_INET, 8, &[127, 0, 0, 0]), route(AF_INET, 32, &[127, 0, 0, 1]), route(AF_INET6, 128, &one)],
             addrs: vec![v4, addr(AF_INET6, 128, &one)],
@@ -153,6 +169,14 @@ impl Default for Net {
 }
 
 impl Net {
+    pub fn link_named(&mut self, name: &str) -> Option<&mut Link> {
+        self.links.iter_mut().find(|l| l.name == name)
+    }
+
+    fn has_link(&self, index: u32) -> bool {
+        self.links.iter().any(|l| l.index == index)
+    }
+
     /// A new socket's address: the process id, as Linux gives the first.
     pub fn port(&mut self, pid: u32) -> u32 {
         self.ports += 1;
@@ -229,28 +253,35 @@ impl Net {
         let list = |all: &[Entry], ty, size| Ok(all.iter().filter(|e| family == 0 || e.family() == family).map(|e| (ty, e.bytes(size))).collect());
         let entry = |size| Entry::parse(body, size).ok_or(EINVAL);
         match ty {
-            GETLINK if dump => Ok(vec![(NEWLINK, loopback())]),
+            GETLINK if dump => Ok(self.links.iter().map(|l| (NEWLINK, l.bytes())).collect()),
             GETLINK | SETLINK | NEWLINK | DELLINK => {
                 // struct ifinfomsg: family, -, type, index, flags, change
                 let index = u32::from_le_bytes(body.get(4..8).ok_or(EINVAL)?.try_into().unwrap());
                 let e = Entry::parse(body.get(4..).ok_or(EINVAL)?, 12).ok_or(EINVAL)?;
-                let named = e.get(3).or(e.get(53)).map(|n| n.split(|&b| b == 0).next() == Some(b"lo"));
-                let lo = index == LO || (index == 0 && named == Some(true));
+                let named = e.get(3).or(e.get(53)).and_then(|n| std::str::from_utf8(n.split(|&b| b == 0).next()?).ok());
+                let at = self.links.iter().position(|l| if index != 0 { l.index == index } else { named == Some(&l.name) });
+                let Some(l) = at.map(|k| &mut self.links[k]) else {
+                    // (No other kinds of interface can be made here.)
+                    return Err(if ty == NEWLINK && flags & F_CREATE != 0 { EOPNOTSUPP } else { ENODEV });
+                };
                 match ty {
-                    NEWLINK if !lo && flags & F_CREATE != 0 => Err(EOPNOTSUPP), // no other kinds of interface
-                    _ if !lo => Err(ENODEV),
-                    GETLINK => Ok(vec![(NEWLINK, loopback())]),
-                    DELLINK => Err(EOPNOTSUPP),
-                    _ => Ok(Vec::new()),
+                    GETLINK => return Ok(vec![(NEWLINK, l.bytes())]),
+                    DELLINK => return Err(EOPNOTSUPP),
+                    NEWLINK if flags & F_EXCL != 0 => return Err(EEXIST),
+                    _ => {}
                 }
+                let word = |i: usize| u32::from_le_bytes(e.head[i..i + 4].try_into().unwrap());
+                l.set_flags(word(4), word(8));
+                l.mtu = e.u32(4).unwrap_or(l.mtu);
+                Ok(Vec::new())
             }
             GETADDR => list(&self.addrs, NEWADDR, 8),
             NEWADDR | DELADDR => {
                 let e = entry(8)?;
-                if e.head[4..8] != LO.to_le_bytes() {
+                if !self.has_link(u32::from_le_bytes(e.head[4..8].try_into().unwrap())) {
                     return Err(ENODEV);
                 }
-                let own = |e: &Entry| e.get(2).or(e.get(1)).map(<[u8]>::to_vec);
+                let own = |e: &Entry| (e.head[4..8].to_vec(), e.get(2).or(e.get(1)).map(<[u8]>::to_vec));
                 let at = self.addrs.iter().position(|o| o.family() == e.family() && o.head[1] == e.head[1] && own(o) == own(&e));
                 match (ty, at) {
                     (NEWADDR, Some(_)) if flags & F_REPLACE == 0 => return Err(EEXIST),
@@ -291,7 +322,7 @@ impl Net {
             }
             NEWROUTE => {
                 let e = entry(12)?;
-                if e.u32(4).is_some_and(|i| i != LO) {
+                if e.u32(4).is_some_and(|i| !self.has_link(i)) {
                     return Err(ENODEV);
                 }
                 let key = |r: &Entry| (r.family(), r.head[1], r.head[3], r.table(), r.get(1).map(<[u8]>::to_vec), r.u32(6).unwrap_or(0));
@@ -319,25 +350,127 @@ impl Net {
     }
 }
 
-/// `struct ifinfomsg` and attributes of the loopback interface.
-fn loopback() -> Vec<u8> {
-    const ARPHRD_LOOPBACK: u16 = 772;
-    const FLAGS: u32 = 0x1_0049; // up, loopback, running, lower layer up
-    let mut b = vec![0, 0];
-    b.extend(ARPHRD_LOOPBACK.to_le_bytes());
-    b.extend(LO.to_le_bytes());
-    b.extend(FLAGS.to_le_bytes());
-    b.extend([0; 4]);
-    // Name, MTU, queue length, operational state (unknown), queueing,
-    // hardware and broadcast address.
-    let attrs = Entry::new([0; 12], &[(3, b"lo\0"), (4, &65536u32.to_le_bytes()), (13, &1000u32.to_le_bytes()), (16, &[0]), (6, b"noqueue\0"), (1, &[0; 6]), (2, &[0; 6])]);
-    b.extend(attrs.bytes(0));
-    b
+/// A network interface.
+pub struct Link {
+    pub index: u32,
+    pub name: String,
+    /// ARPHRD_*.
+    pub kind: u16,
+    /// IFF_*.
+    pub flags: u32,
+    pub mtu: u32,
+}
+
+const UP: u32 = 1;
+const RUNNING: u32 = 0x40;
+const LOWER_UP: u32 = 0x1_0000;
+
+impl Link {
+    /// Change the flags in `mask` that can be: up, all-multicast, promiscuous
+    /// and multicast. What is up also runs.
+    pub fn set_flags(&mut self, flags: u32, mask: u32) {
+        let mask = mask & 0x1301;
+        self.flags = self.flags & !mask | flags & mask;
+        let runs = RUNNING | LOWER_UP;
+        self.flags = if self.flags & UP != 0 { self.flags | runs } else { self.flags & !runs };
+    }
+
+    /// `struct ifinfomsg` and attributes.
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = vec![0, 0];
+        b.extend(self.kind.to_le_bytes());
+        b.extend(self.index.to_le_bytes());
+        b.extend(self.flags.to_le_bytes());
+        b.extend([0; 4]);
+        // Name, MTU, queue length, operational state (unknown), queueing,
+        // hardware and broadcast address (a tunnel has none).
+        let name = [self.name.as_bytes(), &[0]].concat();
+        let mut attrs = Entry::new([0; 12], &[(3, &name), (4, &self.mtu.to_le_bytes()), (13, &1000u32.to_le_bytes()), (16, &[0]), (6, b"noqueue\0")]);
+        if self.kind != ARPHRD_NONE {
+            attrs.attrs.extend([(1, vec![0; 6]), (2, vec![0; 6])]);
+        }
+        b.extend(attrs.bytes(0));
+        b
+    }
+}
+
+/// An open `/dev/tun`, and the interface it made: that goes when this is
+/// closed. No packets come out of it, and those written are dropped.
+pub struct Tun {
+    net: Rc<RefCell<Net>>,
+    index: Cell<u32>,
+}
+
+impl Tun {
+    pub fn new(net: Rc<RefCell<Net>>) -> Rc<Tun> {
+        Rc::new(Tun { net, index: Cell::new(0) })
+    }
+
+    /// `TUNSETIFF`: the name it got. A `%d` in it becomes a free number.
+    pub fn attach(&self, name: &str) -> Result<String, i64> {
+        if self.index.get() != 0 {
+            return Err(EINVAL as i64);
+        }
+        let mut net = self.net.borrow_mut();
+        let name = if name.is_empty() { "tun%d" } else { name };
+        let name = match name.contains("%d") {
+            true => (0..).map(|n: u32| name.replacen("%d", &n.to_string(), 1)).find(|n| net.link_named(n).is_none()).unwrap(),
+            false if net.link_named(name).is_some() => return Err(16), // EBUSY
+            false => name.to_string(),
+        };
+        if name.len() > 15 {
+            return Err(EINVAL as i64);
+        }
+        net.last_link += 1;
+        let index = net.last_link;
+        // Point to point, no ARP, multicast.
+        net.links.push(Link { index, name: name.clone(), kind: ARPHRD_NONE, flags: 0x1090, mtu: 1500 });
+        self.index.set(index);
+        Ok(name)
+    }
+
+    /// The name of the interface, if there is one yet.
+    pub fn name(&self) -> Option<String> {
+        self.net.borrow().links.iter().find(|l| l.index == self.index.get()).map(|l| l.name.clone())
+    }
+}
+
+impl Drop for Tun {
+    fn drop(&mut self) {
+        let index = self.index.get();
+        if index != 0 {
+            let mut net = self.net.borrow_mut();
+            net.links.retain(|l| l.index != index);
+            net.addrs.retain(|a| a.head[4..8] != index.to_le_bytes());
+            net.routes.retain(|r| r.u32(4) != Some(index));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[test]
+    fn a_tunnel_lives_as_long_as_its_file() {
+        let net = Rc::new(RefCell::new(Net::default()));
+        let tun = Tun::new(net.clone());
+        assert_eq!(tun.attach("lo"), Err(16));
+        assert_eq!(tun.attach("wpan%d"), Ok("wpan0".into()));
+        assert_eq!(tun.attach("other"), Err(22), "one each");
+        let index = net.borrow_mut().link_named("wpan0").unwrap().index;
+        // Bring it up with another MTU, then give it an address.
+        let up = [&[0; 4][..], &index.to_le_bytes(), &1u32.to_le_bytes(), &1u32.to_le_bytes(), &[8, 0, 4, 0, 0, 5, 0, 0]].concat();
+        ask(&mut net.borrow_mut(), SETLINK, F_ACK, &up);
+        let l = net.borrow_mut();
+        assert!(l.links[2].flags & (UP | RUNNING) == UP | RUNNING && l.links[2].mtu == 1280);
+        drop(l);
+        let addr = [&[AF_INET6, 64, 0, 0][..], &index.to_le_bytes(), &[20, 0, 1, 0], &[7; 16]].concat();
+        ask(&mut net.borrow_mut(), NEWADDR, F_ACK | F_CREATE, &addr);
+        assert_eq!(net.borrow().addrs.len(), 3);
+        drop(tun);
+        assert!(net.borrow().links.len() == 2 && net.borrow().addrs.len() == 2);
+    }
 
     fn ask(n: &mut Net, ty: u16, flags: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
         let mut m = (16 + body.len() as u32).to_le_bytes().to_vec();
@@ -408,12 +541,12 @@ mod tests {
         assert_eq!(change(&mut n, GETROUTE, 0, &to([8, 8, 8, 8])), ENETUNREACH);
         // Links: all, by index, one that isn't there.
         let v = ask(&mut n, GETLINK, F_DUMP, &[0; 16]);
-        assert_eq!((v.len(), v[0].0, v[1].0), (2, NEWLINK, NLMSG_DONE));
+        assert_eq!((v.len(), v[1].0, v[2].0), (3, NEWLINK, NLMSG_DONE));
         assert_eq!(v[0].1[4..8], LO.to_le_bytes());
         let mut link = [0; 16];
         link[4] = 1;
         assert_eq!(ask(&mut n, GETLINK, 0, &link).len(), 1);
-        link[4] = 2;
+        link[4] = 3;
         assert_eq!(change(&mut n, GETLINK, 0, &link), ENODEV);
         assert_eq!(ask(&mut n, GETADDR, F_DUMP, &[0; 8]).len(), 3);
         // Malformed requests don't get far.

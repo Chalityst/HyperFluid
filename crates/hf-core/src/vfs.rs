@@ -72,6 +72,8 @@ pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o40000;
+/// (Without the O_DIRECTORY that comes with it.)
+pub const O_TMPFILE: u64 = 0o20000000;
 pub const O_NOFOLLOW: u64 = 0o100000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
@@ -166,11 +168,25 @@ pub struct HostFile {
     file: File,
     // After `file`: dropped once the handle is closed.
     writer: Option<Rc<Writer>>,
+    temp: Option<Rc<TempName>>,
+}
+
+/// How the name begins that an `O_TMPFILE` file has on the host.
+const TEMP: &str = ".hf-tmpfile-";
+
+/// The host path of an `O_TMPFILE` file. It goes with the last descriptor,
+/// unless `linkat` has moved the file to a real name.
+struct TempName(PathBuf);
+
+impl Drop for TempName {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 impl HostFile {
     fn try_clone(&self) -> std::io::Result<HostFile> {
-        Ok(HostFile { file: self.file.try_clone()?, writer: self.writer.clone() })
+        Ok(HostFile { file: self.file.try_clone()?, writer: self.writer.clone(), temp: self.temp.clone() })
     }
 }
 
@@ -214,6 +230,8 @@ pub enum Node {
     Pipe(PipeEnd),
     Sock(Sock),
     Event(Rc<RefCell<EventFd>>),
+    /// `/dev/tun`.
+    Tun(Rc<crate::netlink::Tun>),
     /// `/dev/hvc5`, the virtual Bluetooth controller.
     Bt(crate::bt::Ref),
     /// `/dev/input/event*`.
@@ -884,12 +902,14 @@ impl Vfs {
             if let Ok(b) = TempDir::new("block") {
                 m.push(("/sys/block".to_string(), Rc::new(b)));
             }
-            // The network interfaces: loopback.
+            // The network interfaces (but for tunnels).
             if let Ok(net) = TempDir::new("net") {
-                let lo = net.0.join("lo");
-                let _ = fs::create_dir(&lo);
-                for (f, v) in [("ifindex", "1"), ("flags", "0x9"), ("mtu", "65536"), ("type", "772"), ("address", "00:00:00:00:00:00"), ("operstate", "unknown"), ("carrier", "1")] {
-                    let _ = fs::write(lo.join(f), format!("{v}\n"));
+                for (name, [index, flags, mtu, kind, state]) in [("lo", ["1", "0x9", "65536", "772", "unknown"]), ("dummy0", ["2", "0x82", "1500", "1", "down"])] {
+                    let dir = net.0.join(name);
+                    let _ = fs::create_dir(&dir);
+                    for (f, v) in [("ifindex", index), ("flags", flags), ("mtu", mtu), ("type", kind), ("address", "00:00:00:00:00:00"), ("operstate", state)] {
+                        let _ = fs::write(dir.join(f), format!("{v}\n"));
+                    }
                 }
                 m.push(("/sys/class/net".to_string(), Rc::new(net)));
             }
@@ -1212,7 +1232,7 @@ impl Vfs {
             self.stats.borrow_mut().remove(real);
             Rc::new(Writer(self.writers.clone(), id))
         });
-        HostFile { file, writer }
+        HostFile { file, writer, temp: None }
     }
 
     /// `mount --bind source target` for directories: from now on `target`
@@ -1379,6 +1399,9 @@ impl Vfs {
 
     pub fn open(&mut self, dirfd: i64, path: &str, flags: u64) -> Result<i64, i64> {
         let gpath = self.resolve(dirfd, path)?;
+        if flags & O_TMPFILE != 0 {
+            return self.open_temp(&gpath, flags & !(O_TMPFILE | O_DIRECTORY));
+        }
         let cloexec = flags & O_CLOEXEC != 0;
         let nofollow = flags & O_NOFOLLOW != 0;
         // The path the file really has: symlinks resolved inside the guest.
@@ -1427,6 +1450,10 @@ impl Vfs {
         }
         if gpath == crate::bt::PATH {
             let node = Node::Bt(crate::bt::Controller::new());
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
+        if gpath == "/dev/tun" {
+            let node = Node::Tun(crate::netlink::Tun::new(self.net.clone()));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
         if is_gpu_pipe(&gpath) {
@@ -1533,6 +1560,32 @@ impl Vfs {
         self.install(Fd { node, path: gpath, flags, cloexec }, 0)
     }
 
+    /// `O_TMPFILE`: a file without a name in `dir`.
+    fn open_temp(&mut self, dir: &str, flags: u64) -> Result<i64, i64> {
+        if flags & O_ACCMODE == 0 {
+            return Err(EINVAL);
+        }
+        if !self.stat_path(dir)?.is_dir() {
+            return Err(ENOTDIR);
+        }
+        let mut n = 0;
+        loop {
+            let path = format!("{dir}/{TEMP}{n}");
+            match self.open(AT_FDCWD, &path, flags | O_CREAT | O_EXCL) {
+                Err(EEXIST) => n += 1,
+                Err(e) => return Err(e),
+                Ok(fd) => {
+                    let real = self.fd(fd)?.path.clone();
+                    let host = self.map(&real)?;
+                    if let Node::File(h) = &mut self.fds[fd as usize].as_mut().unwrap().node {
+                        h.temp = Some(Rc::new(TempName(host)));
+                    }
+                    return Ok(fd);
+                }
+            }
+        }
+    }
+
     pub fn close(&mut self, fd: i64) -> Result<(), i64> {
         self.fd(fd)?;
         self.fds[fd as usize] = None;
@@ -1557,6 +1610,7 @@ impl Vfs {
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
+            Node::Tun(t) => Node::Tun(t.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
             Node::Input(c) => Node::Input(c.clone()),
             Node::Loop(k) => Node::Loop(*k),
@@ -1676,6 +1730,7 @@ impl Vfs {
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
+            Node::Tun(_) => Ready::Unconnected, // (nothing to read, ever)
             Node::Bt(c) => Ready::Bt(c.clone()),
             Node::Input(c) => Ready::Input(c.clone()),
             Node::Loop(_) | Node::Mapper(_) => Ready::Always,
@@ -1789,6 +1844,8 @@ impl Vfs {
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
+            Node::Tun(t) if t.name().is_none() => Err(77), // EBADFD
+            Node::Tun(_) => Err(if nb { EAGAIN } else { EBLOCK }),
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
             Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
             Node::Input(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
@@ -1892,6 +1949,8 @@ impl Vfs {
                 Ok(WriteTo::Done(data.len() as i64))
             }
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
+            Node::Tun(t) if t.name().is_none() => Err(77), // EBADFD
+            Node::Tun(_) => Ok(WriteTo::Done(data.len() as i64)),
             Node::Bt(c) => Ok(WriteTo::Done(c.borrow_mut().write(data) as i64)),
             Node::Input(_) => Ok(WriteTo::Done(data.len() as i64)), // (LEDs: there are none)
             Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
@@ -1982,7 +2041,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
+        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || real == "/dev/tun" || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if real == "/dev/ptmx" || pts(&real).is_some_and(|n| self.ptys.borrow().get(n).is_some_and(|p| !p.hung_up())) {
@@ -2142,6 +2201,13 @@ impl Vfs {
     /// Hard link `to` -> the file at `from`.
     pub fn link(&self, from: &str, to: &str, follow: bool) -> Result<(), i64> {
         let (from, to) = (self.walk(from, follow)?, self.walk(to, false)?);
+        if from.rsplit('/').next().is_some_and(|n| n.starts_with(TEMP)) {
+            // An O_TMPFILE file gets its name.
+            if self.stat_path(&to).is_ok() || self.host_link(&to)?.is_some() {
+                return Err(EEXIST);
+            }
+            return self.rename(&from, &to);
+        }
         // The file now has two names: neither's `stat` is kept from here on.
         self.changed(&from, false);
         self.changed(&to, false);
@@ -2760,6 +2826,18 @@ impl Vfs {
         self.install(Fd { node, path: format!("/memfd:{name} (deleted)"), flags: O_RDWR, cloexec: flags & MFD_CLOEXEC != 0 }, 0)
     }
 
+    pub fn net(&self) -> std::cell::RefMut<'_, crate::netlink::Net> {
+        self.net.borrow_mut()
+    }
+
+    /// The tunnel device open as `fd`.
+    pub fn tun(&self, fd: i64) -> Option<Rc<crate::netlink::Tun>> {
+        match &self.fd(fd).ok()?.node {
+            Node::Tun(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     /// The shared memory behind `fd` (memfd or ashmem).
     pub fn shm(&self, fd: i64) -> Result<ShmRef, i64> {
         match &self.fd(fd)?.node {
@@ -2939,6 +3017,25 @@ pub fn read_only_fs(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nameless_file_can_get_a_name() {
+        let dir = TempDir::new("tmpfile").unwrap();
+        fs::create_dir(dir.0.join("d")).unwrap();
+        let mut v = Vfs::new(Some(dir.0.clone()));
+        let names = || fs::read_dir(dir.0.join("d")).unwrap().count();
+        assert_eq!(v.open(AT_FDCWD, "/d", O_TMPFILE | O_DIRECTORY), Err(EINVAL), "must be written");
+        let a = v.open(AT_FDCWD, "/d", O_TMPFILE | O_DIRECTORY | 1).unwrap();
+        let b = v.open(AT_FDCWD, "/d", O_TMPFILE | O_DIRECTORY | O_RDWR).unwrap();
+        assert!(matches!(v.write(a, b"hello"), Ok(WriteTo::Done(5))));
+        let from = v.fd(a).unwrap().path.clone();
+        v.link(&from, "/d/name", true).unwrap();
+        let other = v.fd(b).unwrap().path.clone();
+        assert_eq!(v.link(&other, "/d/name", true), Err(EEXIST));
+        v.close(a).unwrap();
+        v.close(b).unwrap();
+        assert_eq!((names(), fs::read(dir.0.join("d/name")).unwrap()), (1, b"hello".to_vec()));
+    }
 
     #[test]
     fn tcp_over_loopback() {

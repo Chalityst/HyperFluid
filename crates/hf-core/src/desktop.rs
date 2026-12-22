@@ -299,7 +299,7 @@ mod tests {
         let guest = root.join("root");
         let (cache, colours) = (guest.join("data/system/package_cache"), guest.join("data/resource-cache"));
         std::fs::create_dir_all(&colours).unwrap();
-        let mut boot = |t: &Theme| {
+        let boot = |t: &Theme| {
             std::fs::create_dir_all(cache.join("abc")).unwrap();
             std::fs::write(colours.join("com.android.systemui-accent-1.frro"), "x").unwrap();
             std::fs::write(colours.join("product@overlay@a.apk@idmap"), "x").unwrap();

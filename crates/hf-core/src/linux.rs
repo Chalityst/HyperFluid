@@ -2474,6 +2474,10 @@ impl Process {
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
                 n @ 0x8910..=0x894f if self.vfs.inet_of(fd).is_some() || self.vfs.tcp_family(fd).is_some() => self.netif_ioctl(n, a[2]),
+                n if n >> 8 & 0xff == 0x54 && self.vfs.tun(fd).is_some() => {
+                    let t = self.vfs.tun(fd).unwrap();
+                    self.tun_ioctl(&t, n, a[2])
+                }
                 n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
                 n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
@@ -2554,7 +2558,11 @@ impl Process {
             })()),
             nr::LINKAT => r((|| {
                 const AT_SYMLINK_FOLLOW: u64 = 0x400;
-                let from = self.vfs.resolve(fd, &self.read_cstr(a[1])?)?;
+                const AT_EMPTY_PATH: u64 = 0x1000;
+                let from = match self.read_cstr(a[1])? {
+                    p if p.is_empty() && a[4] & AT_EMPTY_PATH != 0 => self.vfs.fd(fd)?.path.clone(),
+                    p => self.vfs.resolve(fd, &p)?,
+                };
                 let to = self.vfs.resolve(a[2] as i64, &self.read_cstr(a[3])?)?;
                 self.vfs.link(&from, &to, a[4] & AT_SYMLINK_FOLLOW != 0).map(|_| 0)
             })()),
@@ -3135,6 +3143,10 @@ impl Process {
                 2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6 (no network yet)
                 16 => self.vfs.netlink(a[1], a[2] as u32, self.pid as u32), // AF_NETLINK
                 40 => self.vfs.inet(a[0], a[1]), // AF_VSOCK: see CONNECT
+                // AF_KEY: IPsec keys. (Android's BPF code opens and closes one
+                // just to wait for the kernel's readers.)
+                15 if self.cred.uid[1] == 0 || self.cred.uid[1] == 1000 => self.vfs.inet(a[0], a[1]),
+                15 => Err(EPERM),
                 _ => Err(EAFNOSUPPORT),
             }),
             // AF_VSOCK to the host (CID 2): port 5000 is the emulator's pipe
@@ -5259,7 +5271,8 @@ impl Process {
     fn netif_ioctl(&mut self, cmd: u64, arg: u64) -> Result<i64, i64> {
         const SIOCGIFCONF: u64 = 0x8912;
         if cmd == SIOCGIFCONF {
-            // struct ifconf { len, buf }: entries of 40 bytes
+            // struct ifconf { len, buf }: entries of 40 bytes, for those
+            // with an IPv4 address (loopback)
             let buf = u64::from_le_bytes(self.read_bytes(arg + 8, 8)?.try_into().unwrap());
             let n = if buf == 0 || self.read_u32(arg)? >= 40 { 40u32 } else { 0 };
             if buf != 0 && n != 0 {
@@ -5271,32 +5284,74 @@ impl Process {
             }
             return self.write_bytes(arg, &n.to_le_bytes()).map(|_| 0);
         }
-        let name = self.read_bytes(arg, 16)?;
-        let name = name.split(|&c| c == 0).next().unwrap_or(&[]);
+        let req = self.read_bytes(arg, 32)?;
+        let word = u32::from_le_bytes(req[16..20].try_into().unwrap());
         let mut v = [0u8; 16];
+        let mut net = self.vfs.net();
+        if cmd == 0x8910 {
+            // SIOCGIFNAME: by index
+            let l = net.links.iter().find(|l| l.index == word).ok_or(ENODEV)?;
+            v[..l.name.len()].copy_from_slice(l.name.as_bytes());
+            drop(net);
+            return self.write_bytes(arg, &v).map(|_| 0);
+        }
+        let name = req[..16].split(|&c| c == 0).next().unwrap_or(&[]);
+        let l = std::str::from_utf8(name).ok().and_then(|n| net.link_named(n)).ok_or(ENODEV)?;
         match cmd {
-            0x8910 => {
-                // SIOCGIFNAME: by index
-                if self.read_u32(arg + 16)? != 1 {
-                    return Err(ENODEV);
-                }
-                v[..2].copy_from_slice(b"lo");
-                return self.write_bytes(arg, &v).map(|_| 0);
+            0x8913 => v[..2].copy_from_slice(&(l.flags as u16).to_le_bytes()), // SIOCGIFFLAGS
+            0x8914 => {
+                // SIOCSIFFLAGS
+                l.set_flags(word & 0xffff, 0xffff);
+                return Ok(0);
             }
-            _ if name != b"lo" => return Err(ENODEV),
-            0x8913 => v[0] = 0x49, // SIOCGIFFLAGS: up, loopback, running
+            0x8915 | 0x891b if l.index != 1 => return Err(99), // EADDRNOTAVAIL
             0x8915 | 0x891b => {
                 // SIOCGIFADDR, SIOCGIFNETMASK
                 v[0] = 2;
                 v[4..8].copy_from_slice(if cmd == 0x8915 { &[127, 0, 0, 1] } else { &[255, 0, 0, 0] });
             }
-            0x8921 => v[..4].copy_from_slice(&65536u32.to_le_bytes()), // SIOCGIFMTU
-            0x8927 => v[..2].copy_from_slice(&772u16.to_le_bytes()),   // SIOCGIFHWADDR: ARPHRD_LOOPBACK
-            0x8933 => v[0] = 1,                                        // SIOCGIFINDEX
-            0x8914 | 0x8916 | 0x891c | 0x8922 => return Ok(0),         // setting flags, address, mask, MTU
+            0x8921 => v[..4].copy_from_slice(&l.mtu.to_le_bytes()), // SIOCGIFMTU
+            0x8922 => {
+                // SIOCSIFMTU
+                l.mtu = word;
+                return Ok(0);
+            }
+            0x8927 => v[..2].copy_from_slice(&l.kind.to_le_bytes()), // SIOCGIFHWADDR
+            0x8933 => v[..4].copy_from_slice(&l.index.to_le_bytes()), // SIOCGIFINDEX
+            0x8916 | 0x891c => return Ok(0), // setting address, mask
             _ => return Err(EINVAL),
         }
+        drop(net);
         self.write_bytes(arg + 16, &v).map(|_| 0)
+    }
+
+    /// `/dev/tun` (struct ifreq: name, flags).
+    fn tun_ioctl(&mut self, tun: &crate::netlink::Tun, cmd: u64, arg: u64) -> Result<i64, i64> {
+        const IFF_TUN: u16 = 1;
+        match cmd {
+            0x400454ca => {
+                // TUNSETIFF
+                let req = self.read_bytes(arg, 18)?;
+                if u16::from_le_bytes([req[16], req[17]]) & 15 != IFF_TUN {
+                    return Err(EINVAL); // (no Ethernet tunnels)
+                }
+                let name = req[..15].split(|&c| c == 0).next().unwrap_or(&[]);
+                let name = tun.attach(std::str::from_utf8(name).map_err(|_| EINVAL)?)?;
+                let mut b = name.into_bytes();
+                b.resize(16, 0);
+                self.write_bytes(arg, &b[..16]).map(|_| 0)
+            }
+            0x800454d2 => {
+                // TUNGETIFF: without packet information (0x1000)
+                let mut b = tun.name().ok_or(77i64)?.into_bytes();
+                b.resize(16, 0);
+                b.extend((IFF_TUN | 0x1000).to_le_bytes());
+                self.write_bytes(arg, &b).map(|_| 0)
+            }
+            0x800454cf => self.write_bytes(arg, &((IFF_TUN | 0x1000) as u32).to_le_bytes()).map(|_| 0), // TUNGETFEATURES
+            0x400454cc | 0x400454ce | 0x400454d0 => Ok(0), // owner, group, offloads
+            _ => Err(EINVAL),
+        }
     }
 
     fn peer_name(&mut self, fd: i64) -> Option<String> {
