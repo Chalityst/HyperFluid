@@ -149,10 +149,13 @@ type Writers = Rc<RefCell<HashMap<Option<(u64, u64)>, usize>>>;
 
 /// One open file description that can write, counted in [`Writers`] until
 /// its last descriptor is closed.
-struct Writer(Writers, Option<(u64, u64)>);
+struct Writer(Writers, Option<(u64, u64)>, Option<(crate::watch::Hub, String)>);
 
 impl Drop for Writer {
     fn drop(&mut self) {
+        if let Some((hub, path)) = &self.2 {
+            crate::watch::tell(hub, path, crate::watch::CLOSE_WRITE, 0);
+        }
         let mut w = self.0.borrow_mut();
         if let Some(n) = w.get_mut(&self.1) {
             *n -= 1;
@@ -236,6 +239,10 @@ pub enum Node {
     Tun(Rc<crate::netlink::Tun>),
     /// `/dev/hvc5`, the virtual Bluetooth controller.
     Bt(crate::bt::Ref),
+    /// `/dev/fuse`.
+    Fuse(crate::fuse::Ref),
+    /// `/dev/fuse`.
+    Watch(crate::watch::Ref),
     /// `/dev/input/event*`.
     Input(crate::input::Ref),
     /// `/dev/block/loop<n>`, or `/dev/loop-control`.
@@ -285,6 +292,22 @@ pub struct Fd {
     pub path: String,
     pub flags: u64,
     pub cloexec: bool,
+    /// Opened through shared storage: the mount point, which the guest is
+    /// told `path` (under [`MEDIA`]) is under.
+    via: Option<&'static str>,
+}
+
+/// Where shared storage is kept.
+const MEDIA: &str = "/data/media";
+
+impl Fd {
+    /// The path as the guest knows it (`/proc/self/fd/<n>`).
+    pub fn shown(&self) -> String {
+        match (self.via, self.path.strip_prefix(MEDIA)) {
+            (Some(at), Some(rest)) => format!("{at}{rest}"),
+            _ => self.path.clone(),
+        }
+    }
 }
 
 /// What the guest set on a file that the host can't keep.
@@ -470,6 +493,10 @@ pub struct Vfs {
     pub mapper: Rc<RefCell<crate::loopdev::Mapper>>,
     /// Mounted loop devices, in order: device, mount point, file system.
     pub loop_mounts: Rc<RefCell<Vec<(String, String, String)>>>,
+    /// Mounted shared storage: mount point, connection (see [`crate::fuse`]).
+    pub fuse_mounts: Rc<RefCell<Vec<(String, crate::fuse::Ref)>>>,
+    /// Who wants to know of changed files (see [`crate::watch`]).
+    watchers: crate::watch::Hub,
     /// Host `stat` results (or errors: most lookups there are the linker
     /// probing for libraries that aren't) for paths on the read-only
     /// partitions, which never change; each Windows lookup costs ~100 µs.
@@ -865,7 +892,7 @@ impl Vfs {
 
     pub fn with_clock(root: Option<PathBuf>, clock: Clock) -> Self {
         let root_dir = root.clone();
-        let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false });
+        let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false, via: None });
         let sockets: Registry = Rc::new(RefCell::new(HashMap::new()));
         let props = root.as_deref().map(|r| crate::props::Service::from_root(r, &sockets));
         let logd = root.as_ref().map(|_| crate::logd::Logd::start(&sockets));
@@ -995,6 +1022,8 @@ impl Vfs {
             ptys: Default::default(),
             mapper: Default::default(),
             loop_mounts: Default::default(),
+            fuse_mounts: Default::default(),
+            watchers: Default::default(),
             ro_stats: Default::default(),
             stats: Default::default(),
             writers: Default::default(),
@@ -1271,7 +1300,8 @@ impl Vfs {
             let id = file_id(&file).map(|i| i.0);
             *self.writers.borrow_mut().entry(id).or_insert(0) += 1;
             self.stats.borrow_mut().remove(real);
-            Rc::new(Writer(self.writers.clone(), id))
+            let tell = (under(real, MEDIA) && !real.contains(TEMP)).then(|| (self.watchers.clone(), real.to_string()));
+            Rc::new(Writer(self.writers.clone(), id, tell))
         });
         HostFile { file, writer, temp: None }
     }
@@ -1374,6 +1404,63 @@ impl Vfs {
         Ok(())
     }
 
+    /// Mount shared storage (`options`: "fd=<n>,..."): from now on `target`
+    /// names the directory behind it.
+    pub fn mount_fuse(&self, target: &str, options: &str) -> Result<(), i64> {
+        let target = normalize("/", target);
+        let fd = options.split(',').find_map(|o| o.strip_prefix("fd=")?.parse().ok()).ok_or(EINVAL)?;
+        let Node::Fuse(c) = &self.fd(fd)?.node else { return Err(EINVAL) };
+        let source = crate::fuse::backing(&target).ok_or(ENODEV)?;
+        self.umount_fuse(&target);
+        self.bind_mount(&source, &target)?;
+        c.borrow_mut().mounted()?;
+        self.fuse_mounts.borrow_mut().push((target, c.clone()));
+        Ok(())
+    }
+
+    /// `what` happened to `real`: tell who watches it.
+    fn tell(&self, real: &str, what: u32, cookie: u32) {
+        if under(real, MEDIA) && !real.contains(TEMP) {
+            crate::watch::tell(&self.watchers, real, what, cookie);
+        }
+    }
+
+    /// `inotify_add_watch`.
+    pub fn watch(&self, fd: i64, gpath: &str, mask: u32) -> Result<i64, i64> {
+        let Node::Watch(q) = &self.fd(fd)?.node else { return Err(EINVAL) };
+        let real = self.walk(gpath, true)?;
+        self.stat_path(&real)?;
+        Ok(q.borrow_mut().add(real, mask) as i64)
+    }
+
+    /// `inotify_rm_watch`.
+    pub fn unwatch(&self, fd: i64, watch: i32) -> Result<i64, i64> {
+        let Node::Watch(q) = &self.fd(fd)?.node else { return Err(EINVAL) };
+        let r = q.borrow_mut().remove(watch);
+        r.map(|_| 0)
+    }
+
+    /// Does `gpath` lead into shared storage (not by its hidden name)?
+    pub fn shared(&self, gpath: &str) -> bool {
+        !under(gpath, MEDIA) && !self.fuse_mounts.borrow().is_empty() && self.walk(gpath, true).is_ok_and(|r| under(&r, MEDIA))
+    }
+
+    /// Is `fd` a file or directory in shared storage?
+    pub fn in_media(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::File(_) | Node::Dir(..)) && under(&f.path, MEDIA))
+    }
+
+    /// umount2(2) of shared storage; false if there is none at `target`.
+    pub fn umount_fuse(&self, target: &str) -> bool {
+        let target = normalize("/", target);
+        let mut l = self.fuse_mounts.borrow_mut();
+        let Some(i) = l.iter().position(|m| m.0 == target) else { return false };
+        l.remove(i).1.borrow_mut().unmounted();
+        self.binds.borrow_mut().remove(&target);
+        self.forget_walks();
+        true
+    }
+
     /// umount2(2) of such a mount; false if there is none at `target`.
     pub fn umount_loop(&self, target: &str) -> bool {
         let target = normalize("/", target);
@@ -1416,7 +1503,7 @@ impl Vfs {
             if !matches!(f.node, Node::Dir(..)) {
                 return Err(ENOTDIR);
             }
-            f.path.clone()
+            f.shown()
         };
         Ok(normalize(&base, path))
     }
@@ -1440,6 +1527,17 @@ impl Vfs {
 
     pub fn open(&mut self, dirfd: i64, path: &str, flags: u64) -> Result<i64, i64> {
         let gpath = self.resolve(dirfd, path)?;
+        let fd = self.open_path(gpath.clone(), flags)?;
+        // Android checks that a file's real name (realpath) is one of an app's.
+        let f = self.fd_mut(fd)?;
+        if under(&f.path, MEDIA) && !under(&gpath, MEDIA) {
+            let at = ["/mnt/pass_through/0/emulated", "/mnt/user/0/emulated"];
+            f.via = Some(at.into_iter().find(|at| under(&gpath, at)).unwrap_or("/storage/emulated"));
+        }
+        Ok(fd)
+    }
+
+    fn open_path(&mut self, gpath: String, flags: u64) -> Result<i64, i64> {
         if flags & O_TMPFILE != 0 {
             return self.open_temp(&gpath, flags & !(O_TMPFILE | O_DIRECTORY));
         }
@@ -1448,23 +1546,23 @@ impl Vfs {
         // The path the file really has: symlinks resolved inside the guest.
         let gpath = self.walk(&gpath, !nofollow)?;
         if let Some(b) = crate::binder::open(&self.binder, &gpath) {
-            return self.install(Fd { node: Node::Binder(b), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Binder(b), path: gpath, flags, cloexec, via: None }, 0);
         }
         if let (crate::props::AREA_PATH, Some(p)) = (gpath.as_str(), &self.props) {
             // The property area, mapped read-only by every process.
             let node = Node::Shm(p.borrow().area(), Rc::new(Cell::new(0)));
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if gpath == "/dev/goldfish_sync" {
-            return self.install(Fd { node: Node::Sync(0), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Sync(0), path: gpath, flags, cloexec, via: None }, 0);
         }
         if gpath == "/dev/goldfish_address_space" {
             let node = Node::AddrSpace(crate::gpu::AddrSpace::new(self.gpu.borrow().shared.clone()));
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if let Some(kind) = crate::input::kind(&gpath) {
             crate::input::set_gain(self.read_file("/system/build.prop").ok().and_then(|b| crate::linux::sdk_level(&String::from_utf8_lossy(&b))));
-            return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec, via: None }, 0);
         }
         if gpath == "/dev/ptmx" || gpath == "/dev/pts/ptmx" {
             let (master, pty) = crate::ipc::Pty::new();
@@ -1478,42 +1576,46 @@ impl Vfs {
                 }
                 n
             };
-            return self.install(Fd { node: Node::Sock(master), path: format!("/dev/ptmx:{n}"), flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Sock(master), path: format!("/dev/ptmx:{n}"), flags, cloexec, via: None }, 0);
         }
         if let Some(n) = pts(&gpath) {
             let slave = self.ptys.borrow_mut().get_mut(n).filter(|p| !p.hung_up()).map(|p| p.slave());
-            return self.install(Fd { node: Node::Sock(slave.ok_or(ENOENT)?), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Sock(slave.ok_or(ENOENT)?), path: gpath, flags, cloexec, via: None }, 0);
         }
         if let Some(dev) = self.mapper_dev(&gpath) {
-            return self.install(Fd { node: Node::Mapper(dev), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Mapper(dev), path: gpath, flags, cloexec, via: None }, 0);
         }
         if let Some(dev) = crate::loopdev::device(&gpath) {
-            return self.install(Fd { node: Node::Loop(dev), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Loop(dev), path: gpath, flags, cloexec, via: None }, 0);
         }
         if gpath == crate::bt::PATH {
             let node = Node::Bt(crate::bt::Controller::new());
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
+        }
+        if gpath == crate::fuse::PATH {
+            let node = Node::Fuse(crate::fuse::Fuse::new());
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if gpath == "/dev/tun" {
             let node = Node::Tun(crate::netlink::Tun::new(self.net.clone()));
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if is_gpu_pipe(&gpath) {
             let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if let Some("cpu" | "io" | "memory") = gpath.strip_prefix("/proc/pressure/") {
             // What is written is a trigger, to be polled: it never fires.
             let node = Node::Txn(Rc::new(RefCell::new(PRESSURE.into())), |_| PRESSURE.into());
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
         if is_ashmem(&gpath) {
             // Android shared memory: a fresh region, sized by ioctl.
             let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
-            return self.install(Fd { node, path: "/dev/ashmem".into(), flags, cloexec }, 0);
+            return self.install(Fd { node, path: "/dev/ashmem".into(), flags, cloexec, via: None }, 0);
         }
         if let Some(dev) = device(&gpath) {
-            return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec, via: None }, 0);
         }
         if let Some(data) = self.overlaid(&gpath) {
             return match flags {
@@ -1537,7 +1639,7 @@ impl Vfs {
             // open a directory this way, so one call tells all there is
             // to know (only a directory needs the checks below).
             match File::open(&host).map_err(|e| io_errno(&e)) {
-                Ok(f) => return self.install(Fd { node: Node::File(self.opened(&gpath, f, false)), path: gpath, flags, cloexec }, 0),
+                Ok(f) => return self.install(Fd { node: Node::File(self.opened(&gpath, f, false)), path: gpath, flags, cloexec, via: None }, 0),
                 Err(ENOENT) => {
                     self.learn(&gpath, Err(ENOENT));
                     return Err(ENOENT);
@@ -1558,7 +1660,7 @@ impl Vfs {
                         return Err(ENOTDIR);
                     }
                     if let Some(o) = self.image(&gpath, &st)? {
-                        return self.install(Fd { node: Node::Image(o, Rc::new(Cell::new(0))), path: gpath, flags, cloexec }, 0);
+                        return self.install(Fd { node: Node::Image(o, Rc::new(Cell::new(0))), path: gpath, flags, cloexec, via: None }, 0);
                     }
                     false
                 }
@@ -1602,9 +1704,12 @@ impl Vfs {
                 o.truncate(true);
             }
             let f = o.open(&host).map_err(|e| io_errno(&e))?;
+            if flags & O_CREAT != 0 && !exists {
+                self.tell(&gpath, crate::watch::CREATE, 0);
+            }
             Node::File(self.opened(&gpath, f, acc != 0))
         };
-        self.install(Fd { node, path: gpath, flags, cloexec }, 0)
+        self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0)
     }
 
     /// `O_TMPFILE`: a file without a name in `dir`.
@@ -1659,6 +1764,8 @@ impl Vfs {
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Tun(t) => Node::Tun(t.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
+            Node::Fuse(c) => Node::Fuse(c.clone()),
+            Node::Watch(c) => Node::Watch(c.clone()),
             Node::Input(c) => Node::Input(c.clone()),
             Node::Loop(k) => Node::Loop(*k),
             Node::Mapper(k) => Node::Mapper(*k),
@@ -1671,7 +1778,7 @@ impl Vfs {
             Node::File(h) => Node::File(h.try_clone().map_err(|e| io_errno(&e))?),
             Node::Dir(e, p) => Node::Dir(e.clone(), *p),
         };
-        Ok(Fd { node, path: f.path.clone(), flags: f.flags, cloexec })
+        Ok(Fd { node, path: f.path.clone(), flags: f.flags, cloexec, via: f.via })
     }
 
     /// The descriptor table a `fork`ed child inherits.
@@ -1734,6 +1841,8 @@ impl Vfs {
             ptys: self.ptys.clone(),
             mapper: self.mapper.clone(),
             loop_mounts: self.loop_mounts.clone(),
+            fuse_mounts: self.fuse_mounts.clone(),
+            watchers: self.watchers.clone(),
             ro_stats: self.ro_stats.clone(),
             stats: self.stats.clone(),
             writers: self.writers.clone(),
@@ -1779,6 +1888,8 @@ impl Vfs {
             Node::Gpu(c) => Ready::Gpu(c.clone()),
             Node::Tun(_) => Ready::Unconnected, // (nothing to read, ever)
             Node::Bt(c) => Ready::Bt(c.clone()),
+            Node::Fuse(c) => Ready::Fuse(c.clone()),
+            Node::Watch(c) => Ready::Watch(c.clone()),
             Node::Input(c) => Ready::Input(c.clone()),
             Node::Loop(_) | Node::Mapper(_) => Ready::Always,
             Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
@@ -1820,8 +1931,8 @@ impl Vfs {
         let p = crate::ipc::Pipe::new(false);
         let cloexec = flags & O_CLOEXEC != 0;
         let nb = flags & O_NONBLOCK;
-        let r = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, false)), path: "pipe:".into(), flags: nb, cloexec }, 0)?;
-        let w = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, true)), path: "pipe:".into(), flags: 1 | nb, cloexec }, 0)?;
+        let r = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, false)), path: "pipe:".into(), flags: nb, cloexec, via: None }, 0)?;
+        let w = self.install(Fd { node: Node::Pipe(PipeEnd::new(&p, true)), path: "pipe:".into(), flags: 1 | nb, cloexec, via: None }, 0)?;
         Ok((r, w))
     }
 
@@ -1894,6 +2005,8 @@ impl Vfs {
             Node::Tun(t) if t.name().is_none() => Err(77), // EBADFD
             Node::Tun(_) => Err(if nb { EAGAIN } else { EBLOCK }),
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
+            Node::Fuse(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
+            Node::Watch(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
             Node::Input(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
@@ -1999,6 +2112,8 @@ impl Vfs {
             Node::Tun(t) if t.name().is_none() => Err(77), // EBADFD
             Node::Tun(_) => Ok(WriteTo::Done(data.len() as i64)),
             Node::Bt(c) => Ok(WriteTo::Done(c.borrow_mut().write(data) as i64)),
+            Node::Fuse(c) => done(c.borrow_mut().write(data)),
+            Node::Watch(_) => Err(EBADF),
             Node::Input(_) => Ok(WriteTo::Done(data.len() as i64)), // (LEDs: there are none)
             Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
@@ -2088,7 +2203,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || real == "/dev/tun" || crate::input::kind(&real).is_some() {
+        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || real == crate::fuse::PATH || real == "/dev/tun" || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if real == "/dev/ptmx" || pts(&real).is_some_and(|n| self.ptys.borrow().get(n).is_some_and(|p| !p.hung_up())) {
@@ -2388,6 +2503,7 @@ impl Vfs {
             }
         }
         self.changed(&real, false);
+        self.tell(&real, crate::watch::CREATE | crate::watch::ISDIR, 0);
         Ok(())
     }
 
@@ -2422,7 +2538,7 @@ impl Vfs {
     /// Open a cgroup's `cgroup.procs`/`tasks` for writing by process `pid`.
     pub fn open_cgroup_procs(&mut self, gpath: &str, root: &'static str, dir: &str, pid: u64, flags: u64) -> Result<i64, i64> {
         let node = Node::CgroupProcs(root, dir.to_string(), pid);
-        self.install(Fd { node, path: gpath.into(), flags: 1, cloexec: flags & O_CLOEXEC != 0 }, 0) // O_WRONLY
+        self.install(Fd { node, path: gpath.into(), flags: 1, cloexec: flags & O_CLOEXEC != 0, via: None }, 0) // O_WRONLY
     }
 
     pub fn unlink(&self, gpath: &str, dir: bool) -> Result<(), i64> {
@@ -2463,7 +2579,9 @@ impl Vfs {
             }
             fs::remove_file(h)
         }
-        .map_err(|e| io_errno(&e))
+        .map_err(|e| io_errno(&e))?;
+        self.tell(&real, crate::watch::DELETE | if is_dir { crate::watch::ISDIR } else { 0 }, 0);
+        Ok(())
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), i64> {
@@ -2473,6 +2591,9 @@ impl Vfs {
         fs::rename(&a, &b).map_err(|e| io_errno(&e))?;
         self.changed(&from, is_dir);
         self.changed(&to, is_dir);
+        let (kind, cookie) = (if is_dir { crate::watch::ISDIR } else { 0 }, crate::watch::cookie());
+        self.tell(&from, crate::watch::MOVED_FROM | kind, cookie);
+        self.tell(&to, crate::watch::MOVED_TO | kind, cookie);
         // A pinned BPF object moves with its name.
         let mut pins = self.bpf_pins.borrow_mut();
         if let Some(o) = pins.remove(&from) {
@@ -2556,7 +2677,7 @@ impl Vfs {
 
     fn install_node(&mut self, node: Node, name: &str, flags: u64) -> Result<i64, i64> {
         let cloexec = flags & O_CLOEXEC != 0;
-        self.install(Fd { node, path: name.into(), flags: O_RDWR | (flags & O_NONBLOCK), cloexec }, 0)
+        self.install(Fd { node, path: name.into(), flags: O_RDWR | (flags & O_NONBLOCK), cloexec, via: None }, 0)
     }
 
     pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
@@ -2578,18 +2699,16 @@ impl Vfs {
         }
     }
 
-    /// `inotify_init1`: a descriptor that reports no events (nothing
-    /// generates them yet): reads block, or fail with EAGAIN when
-    /// non-blocking, and polling never finds it ready. Input's EventHub
-    /// watches /dev/input with one.
+    /// `inotify_init1` (see [`crate::watch`]).
     pub fn inotify(&mut self, flags: u64) -> Result<i64, i64> {
-        self.install_node(Node::Event(EventFd::new(0, false)), "anon_inode:inotify", flags)
+        let q = crate::watch::open(&self.watchers);
+        self.install_node(Node::Watch(q), "anon_inode:inotify", flags)
     }
 
     /// Open a transaction file (see [`Node::Txn`]).
     pub fn open_txn(&mut self, gpath: &str, answer: fn(&[u8]) -> Vec<u8>, flags: u64) -> Result<i64, i64> {
         let node = Node::Txn(Rc::new(RefCell::new(Vec::new())), answer);
-        self.install(Fd { node, path: gpath.into(), flags: O_RDWR, cloexec: flags & O_CLOEXEC != 0 }, 0)
+        self.install(Fd { node, path: gpath.into(), flags: O_RDWR, cloexec: flags & O_CLOEXEC != 0, via: None }, 0)
     }
 
     /// `signalfd4`: a new one (`fd` -1), or a new mask for an existing one.
@@ -2828,7 +2947,7 @@ impl Vfs {
         let mut v = vec![(ino(gpath), 4u8, ".".to_string()), (ino(&parent), 4, "..".to_string())];
         v.extend(names.into_iter().map(|(n, t)| (ino(&normalize(gpath, &n)), t, n)));
         let node = Node::Dir(Some(v), 0);
-        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0 }, 0)
+        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0, via: None }, 0)
     }
 
     /// The open file descriptor numbers, in order.
@@ -2851,14 +2970,14 @@ impl Vfs {
         s.borrow_mut().write_at(0, data);
         s.borrow_mut().seals = F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
         let node = Node::Shm(s, Rc::new(Cell::new(0)));
-        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0 }, 0)
+        self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0, via: None }, 0)
     }
 
     /// Open a kept, writable generated file (a process's `oom_score_adj`):
     /// every open shares `s`, each with its own offset.
     pub fn open_shared(&mut self, gpath: &str, s: ShmRef, flags: u64) -> Result<i64, i64> {
         let node = Node::Shm(s, Rc::new(Cell::new(0)));
-        self.install(Fd { node, path: gpath.into(), flags: flags & O_ACCMODE, cloexec: flags & O_CLOEXEC != 0 }, 0)
+        self.install(Fd { node, path: gpath.into(), flags: flags & O_ACCMODE, cloexec: flags & O_CLOEXEC != 0, via: None }, 0)
     }
 
     pub fn memfd(&mut self, name: &str, flags: u64) -> Result<i64, i64> {
@@ -2872,7 +2991,7 @@ impl Vfs {
             s.borrow_mut().seals = F_SEAL_SEAL;
         }
         let node = Node::Shm(s, Rc::new(Cell::new(0)));
-        self.install(Fd { node, path: format!("/memfd:{name} (deleted)"), flags: O_RDWR, cloexec: flags & MFD_CLOEXEC != 0 }, 0)
+        self.install(Fd { node, path: format!("/memfd:{name} (deleted)"), flags: O_RDWR, cloexec: flags & MFD_CLOEXEC != 0, via: None }, 0)
     }
 
     pub fn net(&self) -> std::cell::RefMut<'_, crate::netlink::Net> {
@@ -3362,6 +3481,41 @@ mod tests {
 
     /// Owners and modes are there in the next run, also when this one is
     /// killed (its table never written out whole).
+    #[test]
+    fn shared_storage_keeps_its_name() {
+        let d = TempDir::new("fuse").unwrap();
+        for p in ["data/media/0/Pictures", "mnt/user/0/emulated", "storage"] {
+            fs::create_dir_all(d.0.join(p)).unwrap();
+        }
+        let mut v = Vfs::new(Some(d.0.clone()));
+        let c = v.open(AT_FDCWD, crate::fuse::PATH, 2).unwrap();
+        assert_eq!(v.mount_fuse("/mnt/appfuse/1_2", &format!("fd={c}")), Err(ENODEV));
+        v.mount_fuse("/mnt/user/0/emulated", &format!("fd={c},rootmode=40000")).unwrap();
+        v.bind_mount("/mnt/user/0", "/storage").unwrap();
+        let f = v.open(AT_FDCWD, "/storage/emulated/0/Pictures/a", 1 | O_CREAT).unwrap();
+        assert_eq!(v.fd(f).unwrap().shown(), "/storage/emulated/0/Pictures/a");
+        assert!(d.0.join("data/media/0/Pictures/a").exists());
+        assert_eq!(["/storage/emulated/0/Pictures", "/data/media/0/Pictures", "/storage"].map(|p| v.shared(p)), [true, false, false]);
+        // By a directory's descriptor, and by the hidden name.
+        let dir = v.open(AT_FDCWD, "/storage/emulated/0", O_DIRECTORY).unwrap();
+        let g = v.open(dir, "Pictures/a", 0).unwrap();
+        // Who watches the folder hears of changes in it, by either name.
+        let w = v.inotify(O_NONBLOCK).unwrap();
+        assert_eq!(v.watch(w, "/storage/emulated/0/Pictures", 0xfff), Ok(1));
+        v.close(f).unwrap();
+        v.mkdir("/data/media/0/Pictures/d").unwrap();
+        v.unlink("/storage/emulated/0/Pictures/d", true).unwrap();
+        let mut b = [0; 200];
+        assert_eq!(v.read(w, &mut b), Ok(96));
+        assert_eq!((b[4], b[37], b[69], v.read(w, &mut b)), (8, 1, 2, Err(EAGAIN)));
+        assert_eq!(v.fd(g).unwrap().shown(), "/storage/emulated/0/Pictures/a");
+        let h = v.open(AT_FDCWD, "/data/media/0/Pictures/a", 0).unwrap();
+        assert_eq!(v.fd(h).unwrap().shown(), "/data/media/0/Pictures/a");
+        assert!(v.umount_fuse("/mnt/user/0/emulated"));
+        assert_eq!(v.stat_path("/storage/emulated/0/Pictures/a").err(), Some(ENOENT));
+        assert_eq!(v.read(c, &mut [0; 100]), Err(ENODEV));
+    }
+
     #[test]
     fn owners_are_kept() {
         let dir = TempDir::new("meta").unwrap();

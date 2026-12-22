@@ -270,6 +270,8 @@ pub enum Ready {
     Gpu(crate::gpu::ConnRef),
     /// The virtual Bluetooth controller: readable when it has answered.
     Bt(crate::bt::Ref),
+    Fuse(crate::fuse::Ref),
+    Watch(crate::watch::Ref),
     /// An open input device.
     Input(crate::input::Ref),
 }
@@ -308,6 +310,8 @@ impl Ready {
             Ready::Unconnected => POLLOUT,
             Ready::Gpu(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Bt(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
+            Ready::Fuse(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
+            Ready::Watch(c) => if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Input(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Listen(l) => {
                 if l.borrow().backlog.is_empty() {
@@ -362,6 +366,8 @@ impl Ready {
             Ready::Binder(c, ..) => c.gen(),
             Ready::Gpu(c) => c.borrow().replied(),
             Ready::Bt(c) => c.borrow().gen,
+            Ready::Fuse(c) => c.borrow().gen,
+            Ready::Watch(c) => c.borrow().gen,
             Ready::Input(c) => c.borrow().gen,
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
         }
@@ -386,6 +392,8 @@ impl Ready {
             (Ready::Epoll(a), Ready::Epoll(b)) => Rc::ptr_eq(a, b),
             (Ready::Gpu(a), Ready::Gpu(b)) => Rc::ptr_eq(a, b),
             (Ready::Bt(a), Ready::Bt(b)) => Rc::ptr_eq(a, b),
+            (Ready::Fuse(a), Ready::Fuse(b)) => Rc::ptr_eq(a, b),
+            (Ready::Watch(a), Ready::Watch(b)) => Rc::ptr_eq(a, b),
             (Ready::Input(a), Ready::Input(b)) => Rc::ptr_eq(a, b),
             (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
             (Ready::Always, Ready::Always) | (Ready::Unconnected, Ready::Unconnected) => true,
@@ -408,6 +416,8 @@ impl Ready {
             Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
             Ready::Gpu(_) => "gpu".into(),
             Ready::Bt(_) => "bluetooth".into(),
+            Ready::Fuse(_) => "fuse".into(),
+            Ready::Watch(_) => "inotify".into(),
             Ready::Input(_) => "input".into(),
         }
     }
@@ -438,6 +448,8 @@ impl Ready {
             Ready::Binder(_, p, _) => out.keys.push(crate::binder::key(*p)),
             Ready::Gpu(_) => out.always = true,
             Ready::Bt(c) => out.keys.push(c.as_ptr() as usize),
+            Ready::Fuse(c) => out.keys.push(c.as_ptr() as usize),
+            Ready::Watch(c) => out.keys.push(c.as_ptr() as usize),
             Ready::Input(c) => out.keys.push(c.as_ptr() as usize),
             Ready::Epoll(e) => {
                 out.keys.push(e.as_ptr() as usize);

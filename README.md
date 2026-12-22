@@ -16,7 +16,8 @@ A high-performance Android emulator written from scratch in Rust.
 | Works | Not yet |
 |---|---|
 | Android 17 and 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
-| HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | Shared storage (Files and Gallery are empty) |
+| HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | |
+| Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
 | Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
 | Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
@@ -199,7 +200,10 @@ own, so an app that looks closely can tell.
 ### Known problems
 
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
-- Files and Gallery find no storage: there is no shared storage yet.
+- Shared storage is the folder `data/media/0` in the guest's root. Any app that
+  uses a file's path can reach every file there (Android's per-app rules only
+  hold for apps that go through its media library), and a file saved by path is
+  in Gallery only after Android's next scan.
 - On Android 17 a window brought back from the taskbar may come back in the
   middle of the screen, and desktop icons are hidden while a window is open.
 - The desktop's "Phone mode" and "Power" don't do anything yet.

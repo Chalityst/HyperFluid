@@ -83,6 +83,7 @@ mod nr {
     pub const PIVOT_ROOT: u64 = 41;
     pub const REBOOT: u64 = 142;
     pub const SIGNALFD4: u64 = 74;
+    pub const SPLICE: u64 = 76;
     pub const BPF: u64 = 280;
     pub const FLOCK: u64 = 32;
     pub const GETRUSAGE: u64 = 165;
@@ -509,8 +510,6 @@ pub struct Process {
     /// Instructions the current thread has run in its slice, syscalls
     /// included: a thread that keeps making syscalls is still preempted.
     slice_used: u64,
-    /// The last inotify watch descriptor handed out.
-    next_watch: u64,
     /// `HF_STRACE=<text>`: trace the system calls of programs whose path
     /// contains it.
     trace_exe: Option<String>,
@@ -811,7 +810,6 @@ impl Process {
             mmap_floor: brk_start + BRK_MAX,
             mmap_holes: BTreeMap::new(),
             cred: Cred::default(),
-            next_watch: 0,
             trace_exe: std::env::var("HF_STRACE").ok().filter(|s| !s.is_empty()),
             vsock_tries: Default::default(),
             tmpfs_over: Default::default(),
@@ -884,6 +882,8 @@ impl Process {
                 Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
                 Ready::Gpu(_) => "gpu".into(),
                 Ready::Bt(_) => "bluetooth".into(),
+                Ready::Fuse(_) => "fuse".into(),
+                Ready::Watch(_) => "inotify".into(),
                 Ready::Input(_) => "input".into(),
             };
             format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
@@ -2323,6 +2323,12 @@ impl Process {
                 })();
                 self.io_result(fd, res.unwrap_or_else(|e| -e), 0, false)
             }
+            // libfuse takes requests through a pipe if it can: there are
+            // none after the greeting, so this waits for the unmount.
+            nr::SPLICE if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Fuse(_))) => {
+                let res = self.vfs.read(fd, &mut []).map_or_else(|e| -e, |n| n as i64);
+                self.io_result(fd, res, 0, false)
+            }
             // One message, spread over the buffers.
             nr::READV if self.vfs.netlink_of(fd).is_some() => match self.iovecs(a[1], a[2]) {
                 Ok(iov) => match self.recv(fd, iov.iter().map(|v| v.1).sum(), 0) {
@@ -2487,6 +2493,12 @@ impl Process {
                 // TCSBRK, TCXONC and TCFLSH. It is always raw.
                 0x5401 if self.is_bt(fd) => self.write_bytes(a[2], &[0; 36]).map(|_| 0),
                 0x5402..=0x5404 | 0x5409..=0x540b if self.is_bt(fd) => Ok(0),
+                // Shared storage: vold gives each app's directory a quota
+                // project and flags. There are no quotas, so they are
+                // accepted and not kept. FS_IOC_FSGETXATTR, GETFLAGS:
+                0x801c_581f if self.vfs.in_media(fd) => self.write_bytes(a[2], &[0; 28]).map(|_| 0),
+                0x8008_6601 if self.vfs.in_media(fd) => self.write_bytes(a[2], &[0; 4]).map(|_| 0),
+                0x401c_5820 | 0x4008_6602 if self.vfs.in_media(fd) => Ok(0),
                 _ => self.vfs.fd(fd).and(Err(ENOTTY)),
             }),
             nr::MEMFD_CREATE => r(self.read_cstr(a[0]).and_then(|name| self.vfs.memfd(&name, a[1]))),
@@ -2521,7 +2533,10 @@ impl Process {
                 // with AT_EACCESS), as Linux checks them.
                 let eaccess = n == nr::FACCESSAT2 && a[3] & 0x200 != 0;
                 let (uid, gid) = if eaccess { (self.cred.uid[1], self.cred.gid[1]) } else { (self.cred.uid[0], self.cred.gid[0]) };
-                let bits = if uid == 0 {
+                let bits = if self.vfs.shared(&g) {
+                    // Shared storage: files are everyone's, none is a program.
+                    if st.is_dir() { 7 } else { 6 }
+                } else if uid == 0 {
                     // Root reads and writes anything; executes what anyone can.
                     if st.is_dir() || st.mode & 0o111 != 0 { 7 } else { 6 }
                 } else if st.uid == uid {
@@ -2853,15 +2868,10 @@ impl Process {
             nr::FDATASYNC | nr::SYNCFS => r(self.vfs.fd(fd).map(|_| 0)),
             nr::INOTIFY_INIT1 => r(self.vfs.inotify(a[0])),
             nr::INOTIFY_ADD_WATCH => r((|| {
-                // A watch on an existing path: numbered, never reports.
-                self.vfs.fd(fd)?;
-                let path = self.read_cstr(a[1])?;
-                let g = self.vfs.resolve(AT_FDCWD, &path)?;
-                self.vfs.stat_path(&g)?;
-                self.next_watch += 1;
-                Ok(self.next_watch as i64)
+                let g = self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[1])?)?;
+                self.vfs.watch(fd, &g, a[2] as u32)
             })()),
-            nr::INOTIFY_RM_WATCH => r(self.vfs.fd(fd).map(|_| 0)),
+            nr::INOTIFY_RM_WATCH => r(self.vfs.unwatch(fd, a[1] as i32)),
             nr::SYNC_FILE_RANGE => r(self.vfs.fd(fd).map(|_| 0)),
             nr::CAPGET => r((|| {
                 // Version 3 header; root's capabilities: everything.
@@ -2941,7 +2951,11 @@ impl Process {
                     // Bind mounts of app data (vold's /data/data onto
                     // /data/user/0, init's /data_mirror) join two paths.
                     if let (Ok(src), Ok(target)) = (self.read_cstr(a[0]), self.read_cstr(a[1])) {
-                        if target.starts_with("/data") {
+                        // Shared storage: /storage is a user's volumes. (Each
+                        // app gets its own variant of it on a device; there is
+                        // one view here, and only users' have all in them.)
+                        let storage = if target == "/storage" { src.starts_with("/mnt/user/") } else { target.starts_with("/mnt/") && src.starts_with("/data/media") };
+                        if target.starts_with("/data") || storage {
                             let _ = self.vfs.bind_mount(&src, &target);
                         }
                         // apexd: /apex/<name>@<version> also at /apex/<name>,
@@ -2958,6 +2972,12 @@ impl Process {
                         return r(self.vfs.mount_loop(&src, &target, &fs).map(|_| 0));
                     }
                 }
+                if a[3] & MS_BIND == 0 && self.read_cstr(a[2]).is_ok_and(|t| t == "fuse") {
+                    return r((|| {
+                        let (target, options) = (self.read_cstr(a[1])?, self.read_cstr(a[4])?);
+                        self.vfs.mount_fuse(&target, &options).map(|_| 0)
+                    })());
+                }
                 if let Ok(target) = self.read_cstr(a[1]) {
                     self.vfs.cgroup_mounted(&target);
                     if self.read_cstr(a[2]).is_ok_and(|t| t == "binder") {
@@ -2972,6 +2992,7 @@ impl Process {
             nr::UMOUNT2 => {
                 if let Ok(target) = self.read_cstr(a[0]) {
                     self.vfs.umount_loop(&target);
+                    self.vfs.umount_fuse(&target);
                 }
                 Flow::Ret(0)
             }
@@ -4176,7 +4197,9 @@ impl Process {
             let fixed = MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n"));
             let loops = self.vfs.loop_mounts.borrow();
             let loops = loops.iter().map(|(dev, at, fs)| format!("{dev} {at} {fs} ro,dirsync,seclabel,nodev,noatime 0 0\n"));
-            return Some(fixed.chain(loops).collect::<String>().into_bytes());
+            let fuse = self.vfs.fuse_mounts.borrow();
+            let fuse = fuse.iter().map(|(at, _)| format!("/dev/fuse {at} fuse rw,nosuid,nodev,noexec,noatime,user_id=0,group_id=0,allow_other 0 0\n"));
+            return Some(fixed.chain(loops).chain(fuse).collect::<String>().into_bytes());
         }
         if let Some(t) = self.proc_task_path(g) {
             return self.proc_file(&t);
@@ -4236,6 +4259,7 @@ impl Process {
                     .iter()
                     .map(|&(dev, at, fs, opt)| (dev.to_string(), at.to_string(), fs.to_string(), opt))
                     .chain(self.vfs.loop_mounts.borrow().iter().map(|(dev, at, fs)| (dev.clone(), at.clone(), fs.clone(), "ro,nodev,noatime")))
+                    .chain(self.vfs.fuse_mounts.borrow().iter().map(|(at, _)| ("/dev/fuse".into(), at.clone(), "fuse".into(), "rw,nosuid,nodev,noexec,noatime")))
                     .enumerate()
                     .map(|(i, (dev, at, fs, opt))| format!("{} {} 0:{} / {at} {opt} - {fs} {dev} {opt}\n", 20 + i, if i == 0 { 1 } else { 20 }, i + 1))
                     .collect::<String>()
@@ -4315,7 +4339,7 @@ impl Process {
             crate::vfs::Node::Timer(_) => "anon_inode:[timerfd]".into(),
             crate::vfs::Node::Signal(_) => "anon_inode:[signalfd]".into(),
             crate::vfs::Node::Epoll(_) => "anon_inode:[eventpoll]".into(),
-            _ => f.path.clone(),
+            _ => f.shown(),
         }))
     }
 

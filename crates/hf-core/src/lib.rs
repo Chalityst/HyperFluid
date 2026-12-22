@@ -22,6 +22,7 @@ pub mod device;
 pub mod elf;
 pub mod ext4;
 pub mod frames;
+pub mod fuse;
 pub mod gpt;
 pub mod hv;
 pub mod x86abi;
@@ -49,6 +50,7 @@ pub mod simd;
 pub mod vdso;
 pub mod vfs;
 pub mod waits;
+pub mod watch;
 pub mod whp;
 
 pub use machine::{Cpu, Exit, Fault, Machine};
