@@ -1,7 +1,6 @@
 package com.hyperfluid.shell;
 
 import android.app.Activity;
-import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -228,14 +227,11 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
     @Override
     public void surfaceMenu(float x, float y) {
         Menu m = new Menu(a, t, "Home screen").add(R.drawable.ic_grid, "All apps", this::openDrawer)
-            .add(t.dark ? R.drawable.ic_sun : R.drawable.ic_moon, t.dark ? "Use light theme" : "Use dark theme", this::switchTheme)
+            // (Only an app signed with Android's key may switch the theme itself.)
+            .add(R.drawable.ic_moon, "Display and theme", () -> a.startActivity(new Intent(Settings.ACTION_DISPLAY_SETTINGS)))
             .add(R.drawable.ic_sliders, "Settings", () -> a.startActivity(new Intent(Settings.ACTION_SETTINGS)))
             .add(R.drawable.ic_desktop, "Desktop mode", this::explainDesktop);
         show(m, new Rect((int) x, (int) y, (int) x, (int) y));
-    }
-
-    private void switchTheme() {
-        a.getSystemService(UiModeManager.class).setNightMode(t.dark ? UiModeManager.MODE_NIGHT_NO : UiModeManager.MODE_NIGHT_YES);
     }
 
     /** Android's own, until HyperFluid has one. */

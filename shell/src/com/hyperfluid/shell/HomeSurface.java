@@ -72,6 +72,7 @@ final class HomeSurface extends ViewGroup {
         search.setCompoundDrawablePadding(t.dp(12));
         search.setPadding(t.dp(18), 0, t.dp(18), 0);
         search.setBackground(new RippleDrawable(ColorStateList.valueOf(t.tint), round(t.dark ? 0xd9222226 : 0xe6ffffff, 26), null));
+        search.setDefaultFocusHighlightEnabled(false);
         search.setOnClickListener(v -> host.openSearch());
         addView(search);
         dot = new View(c);
@@ -114,6 +115,9 @@ final class HomeSurface extends ViewGroup {
     void setGlanceClicks(OnClickListener onDate, OnClickListener onTime) {
         date.setOnClickListener(onDate);
         time.setOnClickListener(onTime);
+        // (Shortcuts for the finger; the keys go to the search and the apps.)
+        date.setFocusable(false);
+        time.setFocusable(false);
     }
 
     void setBars(Insets i) {
