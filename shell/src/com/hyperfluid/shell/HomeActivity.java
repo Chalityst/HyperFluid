@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
+import android.view.KeyEvent;
 
 /** Android's home screen: the phone's or the desktop's. */
 public class HomeActivity extends Activity {
@@ -18,6 +19,12 @@ public class HomeActivity extends Activity {
         boolean onBack();
 
         void onDestroy();
+
+        /** Something covers the whole screen now. */
+        default void onStop() {}
+
+        /** A key, before anything else gets it. True if used. */
+        default boolean onKey(KeyEvent e) { return false; }
     }
 
     private Screen screen;
@@ -49,6 +56,17 @@ public class HomeActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         screen.onBack(); // (home is where back ends)
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        return screen.onKey(e) || super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    protected void onStop() {
+        screen.onStop();
+        super.onStop();
     }
 
     @Override

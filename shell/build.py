@@ -33,7 +33,8 @@ for d in ("classes", "gen", "dex"):
 run(find("aapt2.exe" if os.name == "nt" else "aapt2"), "compile", "--dir", here / "res", "-o", out / "res.zip")
 run(find("aapt2.exe" if os.name == "nt" else "aapt2"), "link", "-I", jar, "--manifest", here / "AndroidManifest.xml", "--java", out / "gen", "-o", out / "base.apk", out / "res.zip", "--auto-add-overlay")
 sources = [*(here / "src").rglob("*.java"), *(out / "gen").rglob("*.java")]
-run("javac", "-encoding", "utf-8", "-source", "17", "-target", "17", "-XDstringConcat=inline", "-Xlint:-options", "-proc:none", "-classpath", jar, "-d", out / "classes", *sources)
+# (-parameters: new javacs name parameters halfway without it, which d8 34 crashes on.)
+run("javac", "-encoding", "utf-8", "-source", "17", "-target", "17", "-XDstringConcat=inline", "-Xlint:-options", "-proc:none", "-parameters", "-classpath", jar, "-d", out / "classes", *sources)
 run("java", "-cp", d8, "com.android.tools.r8.D8", "--release", "--min-api", "34", "--lib", jar, "--output", out / "dex", *(out / "classes").rglob("*.class"))
 with zipfile.ZipFile(out / "base.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write(out / "dex" / "classes.dex", "classes.dex")
