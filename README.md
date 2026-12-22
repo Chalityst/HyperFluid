@@ -172,8 +172,6 @@ own, so an app that looks closely can tell.
 
 ### Known problems
 
-- Android warns of "an internal problem with your device" after each boot: it
-  misses the kernel's configuration (`/proc/config.gz`). Click OK.
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
 - Gallery finds no storage: there is no shared storage yet.
 - `devicelockcontroller` crashes twice per boot (it expects a service this

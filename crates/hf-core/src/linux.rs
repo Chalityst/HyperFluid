@@ -3826,6 +3826,10 @@ impl Process {
             }
             return Some(s.into_bytes());
         }
+        if g == "/proc/config.gz" {
+            let matrix = self.vfs.read_file(crate::kconfig::MATRIX).ok()?;
+            return Some(crate::kconfig::gzip(crate::kconfig::config(&String::from_utf8_lossy(&matrix), crate::vfs::KERNEL).as_bytes()));
+        }
         if g == "/proc/mounts" {
             return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
         }
