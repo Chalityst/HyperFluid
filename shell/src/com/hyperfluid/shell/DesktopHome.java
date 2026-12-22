@@ -1,9 +1,12 @@
 package com.hyperfluid.shell;
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -16,8 +19,7 @@ import java.util.List;
 
 /** The desktop's home screen: wallpaper, icons, and the taskbar over the windows. */
 final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
-    /** (The one on screen, for the Meta key.) */
-    static DesktopHome shown;
+    private static final String ALL_APPS = "com.hyperfluid.shell.ALL_APPS";
     private static final String FILES = "com.android.documentsui", BROWSER = "org.chromium.webview_shell", GALLERY = "com.android.gallery3d", SETTINGS = "com.android.settings";
 
     private final Activity activity;
@@ -28,13 +30,20 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
     private FrameLayout root;
     private Icon selected;
     private boolean startOpen;
+    private final BroadcastReceiver meta = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            toggleStart();
+        }
+    };
 
     DesktopHome(Activity a) {
         activity = a;
         saved = a.getSharedPreferences("desktop", 0);
-        shown = this;
         Apps.get(a).listen(this);
         build();
+        a.registerReceiver(meta, new IntentFilter(ALL_APPS), Context.RECEIVER_NOT_EXPORTED);
+        Sys.allApps(a, PendingIntent.getBroadcast(a, 0, new Intent(ALL_APPS).setPackage(a.getPackageName()).addFlags(Intent.FLAG_RECEIVER_FOREGROUND), PendingIntent.FLAG_IMMUTABLE));
     }
 
     private void build() {
@@ -55,6 +64,7 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
         root.setClickable(true);
         root.setLongClickable(true);
         root.setBackground(new Wallpaper(activity, Wallpaper.DESKTOP));
+        activity.getWindow().setDecorFitsSystemWindows(false);
         activity.setContentView(root);
         icons();
         windows = new WindowList(activity, () -> bar.refresh());
@@ -122,7 +132,7 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
     }
 
     private final class Icon extends Tile {
-        private long last;
+        private long last, up;
 
         Icon(Apps.App a) {
             super(activity, DesktopHome.this.theme, true);
@@ -132,7 +142,7 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
             selected = 0x40ffffff;
             radius = theme.dp(18);
             click(() -> {
-                long now = SystemClock.uptimeMillis();
+                long now = up; // (of the press itself: a busy app gets it late)
                 boolean twice = now - last < ViewConfiguration.getDoubleTapTimeout() + 200;
                 last = twice ? 0 : now;
                 select(this);
@@ -142,6 +152,12 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
                 select(this);
                 appMenu(a, x, y);
             };
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) up = e.getEventTime();
+            return super.onTouchEvent(e);
         }
     }
 
@@ -263,7 +279,8 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
 
     @Override
     public void onDestroy() {
-        if (shown == this) shown = null;
+        Sys.allApps(activity, null);
+        activity.unregisterReceiver(meta);
         Apps.get(activity).unlisten(this);
         takeDown();
     }

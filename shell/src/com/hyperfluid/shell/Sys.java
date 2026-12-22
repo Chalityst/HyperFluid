@@ -1,8 +1,11 @@
 package com.hyperfluid.shell;
 
+import android.accessibilityservice.AccessibilityService;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.ActivityTaskManager;
+import android.app.PendingIntent;
+import android.app.RemoteAction;
 import android.app.TaskInfo;
 import android.app.TaskStackListener;
 import android.app.UiModeManager;
@@ -11,11 +14,13 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Rect;
+import android.graphics.drawable.Icon;
 import android.os.Binder;
 import android.util.Log;
 import android.view.InsetsFrameProvider;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
 import android.window.WindowContainerToken;
 import android.window.WindowContainerTransaction;
 import android.window.WindowOrganizer;
@@ -29,14 +34,14 @@ import java.util.List;
 final class Sys {
     private static final String TAG = "HyperFluid";
     private static final int FULLSCREEN = 1, FREEFORM = 5; // WindowConfiguration
-    private static final int TO_FRONT = 3, TO_BACK = 4, CHANGE = 6; // WindowManager.TRANSIT_*
 
     /** One task: an app's window, or home. */
     static final class Task {
         int id;
         ComponentName component;
         Rect bounds;
-        boolean maximized, visible, focused, home;
+        /** (maximized: by us, or by Android, in which case it is fullScreen too.) */
+        boolean maximized, fullScreen, visible, focused, home;
         private WindowContainerToken token;
     }
 
@@ -58,12 +63,17 @@ final class Sys {
                 if (t.component == null) continue;
                 Object window = Configuration.class.getField("windowConfiguration").get(TaskInfo.class.getField("configuration").get(i));
                 t.bounds = new Rect((Rect) window.getClass().getMethod("getBounds").invoke(window));
-                t.maximized = (int) window.getClass().getMethod("getWindowingMode").invoke(window) == FULLSCREEN;
+                t.maximized = t.fullScreen = (int) window.getClass().getMethod("getWindowingMode").invoke(window) == FULLSCREEN;
                 t.visible = TaskInfo.class.getField("isVisible").getBoolean(i);
-                t.focused = TaskInfo.class.getField("isFocused").getBoolean(i);
                 t.home = t.component.getPackageName().equals(c.getPackageName());
                 t.token = (WindowContainerToken) TaskInfo.class.getField("token").get(i);
                 all.add(t);
+            }
+            // (The front window has the focus: a click on home leaves it there.)
+            for (Task t : all) {
+                if (!t.visible || t.home) continue;
+                t.focused = true;
+                break;
             }
         } catch (ReflectiveOperationException | SecurityException e) {
             Log.w(TAG, "no window list", e);
@@ -105,25 +115,26 @@ final class Sys {
 
     /** Behind home. */
     static boolean minimize(List<Task> tasks) {
-        return apply(TO_BACK, w -> {
+        return apply(w -> {
             for (Task t : tasks) w.reorder(t.token, false);
         });
     }
 
     /** To the front, the last of them foremost. */
     static boolean restore(List<Task> tasks) {
-        return apply(TO_FRONT, w -> {
+        return apply(w -> {
             for (Task t : tasks) w.reorder(t.token, true);
         });
     }
 
-    static boolean maximize(Task t) {
-        return apply(CHANGE, w -> w.setWindowingMode(t.token, FULLSCREEN).setBounds(t.token, null).reorder(t.token, true));
+    /** To these bounds, and to the front. */
+    static boolean place(Task t, Rect r) {
+        return apply(w -> w.setBounds(t.token, r).reorder(t.token, true));
     }
 
-    /** As a window with these bounds. */
-    static boolean place(Task t, Rect r) {
-        return apply(CHANGE, w -> w.setWindowingMode(t.token, FREEFORM).setBounds(t.token, r).reorder(t.token, true));
+    /** Turns a full-screen task into a window; only right while it is out of sight, for want of a transition. */
+    static boolean window(Task t, Rect r) {
+        return apply(w -> w.setWindowingMode(t.token, FREEFORM).setBounds(t.token, r));
     }
 
     static boolean close(Task t) {
@@ -139,11 +150,12 @@ final class Sys {
         void to(WindowContainerTransaction w);
     }
 
-    private static boolean apply(int kind, Edit e) {
+    private static boolean apply(Edit e) {
         try {
             WindowContainerTransaction w = new WindowContainerTransaction();
             e.to(w);
-            new WindowOrganizer().startNewTransition(kind, w);
+            // (At once, without an animation: startNewTransition is for SystemUI alone, which crashes on others' transitions.)
+            new WindowOrganizer().applyTransaction(w);
             return true;
         } catch (RuntimeException | LinkageError x) {
             Log.w(TAG, "can't change windows: " + x.getMessage());
@@ -184,6 +196,22 @@ final class Sys {
             c.getSystemService(UiModeManager.class).setNightMode(on ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO);
         } catch (SecurityException e) {
             Log.w(TAG, "can't change the theme: " + e.getMessage());
+        }
+    }
+
+    /** Has Android send this for its "all apps" action, a tap on the Meta key; null: takes that back. */
+    static void allApps(Context c, PendingIntent send) {
+        try {
+            AccessibilityManager m = c.getSystemService(AccessibilityManager.class);
+            int id = AccessibilityService.GLOBAL_ACTION_ACCESSIBILITY_ALL_APPS;
+            if (send == null) {
+                AccessibilityManager.class.getMethod("unregisterSystemAction", int.class).invoke(m, id);
+            } else {
+                RemoteAction a = new RemoteAction(Icon.createWithResource(c, R.drawable.ic_grid), "Apps", "Apps", send);
+                AccessibilityManager.class.getMethod("registerSystemAction", RemoteAction.class, int.class).invoke(m, a, id);
+            }
+        } catch (ReflectiveOperationException e) {
+            Log.w(TAG, "the Meta key does nothing", e);
         }
     }
 

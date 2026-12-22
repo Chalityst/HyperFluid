@@ -18,12 +18,14 @@ import java.util.List;
 
 /** The open windows, in the order they were opened, and what can be done with them. */
 final class WindowList {
-    private static final int SETTLE = 60, POLL = 1000; // ms
+    private static final int SETTLE = 60, AGAIN = 600, POLL = 1000; // ms
     private final Context context;
     private final Theme theme;
     private final Runnable changed;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable update = this::update;
+    /** (Focus and visibility settle after the last news, when the animation ends.) */
+    private final Runnable again = this::update;
     private final SharedPreferences places;
     private final TaskStackListener listener;
     private final List<Sys.Task> tasks = new ArrayList<>();
@@ -45,12 +47,16 @@ final class WindowList {
     void stop() {
         stopped = true;
         main.removeCallbacks(update);
+        main.removeCallbacks(again);
         Sys.unlisten(listener);
     }
 
     /** News comes in bursts: look once. */
     private void soon() {
-        if (!stopped && !main.hasCallbacks(update)) main.postDelayed(update, SETTLE);
+        if (stopped) return;
+        if (!main.hasCallbacks(update)) main.postDelayed(update, SETTLE);
+        main.removeCallbacks(again);
+        main.postDelayed(again, AGAIN);
     }
 
     private void update() {
@@ -64,6 +70,8 @@ final class WindowList {
             if (t != null) kept.add(t);
         }
         homeInFront = false;
+        Rect all = area();
+        for (Sys.Task t : now) t.maximized |= t.bounds.equals(all);
         for (int i = now.size() - 1; i >= 0; i--) {
             Sys.Task t = now.get(i);
             if (t.home) homeInFront |= t.visible;
@@ -122,18 +130,29 @@ final class WindowList {
 
     void maximize(Sys.Task t) {
         if (!t.maximized) remember(t);
-        done(Sys.maximize(t));
+        place(t, area()); // (Real full screen needs a transition, which only SystemUI can start.)
     }
 
     void unmaximize(Sys.Task t) {
-        done(Sys.place(t, placeOf(t.component.getPackageName(), false)));
+        place(t, placeOf(t.component.getPackageName(), false));
+    }
+
+    private void place(Sys.Task t, Rect r) {
+        if (!t.fullScreen) {
+            done(Sys.place(t, r));
+            return;
+        }
+        // Out of sight, changed there, and back: Android then draws it where it is now.
+        if (!done(Sys.minimize(List.of(t)))) return;
+        main.postDelayed(() -> Sys.window(t, r), 200);
+        main.postDelayed(() -> front(t), 400);
     }
 
     /** To the left or right half of the desktop. */
     void snap(Sys.Task t, boolean left) {
         Rect a = area();
         int g = theme.dp(8), middle = a.centerX();
-        done(Sys.place(t, left ? new Rect(a.left + g, a.top + g, middle - g / 2, a.bottom - g) : new Rect(middle + g / 2, a.top + g, a.right - g, a.bottom - g)));
+        place(t, left ? new Rect(a.left + g, a.top + g, middle - g / 2, a.bottom - g) : new Rect(middle + g / 2, a.top + g, a.right - g, a.bottom - g));
     }
 
     /** All windows away; again brings them back. */
