@@ -655,12 +655,24 @@ impl Memory {
     /// Move the mappings and pages of `[from, from + len)` to `to` (which
     /// must be free), as `mremap` does.
     pub fn remap(&self, from: u64, len: u64, to: u64) {
+        self.move_pages(from, len, to, false)
+    }
+
+    /// As [`Memory::remap`], but `[from, from + len)` stays mapped, emptied:
+    /// private memory reads as zero there (`MREMAP_DONTUNMAP`).
+    pub fn remap_keep(&self, from: u64, len: u64, to: u64) {
+        self.move_pages(from, len, to, true)
+    }
+
+    fn move_pages(&self, from: u64, len: u64, to: u64, keep: bool) {
         let end = from + len;
         let mut s = self.space.borrow_mut();
         s.split(from);
         s.split(end);
         for (start, v) in s.overlapping(from, end) {
-            s.vmas.remove(&start);
+            if !keep {
+                s.vmas.remove(&start);
+            }
             s.vmas.insert(to + (start - from), Vma { end: to + (v.end - from), ..v });
         }
         for p in s.page_keys(from, end) {
@@ -1356,6 +1368,11 @@ mod tests {
         m.remap(0x10_8000_1000, 4096, 0x50_0000_0000);
         assert_eq!(m.read(0x50_0000_0000, 2), Ok(0xffff_ffff));
         assert!(m.read(0x10_8000_1000, 0).is_err());
+        // MREMAP_DONTUNMAP leaves the old place mapped, and empty.
+        m.remap_keep(0x50_0000_0000, 4096, 0x60_0000_0000);
+        assert_eq!((m.read(0x60_0000_0000, 2), m.read(0x50_0000_0000, 2)), (Ok(0xffff_ffff), Ok(0)));
+        m.write(0x50_0000_0000, 2, 5).unwrap();
+        assert_eq!(m.read(0x60_0000_0000, 2), Ok(0xffff_ffff));
         // madvise(DONTNEED) zeroes private pages.
         m.discard(0x50_0000_0000, 4096);
         assert_eq!(m.read(0x50_0000_0000, 2), Ok(0));

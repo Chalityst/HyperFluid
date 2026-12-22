@@ -716,6 +716,14 @@ fn extended_file(g: &str) -> Option<&'static str> {
 /// starts no service that depends on one until that's done.
 const ODM_PROPS_FLAT_APEX: &str = "ro.apex.updatable=false\n";
 
+/// The apps' garbage collector, for images later than Android 14. Their code
+/// is compiled for the mark-compact one (`concurrent-copying=false` in each
+/// .odex), and the runtime rejects it all when that collector can't run: it
+/// moves the heap with `userfaultfd`, which is not here. With this property
+/// it says it can without asking the kernel, and compacts while the threads
+/// are stopped.
+const ODM_PROPS_GC: &str = "ro.dalvik.vm.force_cmc_stw_compaction=true\n";
+
 /// The Android API level in a /system/build.prop.
 fn sdk_level(build_prop: &str) -> Option<u32> {
     build_prop.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk="))?.trim().parse().ok()
@@ -4018,6 +4026,8 @@ impl Process {
             if g == ODM_BUILD_PROP {
                 if self.sdk().is_none_or(|v| v <= 34) {
                     b.extend_from_slice(ODM_PROPS_FLAT_APEX.as_bytes());
+                } else {
+                    b.extend_from_slice(ODM_PROPS_GC.as_bytes());
                 }
                 let image = self.vfs.read_file(PRODUCT_BUILD_PROP).unwrap_or_default();
                 let image = String::from_utf8_lossy(&image);
@@ -4510,14 +4520,21 @@ impl Process {
     fn mremap(&mut self, a: [u64; 6]) -> Result<i64, i64> {
         const MAYMOVE: u64 = 1;
         const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
         let (old, old_size, new_size, flags) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]), page_up(a[2]), a[3]);
-        if old % PAGE != 0 || new_size == 0 || (flags & FIXED != 0 && flags & MAYMOVE == 0) {
+        if old % PAGE != 0 || new_size == 0 || (flags & (FIXED | DONTUNMAP) != 0 && flags & MAYMOVE == 0) {
+            return Err(EINVAL);
+        }
+        // DONTUNMAP: the pages move, the mapping stays (ART's collector
+        // empties its heap that way).
+        let stays = flags & DONTUNMAP != 0;
+        if stays && old_size != new_size {
             return Err(EINVAL);
         }
         if !self.m.mem.is_mapped(old, old_size) {
             return Err(EFAULT);
         }
-        if flags & FIXED == 0 && new_size <= old_size {
+        if flags & FIXED == 0 && !stays && new_size <= old_size {
             if new_size < old_size {
                 self.m.mem.unmap(old + new_size, old_size - new_size);
                 self.free_mmap(old + new_size, old_size - new_size);
@@ -4540,6 +4557,10 @@ impl Process {
         };
         // Move the pages themselves (no copying), then trim or extend.
         let prot = self.m.mem.prot_at(old + old_size - 1).unwrap_or(0);
+        if stays {
+            self.m.mem.remap_keep(old, old_size, to);
+            return Ok(to as i64);
+        }
         let keep = old_size.min(new_size);
         self.m.mem.remap(old, keep, to);
         if old_size > keep {
