@@ -65,6 +65,7 @@ final class Popup {
         p.setFitInsetsTypes(0);
         p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
         p.setTitle("HyperFluid panel");
+        Sys.ours(c, p);
         windows.addView(root, p);
         root.requestFocus();
         panel.setAlpha(0);

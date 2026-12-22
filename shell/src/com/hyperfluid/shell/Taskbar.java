@@ -139,6 +139,7 @@ final class Taskbar extends LinearLayout {
         p.gravity = Gravity.BOTTOM;
         p.setFitInsetsTypes(0);
         p.setTitle("HyperFluid taskbar");
+        Sys.ours(getContext(), p);
         if (reserve) Sys.reserve(p);
         try {
             windows.addView(this, p);

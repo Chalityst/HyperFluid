@@ -161,6 +161,16 @@ final class Sys {
         }
     }
 
+    /** Keeps the window while an app (Settings, for one) hides those that others draw over it. */
+    static void ours(Context c, WindowManager.LayoutParams p) {
+        if (c.checkSelfPermission("android.permission.SYSTEM_APPLICATION_OVERLAY") != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            WindowManager.LayoutParams.class.getMethod("setSystemApplicationOverlay", boolean.class).invoke(p, true);
+        } catch (ReflectiveOperationException e) {
+            Log.w(TAG, "some apps hide the taskbar", e);
+        }
+    }
+
     static void fullScreen(ActivityOptions o) {
         try {
             ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(o, FULLSCREEN);
