@@ -1995,6 +1995,13 @@ impl Vfs {
         self.install(Fd { node, path: gpath.into(), flags: 0, cloexec: flags & O_CLOEXEC != 0 }, 0)
     }
 
+    /// Open a kept, writable generated file (a process's `oom_score_adj`):
+    /// every open shares `s`, each with its own offset.
+    pub fn open_shared(&mut self, gpath: &str, s: ShmRef, flags: u64) -> Result<i64, i64> {
+        let node = Node::Shm(s, Rc::new(Cell::new(0)));
+        self.install(Fd { node, path: gpath.into(), flags: flags & O_ACCMODE, cloexec: flags & O_CLOEXEC != 0 }, 0)
+    }
+
     pub fn memfd(&mut self, name: &str, flags: u64) -> Result<i64, i64> {
         const MFD_CLOEXEC: u64 = 1;
         const MFD_ALLOW_SEALING: u64 = 2;
