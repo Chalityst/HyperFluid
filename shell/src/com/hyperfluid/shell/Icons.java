@@ -13,7 +13,7 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.util.LruCache;
 
-/** App icons on HyperFluid's plates (spec section 2, Icons). */
+/** App icons, all on the same plate: a square with soft, even corners. */
 final class Icons {
     private static final class Cache extends LruCache<String, Bitmap> {
         Cache() {
@@ -44,6 +44,13 @@ final class Icons {
             CACHE.put(key, b);
         }
         Drawable d = new BitmapDrawable(c.getResources(), b);
+        d.setBounds(0, 0, size, size);
+        return d;
+    }
+
+    /** One of the design's app icons (R.drawable.app_*). */
+    static Drawable sized(Context c, int id, int size) {
+        Drawable d = c.getDrawable(id);
         d.setBounds(0, 0, size, size);
         return d;
     }
@@ -90,12 +97,7 @@ final class Icons {
         if (a.getForeground() != null) draw(in, a.getForeground(), over, size);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setShader(new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-        on.drawPath(plate(size, 0), p);
-        p.setShader(null);
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(size / 48f);
-        p.setColor(0x29ffffff);
-        on.drawPath(plate(size, .5f), p);
+        on.drawPath(plate(size), p);
     }
 
     private static void draw(Canvas on, Drawable d, int inset, int size) {
@@ -104,11 +106,19 @@ final class Icons {
         d.draw(on);
     }
 
-    /** Three round corners and a tight one, {@code in} units of 48 smaller on each side. */
-    private static Path plate(int size, float in) {
-        float r = 15 - in, t = 5 - in, e = 48 - in;
+    /** The same shape as the drawables' (28% corners that begin gently). */
+    private static Path plate(int size) {
         Path p = new Path();
-        p.addRoundRect(in, in, e, e, new float[] {r, r, r, r, t, t, r, r}, Path.Direction.CW);
+        p.moveTo(18, 0);
+        p.lineTo(30, 0);
+        p.cubicTo(43.5f, 0, 48, 4.5f, 48, 18);
+        p.lineTo(48, 30);
+        p.cubicTo(48, 43.5f, 43.5f, 48, 30, 48);
+        p.lineTo(18, 48);
+        p.cubicTo(4.5f, 48, 0, 43.5f, 0, 30);
+        p.lineTo(0, 18);
+        p.cubicTo(0, 4.5f, 4.5f, 0, 18, 0);
+        p.close();
         Matrix m = new Matrix();
         m.setScale(size / 48f, size / 48f);
         p.transform(m);
