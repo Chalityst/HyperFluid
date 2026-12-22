@@ -212,6 +212,7 @@ mod nr {
     pub const RT_SIGQUEUEINFO: u64 = 138;
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
+    pub const EXECVEAT: u64 = 281;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
@@ -3171,7 +3172,8 @@ impl Process {
             })()),
             nr::GETSOCKOPT => r(self.getsockopt(fd, a)),
             nr::PSELECT6 => self.pselect6(a),
-            nr::EXECVE => self.execve(a),
+            nr::EXECVE => self.execve(AT_FDCWD, a),
+            nr::EXECVEAT => self.execve(fd, [a[1], a[2], a[3], a[4], 0, 0]),
             // rt_sigqueueinfo(pid, sig, info): a signal to a process, with
             // data (debuggerd asks for a backtrace this way).
             nr::RT_SIGQUEUEINFO => self.signal(a[0], None, a[1] as usize),
@@ -5003,18 +5005,22 @@ impl Process {
         }
     }
 
-    fn execve(&mut self, a: [u64; 6]) -> Flow {
-        match self.try_execve(a) {
+    /// `a`: path (from directory `dir`), argv, envp, and execveat's flags.
+    fn execve(&mut self, dir: i64, a: [u64; 6]) -> Flow {
+        match self.try_execve(dir, a) {
             Ok(()) => Flow::Keep,
             Err(e) => Flow::Ret(-e),
         }
     }
 
-    fn try_execve(&mut self, a: [u64; 6]) -> Result<(), i64> {
-        let path = self.read_cstr(a[0])?;
+    fn try_execve(&mut self, dir: i64, a: [u64; 6]) -> Result<(), i64> {
+        let mut path = self.read_cstr(a[0])?;
+        if path.is_empty() && a[3] & 0x1000 != 0 {
+            path = self.vfs.fd(dir)?.path.clone(); // AT_EMPTY_PATH: the open file itself
+        }
         let mut argv = self.read_strv(a[1])?;
         let envp = self.read_strv(a[2])?;
-        let gpath = self.vfs.resolve(AT_FDCWD, &path)?;
+        let gpath = self.vfs.resolve(dir, &path)?;
         let read = |vfs: &Vfs, g: &str| match vfs.stat_path(g) {
             Ok(st) if st.is_dir() => Err(EACCES),
             Ok(_) => vfs.read_file(g),
@@ -5153,6 +5159,7 @@ fn name(n: u64) -> String {
         MUNMAP => "munmap",
         CLONE => "clone",
         EXECVE => "execve",
+        EXECVEAT => "execveat",
         MMAP => "mmap",
         MPROTECT => "mprotect",
         MADVISE => "madvise",
