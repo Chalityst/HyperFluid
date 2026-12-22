@@ -83,6 +83,7 @@ mod win {
         fn TranslateMessage(m: *const Msg) -> i32;
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
         fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
     }
 
@@ -212,13 +213,16 @@ mod win {
                 if pbuffer.is_null() || root.is_null() || (egl.make_current)(dpy, pbuffer, pbuffer, root) == 0 {
                     return None;
                 }
-                // The display window (shown on the first posted frame), half
-                // the display's size; it scales when resized.
+                // The display window (shown on the first posted frame), in
+                // the display's shape and at most three quarters of the
+                // desktop's height; it scales when resized.
                 let inst = GetModuleHandleW(std::ptr::null());
                 let cls = wide("HyperFluidDisplay");
                 let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
                 RegisterClassW(&wc);
-                let mut r = Rect { l: 0, t: 0, r: (crate::gpu::WIDTH / 2) as i32, b: (crate::gpu::HEIGHT / 2) as i32 };
+                let d = crate::device::current();
+                let h = (d.height / 2).min((GetSystemMetrics(1).max(640) * 3 / 4) as u32); // SM_CYSCREEN
+                let mut r = Rect { l: 0, t: 0, r: (d.width * h / d.height) as i32, b: h as i32 };
                 AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, 0);
                 let title = wide("HyperFluid");
                 let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());

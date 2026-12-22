@@ -17,6 +17,7 @@ pub mod bpf;
 pub mod bt;
 pub mod cgroup;
 pub mod decode;
+pub mod device;
 pub mod elf;
 pub mod ext4;
 pub mod frames;

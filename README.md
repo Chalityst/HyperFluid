@@ -2,28 +2,24 @@
 
 A high-performance Android emulator written from scratch in Rust.
 
-> Status: **early prototype.** HyperFluid runs ARM64 Linux executables built
-> by a real compiler, including floating-point/NEON code, files, threads and
-> processes. Real dynamically linked programs work too: Alpine Linux's
-> BusyBox shell runs pipelines like `seq 1 2000 | sort -rn | head -1` through
-> musl's own dynamic linker. **Real Android 14 binaries run**: `toybox` and
-> the `mksh` shell from Google's AOSP ARM64 image, through Android's own
-> dynamic linker (`linker64`), bionic and the Scudo allocator, including
-> shell pipelines such as `seq 1 2000 | sort -rn | head -1`. **Android's own
-> `init` boots**: it loads the properties, parses every `.rc` file, runs the
-> boot stages through `boot` and starts some 60 of Android's services itself
-> (`logd`, `servicemanager`, `vold`, `keystore2`, `bpfloader`, `statsd`,
-> `audioserver`, `surfaceflinger`, `adbd`, the hardware services) and
-> `zygote`; `netd` builds its firewall with Android's own `iptables`.
-> **The host renderer has begun**: the image's own emulator GL driver
-> reaches HyperFluid through the goldfish pipe, and HyperFluid's
-> renderControl decoder answers it (EGL configs, contexts, surfaces, color
-> buffers with their pixels, syncs, posted frames). `surfaceflinger` sets
-> up EGL and an OpenGL ES 3 context on it and issues its first GL commands;
-> decoding and running OpenGL ES on the host GPU is next, so Android's UI
-> does not draw yet. **Java runs**: Android's runtime (ART) starts through
-> `app_process` with its precompiled boot image, and Android's own Java
-> tools (`xml2abx`, `abx2xml`) run on it.
+> Status: **prototype.** On Windows, HyperFluid boots Google's x86-64
+> Android 14 emulator image to its home screen: Android's own `init`,
+> `zygote`, `system_server`, SystemUI and launcher run at near-native speed
+> on the Windows Hypervisor Platform, and draw through the host's GPU. There
+> is no Linux kernel in it: HyperFluid itself answers every system call.
+>
+> **You can watch it, not use it yet:** there is no mouse or keyboard input,
+> no internet and no sound. ARM64 programs run too, through HyperFluid's own
+> CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
+
+| Works | Not yet |
+|---|---|
+| Android 14 (x86-64) to the home screen | Mouse, keyboard and touch |
+| OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
+| Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
+| Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
+| ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
+| One processor core | Several cores |
 
 ## Why from scratch
 
@@ -33,21 +29,31 @@ one can be measured and optimized on its own:
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done, incl. CRC32 and PMULL; half precision and the AES/SHA crypto instructions to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
    *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
-3. **JIT**: translate hot basic blocks to host x86-64/ARM64 code
-4. **Android runtime**: bionic, linker, ART, GPU passthrough *(the Binder driver, system properties, eBPF maps, cgroups and netfilter tables work; Android's `init` boots through `boot` and starts `zygote` and `netd`; ART runs Java; the host renderer's pipe and renderControl work; OpenGL ES on the host GPU, then `system_server`, next)*
-5. **Google services**: run apps that depend on Google Play Services (sign-in,
+3. **JIT**: translate hot basic blocks to host x86-64 code *(done for ARM64
+   guests on x86-64 hosts)*
+4. **Hypervisor**: run x86-64 Android's code directly on the processor
+   *(done on Windows, with one virtual processor; several are being prepared)*
+5. **Android**: bionic, the linker, ART, Binder, the services and the GPU
+   *(boots to the home screen; input, network and sound next)*
+6. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
-   HyperFluid will support two routes: [microG](https://microg.org/) (open-source
+   the plan has two routes: [microG](https://microg.org/) (open-source
    GMS replacement, shipped by default) and user-installed Google Play packages.
-6. **Full system** (optional): MMU, exception levels, GIC, timers, virtio devices, Android kernel
+7. **Desktop mode**: HyperFluid's own launcher, with apps in windows
+   *(planned)*
 
 ## Layout
 
 ```
 crates/
-  hf-core/   CPU, decoder, FP/SIMD, memory, ELF loader, Linux process layer, filesystem, Binder,
-             Android image reader (GPT, dynamic partitions, sparse, ext4, APEX), test assembler
+  hf-core/   the emulator:
+             cpu         machine.rs decode.rs simd.rs jit.rs (ARM64), hv.rs whp.rs gpt.rs (x86-64, hypervisor)
+             memory      memory.rs frames.rs
+             Linux       linux.rs signal.rs waits.rs ipc.rs vfs.rs pack.rs cgroup.rs bpf.rs netfilter.rs vdso.rs
+             Android     binder.rs props.rs logd.rs device.rs (the phone's identity and screen)
+             devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth)
+             images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
 guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
@@ -70,11 +76,89 @@ Key design choices in `hf-core`:
   they touch, so self-modifying and JIT-generated guest code stays correct.
 - The CPU core knows nothing about operating systems. `SVC` returns control to
   a pluggable OS layer (`linux.rs` today).
-- Guest runs are deterministic: the random seed and the virtual counter
+- ARM64 guest runs are deterministic: the random seed and the virtual counter
   (`CNTVCT_EL0`, which counts retired instructions) don't depend on the host.
 - Floating point follows Arm rules where they differ from x86: the default
   NaN is positive (`0x7ff8...`, x86 gives `0xfff8...`), NaN propagation order,
   signed-zero min/max, and saturating float-to-int conversion.
+
+## Running Android on Windows
+
+Needs 64-bit Windows with the **Windows Hypervisor Platform** feature turned
+on ("Turn Windows features on or off") and virtualization enabled in the
+firmware. `hf hv` checks it, and measures what each step of leaving and
+entering the virtual machine costs.
+
+1. Get Google's x86-64 Android 14 image (`x86_64-34_r04.zip`, under the
+   Android SDK License Agreement) and extract its partitions and APEXes with
+   `hf image`, the way `guest/fetch-android.sh` does for the ARM64 image
+   (there is no script for the x86-64 one yet). Images are never part of this
+   repository.
+2. For graphics, HyperFluid loads ANGLE's `libEGL.dll` and `libGLESv2.dll`
+   from the folder in `HF_ANGLE_DIR`, or from beside `hf.exe`. They are not
+   included. Without them nothing is drawn.
+3. Boot:
+
+```powershell
+$env:HF_ANGLE_DIR = "C:\path\to\angle"
+hf run --root C:/path/to/android-x86-root /system/bin/init -- second_stage
+```
+
+The first boot with an image also copies the system files it uses into one
+file, `.hfpack`, in the image's folder (about 1.2 GB). Later boots read that
+file, which is much faster on Windows than opening thousands of small ones.
+It is safe to delete while HyperFluid isn't running.
+
+### The phone it presents
+
+By default Android reports a **Samsung Galaxy S26 Ultra** (`SM-S948B`) with
+a 1080x2340 screen: the phone's shape with 56% of its panel's 1440x3120
+pixels. Only the name and the screen are the phone's. The software stays
+Google's Android 14, not One UI, and the build fingerprint stays the image's
+own, so an app that looks closely can tell.
+
+| Setting | Effect |
+|---|---|
+| `HF_DEVICE=generic` | The image's own identity, 720x1280 |
+| `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
+
+### How x86-64 guests run
+
+- Android's programs run in ring 3 of a virtual machine that has **no kernel**.
+  A `syscall` instruction leaves the machine, and HyperFluid's Linux layer
+  answers it. All processes share one virtual processor and one host thread.
+- Leaving and entering the machine costs about 8-10 us whatever is asked, so
+  the design avoids exits: `clock_gettime` and the like are answered inside
+  the guest (a vDSO), each page fault also maps its neighbours, and a thread
+  switch exchanges vector registers inside the guest.
+- Guest page tables are a cache of HyperFluid's own memory model, filled by
+  page faults.
+- A blocked thread is registered under what it waits for, so a switch only
+  looks at threads whose wait may be over.
+
+### Settings for debugging
+
+| Variable | Effect |
+|---|---|
+| `HF_LOGCAT=1` | Print all of Android's log, not just warnings |
+| `HF_DISPLAY=0` | Don't open the window |
+| `HF_SCREENSHOT=file.bmp` | Save every frame shown there (slow) |
+| `HF_GPU_BACKEND=d3d11\|d3d9\|vulkan\|warp` | ANGLE's backend (`warp` needs no GPU) |
+| `HF_HVSTATS=1` | Where the time went: exits, page faults, the costliest system calls |
+| `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process |
+| `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |
+| `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
+| `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0` | Turn one optimization off |
+
+### Known problems
+
+- One boot in December 2026 froze with `system_server`'s threads waiting for
+  a lock. It has not happened again, and its cause is unknown.
+- When every thread is idle the guest's clock jumps to the next timer, so an
+  idle Android's clock runs faster than real time.
+- `devicelockcontroller` crashes twice per boot (it expects a service this
+  image doesn't start), and the fingerprint service once (no sensor).
+- Crash dumps have no stack traces: there is no `ptrace`.
 
 ## Testing against real compiler output
 
@@ -105,7 +189,7 @@ The script turns the tarball's symlinks (`/bin/sh` -> `/bin/busybox`, ...) into
 hard links inside the root, so the root also works on Windows, where creating
 symlinks needs Developer Mode.
 
-### Android
+### Android (ARM64)
 
 A second opt-in test runs real Android 14 programs: `toybox` (`echo`, `uname`,
 `ls`, `cat`, `sha256sum`) and Android's shell, through Android's dynamic linker
@@ -292,8 +376,8 @@ saturating shifts by register; MMU and exception levels.
   waiters in other processes, and atomics hold up across process switches.
 - **Threads:** `clone` with `CLONE_VM` (TLS, set/clear child tid), `futex`
   (wait, wake, bitset, requeue), `sched_yield`, `exit` vs `exit_group`.
-  Threads run one at a time, switching every 20,000 instructions or when
-  they block, so runs are deterministic and reproducible.
+  Threads run one at a time, switching when their time slice ends or when
+  they block, so ARM64 runs are deterministic and reproducible.
 - **Processes:** `fork` (and `vfork`, as a copy), `execve` (ELF and `#!`
   scripts; close-on-exec honored), `wait4` (incl. `WNOHANG`), `getppid`.
   Each process has its own memory and file table; `fork` copies only the
@@ -313,14 +397,18 @@ saturating shifts by register; MMU and exception levels.
   interrupts a blocking call (EINTR, or a rerun with `SA_RESTART`). CPU
   faults go to SIGSEGV/SIGILL/SIGBUS handlers with the fault address, and a
   handler can resume (Android's runtime relies on this). SIGCHLD reaches
-  parents; SIGPIPE, `kill`, `tgkill` and default actions behave as on Linux.
+  parents; SIGPIPE, `kill`, `tgkill` and default actions behave as on Linux,
+  and a blocked signal stays pending for `rt_sigtimedwait`. x86-64 guests get
+  x86-64 frames.
 - **Time is virtual:** the clock advances 10 ns per guest instruction and,
   when every thread is waiting, jumps straight to the next deadline (a sleep,
   a timeout, a timer, an alarm). `sleep 3600` returns at once, `timeout 1`
   still cuts a busy loop after one (virtual) second, and every run sees the
   same clock. `clock_gettime`/`gettimeofday` (CLOCK_REALTIME = real start
   time + virtual time), `nanosleep`, `clock_nanosleep`, futex timeouts,
-  `setitimer`/`getitimer` (SIGALRM).
+  `setitimer`/`getitimer` (SIGALRM), and POSIX timers (`timer_create`, to a
+  process or a thread). For x86-64 guests the clock follows the processor's
+  time while the guest runs.
 - **Event loops:** `eventfd2` (incl. semaphore mode), `timerfd_create`/
   `settime`/`gettime` (one-shot and periodic, absolute or relative),
   `epoll_create1`/`ctl`/`pwait`/`pwait2` (level- and edge-triggered,
@@ -333,8 +421,8 @@ saturating shifts by register; MMU and exception levels.
   `getsockname`/`getpeername`, common socket options and `SO_PEERCRED`.
   Descriptors pass between processes (`SCM_RIGHTS`, incl. `MSG_CMSG_CLOEXEC`
   and `MSG_CTRUNC`), as Android services do to share pipes and memory;
-  `MSG_PEEK` and `FIONREAD`/`FIONBIO` work. Not yet: `SCM_CREDENTIALS`,
-  internet sockets.
+  `MSG_PEEK`, `FIONREAD`/`FIONBIO` and `SCM_CREDENTIALS` work. Not yet:
+  internet connections.
 - **Binder** (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`, each with its
   own context manager): `BINDER_WRITE_READ` with transactions, one-way calls,
   replies and nested calls (a call back into a waiting process goes to the
@@ -345,13 +433,17 @@ saturating shifts by register; MMU and exception levels.
   `BR_RELEASE`/`BR_DECREFS` to the owner, death notifications, `BR_DEAD_REPLY`
   when a process dies mid-call, looper threads, `BINDER_SET_CONTEXT_MGR(_EXT)`
   with a security context, and `poll`/`epoll` on the device. Transactions
-  are copied straight into the receiver's `mmap` of the device. Not yet:
-  `BR_SPAWN_LOOPER`, freezing, priority inheritance.
+  are copied straight into the receiver's `mmap` of the device, one-way calls
+  to an object stay in order, and pool threads are asked for with
+  `BR_SPAWN_LOOPER`. Not yet: freezing, priority inheritance.
 - **Android bits:** see the Android section above for the services; also
   `statfs`/`fstatfs`, the scheduler-policy calls,
   `readlink` of `/proc/self/{exe,fd/N}`, `chmod`/`chown` family (accepted; the
   host keeps no Linux modes), `capget`/`capset`, `rt_tgsigqueueinfo`,
   `prctl(PR_{SET,GET}_TAGGED_ADDR_CTRL)`, pipe-size `fcntl`s.
+- **`/proc` and `/sys`:** `/proc` lists every process, with `stat`, `status`,
+  `cmdline`, `comm`, `maps`, `cgroup`, `oom_score_adj` and `task`; a minimal
+  tracefs (tracing off), and the CPU topology.
 - **Other:** `uname`, `getrandom`, `sysinfo`, `prlimit64`,
   ids, `set_robust_list`, `umask`, process groups (stubbed). Unknown
   syscalls return `ENOSYS`; run with `--strace` to see them.
@@ -366,7 +458,8 @@ cargo run --release -p hf-cli -- run crates/hf-core/tests/fixtures/selftest.elf 
 cargo run --release -p hf-cli -- run --root some/folder crates/hf-core/tests/fixtures/posix.elf
 ```
 
-`hf run` takes an AArch64 ELF executable (static, static-PIE or dynamically
+`hf hv` tests the hypervisor and measures it. `hf run` takes an AArch64 or
+(on Windows, with the hypervisor) x86-64 ELF executable (static, static-PIE or dynamically
 linked), or a raw little-endian image with `--base ADDR`. With `--root DIR`,
 the program may also be a guest path such as `/bin/sh`. Arguments after `--`
 are passed to the guest.
@@ -412,10 +505,18 @@ To rebuild the guest programs (needs
 
 ## Performance
 
-`hf bench` runs 1 billion guest instructions in a tight ALU loop. The
-first-pass interpreter does roughly **60-110 MIPS** in a release build on the
-development machine (the numbers vary with machine load). Next steps for speed:
+Measured on an i5-8400T (6 cores, no hyper-threading) with 24 GB of RAM:
 
-- Basic-block decoding with direct block chaining (no per-instruction cache lookup)
-- Lazy flag evaluation
-- Threaded dispatch, then a baseline JIT for hot blocks
+- **Android boot** (x86-64, to `BOOT_COMPLETED`): **48 s** at best on a quiet
+  PC. The first working boots took 129-146 s. Times vary a lot with what else
+  the PC is doing: 48-83 s for the same program on the same day.
+- **ARM64 code**: `hf bench` runs a tight loop of 1 billion instructions
+  through the interpreter or the JIT (`HF_JIT=0` turns the JIT off).
+
+In a 60-second stretch of guest time, about 45% of the real time is Android's
+own code in the virtual machine. The rest is leaving and entering it, page
+faults and answering system calls, file access above all. In order, next:
+
+1. Fewer slow file calls and page faults.
+2. Several virtual processors. Windows runs two of them truly in parallel;
+   the Linux layer still has to learn to.

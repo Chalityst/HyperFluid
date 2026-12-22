@@ -702,10 +702,9 @@ persist.zygote.app_data_isolation=false
 # start and watchdog timeouts by this.
 ro.hw_timeout_multiplier=5
 # Graphics go to HyperFluid's host renderer through the goldfish pipe:
-# the image's emulation GL driver, OpenGL ES 3.0, the display's density.
+# the image's emulation GL driver, OpenGL ES 3.0.
 ro.hardware.egl=emulation
 ro.opengles.version=196608
-ro.sf.lcd_density=320
 ro.boot.qemu.gltransport=pipe
 ";
 
@@ -3717,6 +3716,12 @@ impl Process {
                 b.push(b'\n');
             }
             b.extend_from_slice(extra.as_bytes());
+            if g == ODM_BUILD_PROP {
+                let image = self.vfs.read_file("/product/etc/build.prop").unwrap_or_default();
+                let image = String::from_utf8_lossy(&image);
+                let fingerprint = image.lines().find_map(|l| l.strip_prefix("ro.product.build.fingerprint="));
+                b.extend_from_slice(crate::device::current().props(fingerprint).as_bytes());
+            }
             return Some(b);
         }
         if let Some(f) = g.strip_prefix(SELINUXFS).and_then(|f| f.strip_prefix('/')) {

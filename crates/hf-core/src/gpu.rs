@@ -25,10 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::cell::RefCell;
 
-/// The display HyperFluid presents.
-pub const WIDTH: u32 = 720;
-pub const HEIGHT: u32 = 1280;
-pub const DPI: u32 = 320;
+/// The display's refresh rate (its size is [`crate::device`]'s).
 pub const FPS: u32 = 60;
 
 const EGL_DONT_CARE: u32 = u32::MAX;
@@ -606,9 +603,9 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
         }
         10007 => {
             let v = match a[0].u() {
-                1 => WIDTH,
-                2 => HEIGHT,
-                3 | 4 => DPI,
+                1 => crate::device::current().width,
+                2 => crate::device::current().height,
+                3 | 4 => crate::device::current().dpi,
                 5 => FPS,
                 6 | 7 => 1,
                 _ => 0,
@@ -745,14 +742,14 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
         10038 => (vec![1u32.to_le_bytes().to_vec()], 0),
         10041 => (vec![h.posted.unwrap_or(0).to_le_bytes().to_vec()], 0),
         10042 => (vec![0u32.to_le_bytes().to_vec()], 0),
-        10043 => (vec![0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec(), WIDTH.to_le_bytes().to_vec(), HEIGHT.to_le_bytes().to_vec()], 0),
+        10043 => (vec![0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec(), crate::device::current().width.to_le_bytes().to_vec(), crate::device::current().height.to_le_bytes().to_vec()], 0),
         10049 | 10053 => (vec![], h.id() as i64),
         10065 => (vec![], 1),
         10066 => {
             let v = match a[1].u() {
-                1 => WIDTH,
-                2 => HEIGHT,
-                3 | 4 => DPI,
+                1 => crate::device::current().width,
+                2 => crate::device::current().height,
+                3 | 4 => crate::device::current().dpi,
                 5 => FPS,
                 _ => 0,
             };
