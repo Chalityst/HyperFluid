@@ -38,13 +38,12 @@ final class Popup {
         root = new FrameLayout(c) {
             @Override
             public boolean dispatchKeyEvent(KeyEvent e) {
-                if (e.getAction() == KeyEvent.ACTION_DOWN) {
-                    if (keys != null && keys.press(e.getKeyCode())) return true;
-                    if (e.getKeyCode() == KeyEvent.KEYCODE_ESCAPE || e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-                        close();
-                        return true;
-                    }
+                if (e.getKeyCode() == KeyEvent.KEYCODE_ESCAPE || e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                    // (On release, or the window below would get that as a "back" of its own.)
+                    if (e.getAction() == KeyEvent.ACTION_UP) close();
+                    return true;
                 }
+                if (e.getAction() == KeyEvent.ACTION_DOWN && keys != null && keys.press(e.getKeyCode())) return true;
                 return super.dispatchKeyEvent(e);
             }
 
