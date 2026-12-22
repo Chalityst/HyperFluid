@@ -744,7 +744,7 @@ const ODM_PROPS_FLAT_APEX: &str = "ro.apex.updatable=false\n";
 const ODM_PROPS_GC: &str = "ro.dalvik.vm.force_cmc_stw_compaction=true\n";
 
 /// The Android API level in a /system/build.prop.
-fn sdk_level(build_prop: &str) -> Option<u32> {
+pub(crate) fn sdk_level(build_prop: &str) -> Option<u32> {
     build_prop.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk="))?.trim().parse().ok()
 }
 

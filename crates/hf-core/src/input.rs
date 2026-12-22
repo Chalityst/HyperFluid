@@ -139,6 +139,9 @@ struct State {
 ///   more than 40 ms after it starts afresh; either way one sample is left,
 ///   which has no speed, and the scale is 1. So events keep the time of the
 ///   first for [`HOLD`].
+///   Later Android versions scale by a curve, whose lowest step isn't 1:
+///   see [`set_gain`]. Motion is whole steps, so there the pointer can be
+///   up to half a step off, which the next motion takes into account.
 /// - No drift. The pointer stops at the display's edges, so a push far past
 ///   a corner puts it in a known place. That happens whenever its place is
 ///   not known (`at` is `None`), as on entering the window, and motion that
@@ -146,7 +149,7 @@ struct State {
 #[derive(Default)]
 struct Mouse {
     /// Where Android's pointer is.
-    at: Option<(i32, i32)>,
+    at: Option<(f64, f64)>,
     buttons: BTreeSet<u16>,
     /// The time events have now.
     stamp: Option<Now>,
@@ -162,6 +165,7 @@ thread_local! {
     static CLIENTS: RefCell<Vec<Weak<RefCell<Client>>>> = const { RefCell::new(Vec::new()) };
     static STATE: RefCell<State> = RefCell::default();
     static DUMP: Cell<bool> = const { Cell::new(false) };
+    static GAIN: Cell<f64> = const { Cell::new(1.0) };
     /// The window is on show (or `HF_INPUT=1`).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Android has read the mouse's events, so it draws a pointer.
@@ -177,6 +181,13 @@ pub fn desktop() -> bool {
 /// Does Android's pointer take the place of the host's cursor?
 pub fn hides_cursor() -> bool {
     desktop() && POINTER.with(Cell::get) && std::env::var("HF_CURSOR").is_ok_and(|v| v == "0")
+}
+
+/// How far Android `sdk` moves its pointer for one step of the mouse,
+/// standing still before, with the pointer speed setting in the middle.
+/// (After 14: the first segment of its acceleration curve.)
+pub fn set_gain(sdk: Option<u32>) {
+    GAIN.with(|g| g.set(if sdk.is_some_and(|v| v > 34) { 3.19 * 0.24 } else { 1.0 }));
 }
 
 /// The files of `/dev/input`.
@@ -312,24 +323,32 @@ impl Mouse {
 
     fn go(&mut self, to: (i32, i32), now: Now) {
         let d = crate::device::current();
+        let gain = GAIN.with(Cell::get);
+        // Steps that go at least this many pixels.
+        let over = |n: i32| (n as f64 / gain).ceil() as i32;
         let (w, h) = (d.width as i32, d.height as i32);
         let from = match self.at {
             Some(at) => at,
             None => {
-                self.at = Some((0, 0));
-                self.emit(now, &[(EV_REL, REL_X, -2 * w), (EV_REL, REL_Y, -2 * h)]);
-                (0, 0)
+                self.at = Some((0.0, 0.0));
+                self.emit(now, &[(EV_REL, REL_X, -2 * over(w)), (EV_REL, REL_Y, -2 * over(h))]);
+                (0.0, 0.0)
             }
         };
         let known = self.at.is_some();
-        let by = |from: i32, to: i32, n: i32| match to {
-            _ if from == to => 0,
-            0 => -n,
-            to if to == n - 1 => n,
-            to => to - from,
+        // The steps to take, and where they end.
+        let by = |from: f64, to: i32, n: i32| match to {
+            _ if from == to as f64 => (0, from),
+            0 => (-over(n), 0.0),
+            to if to == n - 1 => (over(n), to as f64),
+            to => {
+                let steps = ((to as f64 - from) / gain).round();
+                (steps as i32, from + steps * gain)
+            }
         };
-        self.at = known.then_some(to);
-        let moves = [(EV_REL, REL_X, by(from.0, to.0, w)), (EV_REL, REL_Y, by(from.1, to.1, h))];
+        let (x, y) = (by(from.0, to.0, w), by(from.1, to.1, h));
+        self.at = known.then_some((x.1, y.1));
+        let moves = [(EV_REL, REL_X, x.0), (EV_REL, REL_Y, y.0)];
         let moves: Vec<_> = moves.into_iter().filter(|m| m.2 != 0).collect();
         if !moves.is_empty() {
             self.emit(now, &moves);
@@ -380,7 +399,7 @@ impl Mouse {
     fn leave(&mut self, now: Now) {
         self.wheel = [0; 2];
         if let (Some((_, y)), true) = (self.at, self.buttons.is_empty()) {
-            self.go((crate::device::current().width as i32 - 1, y), now);
+            self.go((crate::device::current().width as i32 - 1, y.round() as i32), now);
             self.at = None;
         }
     }
@@ -861,6 +880,34 @@ mod tests {
         assert!(!t.borrow().readable() && POINTER.with(Cell::get));
     }
 
+    /// Android 17 moves its pointer three quarters of what is asked.
+    #[test]
+    fn a_scaled_pointer_is_where_the_cursor_is() {
+        let m = open(Kind::Mouse);
+        set_gain(Some(37));
+        let gain = GAIN.with(Cell::get);
+        let d = crate::device::current();
+        let (w, h) = (d.width as i32, d.height as i32);
+        let mut at = [333.0f64, 444.0];
+        for i in 0..400i32 {
+            let to = match i % 50 {
+                49 => (w - 1, 0),
+                _ => (100 + i * 37 % 600, 200 + i * 91 % 700),
+            };
+            post(Host::MouseMove(spot(to.0, to.1)));
+            deliver(at_ms(i as u64 * 7));
+            let mut b = [0u8; 24];
+            while m.borrow_mut().read(&mut b).is_ok() {
+                let (ty, axis, v) = (b[16], b[18] as usize, i32::from_le_bytes(b[20..].try_into().unwrap()));
+                if ty as u16 == EV_REL {
+                    at[axis] = (at[axis] + v as f64 * gain).clamp(0.0, [w, h][axis] as f64 - 1.0);
+                }
+            }
+            assert!((at[0] - to.0 as f64).abs() <= 0.5 && (at[1] - to.1 as f64).abs() <= 0.5, "{i}: {at:?} for {to:?}");
+        }
+        set_gain(None);
+    }
+
     #[test]
     fn a_scaled_window_reaches_every_edge() {
         let d = crate::device::current();
@@ -971,7 +1018,7 @@ mod tests {
             }
             // (If the loss was the last thing, the next motion puts it right.)
             let known = STATE.with(|s| s.borrow().mouse.at);
-            assert!(known.is_none() || (known, at) == (Some((7, 8)), (7, 8)), "{n}: {known:?} {at:?}");
+            assert!(known.is_none() || (known, at) == (Some((7.0, 8.0)), (7, 8)), "{n}: {known:?} {at:?}");
             post(Host::MouseMove(spot(9, 9)));
             deliver(at_ms(100));
             for e in events(&m) {

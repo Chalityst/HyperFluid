@@ -1437,6 +1437,7 @@ impl Vfs {
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
         if let Some(kind) = crate::input::kind(&gpath) {
+            crate::input::set_gain(self.read_file("/system/build.prop").ok().and_then(|b| crate::linux::sdk_level(&String::from_utf8_lossy(&b))));
             return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec }, 0);
         }
         if gpath == "/dev/ptmx" || gpath == "/dev/pts/ptmx" {
