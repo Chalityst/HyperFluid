@@ -308,3 +308,54 @@ fn shll_widens_and_shifts() {
     let (_, _, m) = run(&p);
     assert_eq!((m.cpu.x[2], m.cpu.x[3]), (5 << 32, 7 << 32));
 }
+
+/// A blocked signal whose default action is terminate (32, which bionic's
+/// timer thread waits for) stays pending until rt_sigtimedwait takes it,
+/// whether it was sent to the process (kill) or to the thread (tgkill).
+#[test]
+fn blocked_default_terminate_signal_waits_for_sigtimedwait() {
+    let mut p = vec![
+        sub_imm(true, 31, 31, 16),
+        movz(1, 0x8000, 1), // bit 31: signal 32
+        str(1, 31, 0),
+        // rt_sigprocmask(SIG_BLOCK, sp, NULL, 8)
+        movz(0, 0, 0),
+        add_imm(true, 1, 31, 0),
+        movz(2, 0, 0),
+        movz(3, 8, 0),
+        movz(8, 135, 0),
+        svc(0),
+        // kill(getpid(), 32)
+        movz(8, 172, 0),
+        svc(0),
+        mov(20, 0),
+        movz(1, 32, 0),
+        movz(8, 129, 0),
+        svc(0),
+    ];
+    let wait = [
+        // rt_sigtimedwait(sp, NULL, NULL, 8)
+        add_imm(true, 0, 31, 0),
+        movz(1, 0, 0),
+        movz(2, 0, 0),
+        movz(3, 8, 0),
+        movz(8, 137, 0),
+        svc(0),
+    ];
+    p.extend(wait);
+    p.extend([
+        mov(19, 0),
+        // tgkill(pid, gettid(), 32)
+        movz(8, 178, 0),
+        svc(0),
+        mov(1, 0),
+        mov(0, 20),
+        movz(2, 32, 0),
+        movz(8, 131, 0),
+        svc(0),
+    ]);
+    p.extend(wait);
+    p.push(add(true, 0, 0, 19));
+    p.extend(exit_seq());
+    assert_eq!(exit_code(&p), 64);
+}

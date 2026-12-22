@@ -3921,10 +3921,31 @@ impl Process {
             None => self.sigact[sig],
             Some(k) => self.procs[k].sigact[sig],
         };
-        if sig == SIGKILL || (act.handler == SIG_DFL && default_terminates(sig)) {
-            return self.kill_pid(pid, sig as i32);
-        }
-        if !act.caught() {
+        // A signal every eligible thread blocks stays pending (Linux applies
+        // the default action only on delivery; rt_sigtimedwait may take it).
+        let blocked = sig != SIGKILL && {
+            let threads = match target {
+                None => &self.threads,
+                Some(k) => &self.procs[k].threads,
+            };
+            let live = |th: &&Thread| !matches!(th.state, TState::Dead);
+            let b = bit(sig);
+            match tid.and_then(|t| threads.iter().find(|th| th.tid == t)) {
+                Some(th) => th.mask & b != 0,
+                None => {
+                    let mut it = threads.iter().filter(live).peekable();
+                    it.peek().is_some() && it.all(|th| th.mask & b != 0)
+                }
+            }
+        };
+        if !blocked {
+            if sig == SIGKILL || (act.handler == SIG_DFL && default_terminates(sig)) {
+                return self.kill_pid(pid, sig as i32);
+            }
+            if !act.caught() {
+                return Flow::Ret(0);
+            }
+        } else if act.handler == SIG_IGN {
             return Flow::Ret(0);
         }
         let (threads, sigpend) = match target {
