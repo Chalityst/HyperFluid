@@ -1433,7 +1433,7 @@ impl Vfs {
             return self.install(Fd { node: Node::Sync(0), path: gpath, flags, cloexec }, 0);
         }
         if gpath == "/dev/goldfish_address_space" {
-            let node = Node::AddrSpace(Default::default());
+            let node = Node::AddrSpace(crate::gpu::AddrSpace::new(self.gpu.borrow().shared.clone()));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
         if let Some(kind) = crate::input::kind(&gpath) {

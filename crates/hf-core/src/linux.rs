@@ -4520,12 +4520,12 @@ impl Process {
                 let size = u64_at(self, 0)?;
                 let off = s.borrow_mut().allocate(size);
                 self.write_bytes(arg + 8, &off.to_le_bytes())?;
-                self.write_bytes(arg + 16, &(off + (1 << 32)).to_le_bytes())?;
+                self.write_bytes(arg + 16, &(off + crate::gpu::PHYS_BASE).to_le_bytes())?;
             }
             11 | 14 => {
                 // DEALLOCATE_BLOCK / UNCLAIM_SHARED (offset)
                 let off = u64_at(self, 0)?;
-                s.borrow_mut().blocks.remove(&off);
+                s.borrow_mut().release(off);
             }
             12 => {
                 // PING {offset, size, metadata, ...}: the host's answer
@@ -4535,7 +4535,7 @@ impl Process {
             13 => {
                 // CLAIM_SHARED {offset, size}: a region the host shares.
                 let (off, size) = (u64_at(self, 0)?, u64_at(self, 1)?);
-                s.borrow_mut().blocks.entry(off).or_insert_with(|| crate::memory::Shm::new(size as usize, "goldfish_address_space"));
+                s.borrow_mut().claim(off, size);
             }
             _ => return Err(ENOTTY),
         }

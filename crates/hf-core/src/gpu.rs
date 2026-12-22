@@ -21,7 +21,7 @@
 //!   by a 4-hex-digit length. `sensors` reports no sensors (the sensors
 //!   HAL starts empty instead of aborting).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::cell::RefCell;
 
@@ -37,10 +37,10 @@ GL_OES_EGL_sync GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_rgb8_rgba8 GL_
 GL_OES_element_index_uint GL_OES_vertex_array_object GL_OES_standard_derivatives \
 GL_EXT_texture_format_BGRA8888 GL_EXT_read_format_bgra GL_EXT_texture_storage \
 GL_EXT_color_buffer_half_float GL_EXT_blend_minmax GL_EXT_texture_filter_anisotropic \
-ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ";
+ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ANDROID_EMU_read_color_buffer_dma ";
 
 /// The host features advertised to the guest driver (its extension string).
-const HOST_FEATURES: &str = "ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ";
+const HOST_FEATURES: &str = "ANDROID_EMU_gles_max_version_3_0 ANDROID_EMU_native_sync_v2 ANDROID_EMU_host_composition_v1 ANDROID_EMU_host_composition_v2 ANDROID_EMU_read_color_buffer_dma ";
 
 /// Host-wide graphics state (shared by every process and connection).
 #[derive(Default)]
@@ -59,6 +59,8 @@ pub struct Host {
     pub calls: HashMap<&'static str, u64>,
     /// Opcodes HyperFluid does not decode yet (logged once each).
     unknown: HashMap<u32, u64>,
+    /// What the guest's physical addresses mean (see [`Shared`]).
+    pub shared: Rc<RefCell<Shared>>,
     /// The host GPU's state (see [`crate::gles`]).
     pub(crate) gles: crate::gles::State,
 }
@@ -244,22 +246,87 @@ fn qemud_message(input: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// `/dev/goldfish_address_space`: blocks of memory shared between the
 /// guest and the host, allocated by ioctl and mapped through the file at
 /// their offset (the graphics mapper's host-memory allocator uses it).
-#[derive(Default)]
+///
+/// This is one open of it; the blocks last as long as it or a mapping does.
 pub struct AddrSpace {
     /// Offset -> its memory.
-    pub blocks: std::collections::BTreeMap<u64, crate::memory::ShmRef>,
+    blocks: BTreeMap<u64, crate::memory::ShmRef>,
+    all: Rc<RefCell<Shared>>,
+}
+
+/// Every block there is, whoever opened the device: calls that end in `DMA`
+/// name memory by its "physical" address, [`PHYS_BASE`] + offset.
+#[derive(Default)]
+pub struct Shared {
+    blocks: BTreeMap<u64, std::rc::Weak<RefCell<crate::memory::Shm>>>,
     next: u64,
+}
+
+pub const PHYS_BASE: u64 = 1 << 32;
+
+impl Shared {
+    fn find(&self, phys: u64) -> Option<(crate::memory::ShmRef, usize)> {
+        let off = phys.checked_sub(PHYS_BASE)?;
+        let (&start, b) = self.blocks.range(..=off).next_back()?;
+        let b = b.upgrade()?;
+        let at = (off - start) as usize;
+        let inside = at < b.borrow().len();
+        inside.then_some((b, at))
+    }
+
+    /// Copy `data` to `phys` (what fits in the block).
+    fn write(&self, phys: u64, data: &[u8]) {
+        if let Some((b, at)) = self.find(phys) {
+            let mut b = b.borrow_mut();
+            let n = data.len().min(b.len() - at);
+            b.write_at(at, &data[..n]);
+        }
+    }
+
+    fn read(&self, phys: u64, len: usize) -> Vec<u8> {
+        let Some((b, at)) = self.find(phys) else { return Vec::new() };
+        let b = b.borrow();
+        let mut v = vec![0; len.min(b.len() - at)];
+        b.read_at(at, &mut v);
+        v
+    }
 }
 
 pub type AddrSpaceRef = Rc<RefCell<AddrSpace>>;
 
 impl AddrSpace {
+    pub fn new(all: Rc<RefCell<Shared>>) -> AddrSpaceRef {
+        Rc::new(RefCell::new(AddrSpace { blocks: BTreeMap::new(), all }))
+    }
+
     /// ALLOCATE_BLOCK: a new block's offset.
     pub fn allocate(&mut self, size: u64) -> u64 {
-        let off = self.next;
-        self.next += size.div_ceil(4096).max(1) * 4096;
-        self.blocks.insert(off, crate::memory::Shm::new(size as usize, "goldfish_address_space"));
+        let off = {
+            let mut all = self.all.borrow_mut();
+            all.blocks.retain(|_, b| b.strong_count() > 0);
+            let off = all.next;
+            all.next += size.div_ceil(4096).max(1) * 4096;
+            off
+        };
+        self.claim(off, size);
         off
+    }
+
+    /// CLAIM_SHARED: the block at `off`, whoever allocated it.
+    pub fn claim(&mut self, off: u64, size: u64) {
+        let mut all = self.all.borrow_mut();
+        let old = all.blocks.get(&off).and_then(std::rc::Weak::upgrade);
+        let b = old.unwrap_or_else(|| {
+            let b = crate::memory::Shm::new(size as usize, "goldfish_address_space");
+            all.blocks.insert(off, Rc::downgrade(&b));
+            b
+        });
+        self.blocks.insert(off, b);
+    }
+
+    /// DEALLOCATE_BLOCK, UNCLAIM_SHARED.
+    pub fn release(&mut self, off: u64) {
+        self.blocks.remove(&off);
     }
 
     /// The block holding `off`, and where in it `off` is.
@@ -329,7 +396,7 @@ const RC: &[(u32, &str, &str, usize)] = &[
     (10031, "rcFlushWindowColorBufferAsync", "i", 0),
     (10032, "rcDestroySyncKHR", "l", 4),
     (10033, "rcSetPuid", "l", 0),
-    (10034, "rcUpdateColorBufferDMA", "iiiiiiiIi", 4),
+    (10034, "rcUpdateColorBufferDMA", "iiiiiiili", 4),
     (10035, "rcCreateColorBufferDMA", "iiii", 4),
     (10036, "rcWaitSyncKHR", "li", 0),
     (10037, "rcCompose", "iI", 4),
@@ -359,7 +426,7 @@ const RC: &[(u32, &str, &str, usize)] = &[
     (10061, "rcComposeAsyncWithoutPost", "iI", 0),
     (10062, "rcCreateDisplayById", "i", 4),
     (10063, "rcSetDisplayPoseDpi", "iiiiii", 4),
-    (10064, "rcReadColorBufferDMA", "iiiiiiiOi", 4),
+    (10064, "rcReadColorBufferDMA", "iiiiiiili", 4),
     (10065, "rcGetFBDisplayConfigsCount", "", 4),
     (10066, "rcGetFBDisplayConfigsParam", "ii", 4),
     (10067, "rcGetFBDisplayActiveConfig", "", 4),
@@ -684,7 +751,22 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
             }
             none
         }
-        10023 | 10064 => {
+        10034 | 10064 => {
+            // The same calls, with the pixels at a physical address (and
+            // its size).
+            let (phys, len) = (a[7].v(), (a[8].u() as usize).min(256 << 20));
+            let mut args: Vec<Arg> = a[..7].iter().map(|v| Arg::Val(v.v())).collect();
+            let shared = h.shared.clone();
+            if op == 10034 {
+                args.push(Arg::In(shared.borrow().read(phys, len)));
+                return rc(h, cur, 10024, &args);
+            }
+            args.push(Arg::Out(len));
+            let (px, _) = rc(h, cur, 10023, &args);
+            shared.borrow().write(phys, &px[0]);
+            (vec![], 0)
+        }
+        10023 => {
             // Read pixels back (RGBA rows of the requested rectangle).
             let (id, x, y, w, hh) = (a[0].u(), a[1].u() as usize, a[2].u() as usize, a[3].u() as usize, a[4].u() as usize);
             let tex = h.buffers.get(&id).map_or(0, |b| b.tex);
@@ -702,7 +784,7 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
             }
             (vec![out], 0)
         }
-        10024 | 10034 => {
+        10024 => {
             // Write pixels (RGBA: 4 bytes each; other formats are kept as given).
             let (id, x, y, w, hh) = (a[0].u(), a[1].u() as usize, a[2].u() as usize, a[3].u() as usize, a[4].u() as usize);
             let tex = h.buffers.get(&id).map_or(0, |b| b.tex);
@@ -809,6 +891,19 @@ mod tests {
         assert_eq!(&r[12..16], &[9, 8, 7, 6]);
         rc_call(&c, 10018, &u32s(&[id]));
         assert_eq!((host.borrow().posted, host.borrow().frames), (Some(id), 1));
+        // The same buffer by physical address: read all, write one pixel.
+        let space = AddrSpace::new(host.borrow().shared.clone());
+        space.borrow_mut().allocate(4096);
+        let off = space.borrow_mut().allocate(100);
+        let dma = |v: &[u32], at: u64, len: u32| [u32s(v), (PHYS_BASE + off + at).to_le_bytes().to_vec(), u32s(&[len, 0])].concat();
+        assert_eq!(rc_call(&c, 10064, &dma(&[id, 0, 0, 2, 2, 0x1908, 0x1401], 4, 16)), [0; 4]);
+        let mem = space.borrow().block(off).unwrap().0;
+        let mut b = [0; 20];
+        mem.borrow().read_at(0, &mut b);
+        assert_eq!(b[16..], [9, 8, 7, 6]);
+        rc_call(&c, 10034, &dma(&[id, 0, 0, 1, 1, 0x1908, 0x1401], 16, 4));
+        let r = rc_call(&c, 10023, &u32s(&[id, 0, 0, 1, 1, 0x1908, 0x1401, 4]));
+        assert_eq!(&r[..4], &[9, 8, 7, 6]);
         // rcChooseConfig(RGBA 8888 with depth): matches the first config.
         let mut args = 16u32.to_le_bytes().to_vec();
         args.extend(u32s(&[0x3021, 8, 0x3038, 0, 16, 4, 1]));
