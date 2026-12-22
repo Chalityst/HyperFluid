@@ -2291,6 +2291,14 @@ impl Process {
                 })();
                 self.io_result(fd, res.unwrap_or_else(|e| -e), 0, false)
             }
+            // One message, spread over the buffers.
+            nr::READV if self.vfs.netlink_of(fd).is_some() => match self.iovecs(a[1], a[2]) {
+                Ok(iov) => match self.recv(fd, iov.iter().map(|v| v.1).sum(), 0) {
+                    Ok((data, _)) => r(self.scatter(&iov, &data).map(|_| data.len() as i64)),
+                    Err(e) => self.io_result(fd, -e, 0, false),
+                },
+                Err(e) => Flow::Ret(-e),
+            },
             nr::READV => {
                 let mut total = 0;
                 let res: Result<i64, i64> = (|| {
@@ -3107,7 +3115,7 @@ impl Process {
             nr::SOCKET => r(match a[0] {
                 1 => self.vfs.socket(a[1]), // AF_UNIX
                 2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6 (no network yet)
-                16 => self.vfs.netlink(a[1]), // AF_NETLINK (inert)
+                16 => self.vfs.netlink(a[1], a[2] as u32, self.pid as u32), // AF_NETLINK
                 40 => self.vfs.inet(a[0], a[1]), // AF_VSOCK: see CONNECT
                 _ => Err(EAFNOSUPPORT),
             }),
@@ -3155,10 +3163,9 @@ impl Process {
                 }
                 r(self.inet_call(n, fd, a))
             }
+            // Their address is given; groups announce nothing.
+            nr::BIND | nr::CONNECT if self.vfs.netlink_of(fd).is_some() => Flow::Ret(0),
             nr::BIND => r((|| {
-                if self.read_bytes(a[1], 2)? == [16, 0] {
-                    return self.vfs.fd(fd).map(|_| 0); // netlink: nothing to name
-                }
                 let name = if self.vfs.tcp_family(fd).is_some() {
                     let (local, port) = self.read_inet_addr(a[1], a[2])?;
                     if !local {
@@ -3220,6 +3227,7 @@ impl Process {
                 Err(e) => Flow::Ret(-e),
             },
             nr::RECVFROM => {
+                let full = self.netlink_size(fd, a[3]);
                 let flow = self.recv(fd, a[2], a[3]);
                 match flow {
                     Ok((data, _)) => {
@@ -3228,7 +3236,7 @@ impl Process {
                                 let peer = self.peer_name(fd);
                                 self.write_sock_name(fd, a[4], a[5], peer.as_deref())?;
                             }
-                            Ok(data.len() as i64)
+                            Ok(full.unwrap_or(data.len()) as i64)
                         });
                         r(res)
                     }
@@ -3238,6 +3246,9 @@ impl Process {
             nr::RECVMSG => match self.read_msghdr(a[1]) {
                 Ok((iov, ctl)) => {
                     let total: u64 = iov.iter().map(|v| v.1).sum();
+                    let netlink = self.vfs.netlink_of(fd).is_some();
+                    let full = self.netlink_size(fd, a[2]);
+                    let cut = netlink && self.vfs.pending(fd).is_ok_and(|n| n as u64 > total);
                     match self.recv(fd, total, a[2]) {
                         Ok((data, fds)) => r(self.scatter(&iov, &data).and_then(|_| {
                             let had_fds = !fds.is_empty();
@@ -3251,18 +3262,24 @@ impl Process {
                                 c.extend(1u32.to_le_bytes()); // SOL_SOCKET
                                 c.extend(2u32.to_le_bytes()); // SCM_CREDENTIALS
                                 c.extend(0u32.to_le_bytes()); // pid
-                                c.extend(1000u32.to_le_bytes()); // uid
-                                c.extend(1000u32.to_le_bytes()); // gid
+                                let id = if netlink { 0u32 } else { 1000 }; // (netlink's is the kernel)
+                                c.extend(id.to_le_bytes()); // uid
+                                c.extend(id.to_le_bytes()); // gid
                                 c.extend([0; 4]);
                                 let at = u64::from_le_bytes(self.read_bytes(a[1] + 32, 8)?.try_into().unwrap());
                                 self.write_bytes(at, &c)?;
                                 ctl_len = 32;
                             }
                             // No name (connected sockets).
-                            self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?;
+                            let name = u64::from_le_bytes(self.read_bytes(a[1], 8)?.try_into().unwrap());
+                            if netlink && name != 0 {
+                                self.write_sock_name(fd, name, a[1] + 8, None)?;
+                            } else {
+                                self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?;
+                            }
                             self.write_bytes(a[1] + 40, &(ctl_len as u64).to_le_bytes())?;
-                            self.write_bytes(a[1] + 48, &(if ctrunc { 8u32 } else { 0 }).to_le_bytes())?; // MSG_CTRUNC
-                            Ok(data.len() as i64)
+                            self.write_bytes(a[1] + 48, &(if ctrunc { 8u32 } else { 0 } | if cut { 0x20 } else { 0 }).to_le_bytes())?; // MSG_CTRUNC, MSG_TRUNC
+                            Ok(full.unwrap_or(data.len()) as i64)
                         })),
                         Err(e) => self.io_result(fd, -e, 0, false),
                     }
@@ -5176,6 +5193,18 @@ impl Process {
     /// Store a name of socket `fd` (its own or its peer's): for TCP, the
     /// loopback address once connected, "any" before.
     fn write_sock_name(&mut self, fd: i64, addr: u64, lenp: u64, name: Option<&str>) -> Result<(), i64> {
+        if self.vfs.netlink_of(fd).is_some() {
+            if addr == 0 || lenp == 0 {
+                return Ok(());
+            }
+            // struct sockaddr_nl: family, -, port, groups. The peer is the
+            // kernel: port 0.
+            let port: u32 = name.and_then(|n| n.rsplit(':').next()?.parse().ok()).unwrap_or(0);
+            let b = [[16, 0, 0, 0], port.to_le_bytes(), [0; 4]].concat();
+            let cap = self.read_u32(lenp)? as usize;
+            self.write_bytes(addr, &b[..b.len().min(cap)])?;
+            return self.write_bytes(lenp, &(b.len() as u32).to_le_bytes());
+        }
         let Some(family) = self.vfs.tcp_family(fd) else { return self.write_sockaddr(addr, lenp, name) };
         if addr == 0 || lenp == 0 {
             return Ok(());
@@ -5348,6 +5377,14 @@ impl Process {
         self.io_result(fd, r, 0, true)
     }
 
+    /// What a receive with MSG_TRUNC on a netlink socket returns: the whole
+    /// size of the message, however little of it is taken.
+    fn netlink_size(&mut self, fd: i64, flags: u64) -> Option<usize> {
+        const MSG_TRUNC: u64 = 0x20;
+        self.vfs.netlink_of(fd).filter(|_| flags & MSG_TRUNC != 0)?;
+        self.vfs.pending(fd).ok()
+    }
+
     /// recv/recvfrom/recvmsg: up to `len` bytes, and any descriptors sent with them.
     fn recv(&mut self, fd: i64, len: u64, flags: u64) -> Result<(Vec<u8>, Vec<crate::vfs::Fd>), i64> {
         const MSG_PEEK: u64 = 2;
@@ -5364,11 +5401,14 @@ impl Process {
 
     fn getsockopt(&mut self, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
         let tcp = self.vfs.tcp_family(fd);
+        let netlink = self.vfs.netlink_of(fd);
         let s = self.vfs.sock(fd)?;
         let (stype, listening) = (s.stype(), matches!(s, crate::ipc::Sock::Listening(_)));
         let val: Vec<u8> = match (a[1], a[2]) {
             (1, 3) => (stype as i32).to_le_bytes().to_vec(),                        // SO_TYPE
             (1, 7) | (1, 8) => (crate::ipc::PIPE_CAP as i32).to_le_bytes().to_vec(), // SO_SNDBUF, SO_RCVBUF
+            (1, 38) if netlink.is_some() => netlink.unwrap().0.to_le_bytes().to_vec(),
+            (1, 39) if netlink.is_some() => 16i32.to_le_bytes().to_vec(),
             (1, 38) => (if tcp.is_some() { 6i32 } else { 0 }).to_le_bytes().to_vec(), // SO_PROTOCOL
             (1, 39) => (tcp.unwrap_or(1) as i32).to_le_bytes().to_vec(),            // SO_DOMAIN
             (1, 57) => self.sock_cookie(fd).to_vec(),                               // SO_COOKIE
@@ -5789,6 +5829,36 @@ mod proc_tests {
         p.exe = "/system/bin/app_process64".into();
         let Flow::Ret(child) = p.fork([17, 0, 0, 0, 0, 0]) else { panic!("fork") };
         (p, child as u64)
+    }
+
+    #[test]
+    fn netlink_requests_are_answered() {
+        const BUF: u64 = 0x40_8000;
+        let (mut p, _) = two_procs();
+        let call = |p: &mut Process, n: u64, a: [u64; 6]| match p.dispatch(n, a, &mut Vec::new()) {
+            Flow::Ret(v) => v,
+            _ => panic!("syscall {n} didn't return"),
+        };
+        let fd = call(&mut p, nr::SOCKET, [16, 2, 0, 0, 0, 0]) as u64;
+        p.write_bytes(BUF, &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(call(&mut p, nr::CONNECT, [fd, BUF, 12, 0, 0, 0]), 0);
+        assert_eq!(p.vfs.poll(fd as i64, 1), 0);
+        // RTM_GETRULE, a dump, of IPv4.
+        let m = [29u32.to_le_bytes(), [34, 0, 1, 3], 5u32.to_le_bytes(), [0; 4], [2, 0, 0, 0], [0; 4], [0; 4]].concat();
+        p.write_bytes(BUF, &m).unwrap();
+        p.write_bytes(BUF, &28u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, nr::SENDTO, [fd, BUF, 28, 0, 0, 0]), 28);
+        assert_eq!(p.vfs.poll(fd as i64, 1), 1);
+        // Its size first, then the message, and who sent it.
+        let size = call(&mut p, nr::RECVFROM, [fd, 0, 0, 0x22, 0, 0]);
+        assert!(size > 100, "{size}");
+        p.write_bytes(BUF + 3000, &12u32.to_le_bytes()).unwrap();
+        assert_eq!(call(&mut p, nr::RECVFROM, [fd, BUF, 2000, 0, BUF + 2000, BUF + 3000]), size);
+        assert_eq!(p.read_u32(BUF + 4).unwrap(), 2 << 16 | 32, "RTM_NEWRULE, of several");
+        assert_eq!((p.read_u32(BUF + 2000), p.read_u32(BUF + 2004)), (Ok(16), Ok(0)));
+        assert_eq!(call(&mut p, nr::RECVFROM, [fd, BUF, 2000, 0, 0, 0]), 20);
+        assert_eq!(p.read_u32(BUF + 4).unwrap() & 0xffff, 3, "NLMSG_DONE");
+        assert_eq!(call(&mut p, nr::RECVFROM, [fd, BUF, 2000, 0x40, 0, 0]), -EAGAIN);
     }
 
     #[test]

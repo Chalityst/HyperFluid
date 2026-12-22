@@ -41,6 +41,7 @@ pub mod gles_table;
 pub mod gpu;
 pub mod hostgl;
 pub mod netfilter;
+pub mod netlink;
 pub mod pack;
 pub mod props;
 pub mod signal;

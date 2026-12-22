@@ -1,0 +1,426 @@
+//! Netlink sockets: what the kernel answers to requests about the network.
+//!
+//! The only interface is loopback. Its routes and the routing rules are
+//! kept as userspace wrote them (Android's `netd` installs its policy at
+//! boot, reads it back and removes it), and never applied: there is no
+//! packet path. Changes are acknowledged; they are not announced to the
+//! multicast groups. Families other than NETLINK_ROUTE have nothing to
+//! list, and accept what they are told.
+
+const EEXIST: i32 = 17;
+const ENOENT: i32 = 2;
+const ESRCH: i32 = 3;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95;
+const ENETUNREACH: i32 = 101;
+
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const F_REQUEST: u16 = 1;
+const F_MULTI: u16 = 2;
+const F_ACK: u16 = 4;
+const F_CAPPED: u16 = 0x100;
+const F_DUMP: u16 = 0x300;
+const F_REPLACE: u16 = 0x100;
+const F_EXCL: u16 = 0x200;
+const F_CREATE: u16 = 0x400;
+const F_APPEND: u16 = 0x800;
+
+pub const ROUTE: u32 = 0;
+const GENERIC: u32 = 16;
+
+const NEWLINK: u16 = 16;
+const DELLINK: u16 = 17;
+const GETLINK: u16 = 18;
+const SETLINK: u16 = 19;
+const NEWADDR: u16 = 20;
+const DELADDR: u16 = 21;
+const GETADDR: u16 = 22;
+const NEWROUTE: u16 = 24;
+const DELROUTE: u16 = 25;
+const GETROUTE: u16 = 26;
+const NEWRULE: u16 = 32;
+const DELRULE: u16 = 33;
+const GETRULE: u16 = 34;
+
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
+/// Loopback's interface index.
+const LO: u32 = 1;
+
+/// Size of a datagram of a dump, about.
+const CHUNK: usize = 8192;
+
+/// A message's fixed part and its attributes.
+#[derive(Clone, PartialEq)]
+struct Entry {
+    head: [u8; 12],
+    attrs: Vec<(u16, Vec<u8>)>,
+}
+
+impl Entry {
+    /// `size`: of the family's fixed part (8 or 12 bytes).
+    fn parse(b: &[u8], size: usize) -> Option<Entry> {
+        let mut head = [0; 12];
+        head[..size].copy_from_slice(b.get(..size)?);
+        let (mut attrs, mut b) = (Vec::new(), &b[size..]);
+        while b.len() >= 4 {
+            let len = u16::from_le_bytes([b[0], b[1]]) as usize;
+            if len < 4 || len > b.len() {
+                return None;
+            }
+            // (The top two bits say how to read the value.)
+            attrs.push((u16::from_le_bytes([b[2], b[3]]) & 0x3fff, b[4..len].to_vec()));
+            b = &b[len.next_multiple_of(4).min(b.len())..];
+        }
+        Some(Entry { head, attrs })
+    }
+
+    fn new(head: [u8; 12], attrs: &[(u16, &[u8])]) -> Entry {
+        Entry { head, attrs: attrs.iter().map(|(t, v)| (*t, v.to_vec())).collect() }
+    }
+
+    fn bytes(&self, size: usize) -> Vec<u8> {
+        let mut b = self.head[..size].to_vec();
+        for (t, v) in &self.attrs {
+            b.extend((v.len() as u16 + 4).to_le_bytes());
+            b.extend(t.to_le_bytes());
+            b.extend(v);
+            b.resize(b.len().next_multiple_of(4), 0);
+        }
+        b
+    }
+
+    fn get(&self, t: u16) -> Option<&[u8]> {
+        self.attrs.iter().find(|a| a.0 == t).map(|a| &a.1[..])
+    }
+
+    fn u32(&self, t: u16) -> Option<u32> {
+        Some(u32::from_le_bytes(self.get(t)?.get(..4)?.try_into().unwrap()))
+    }
+
+    fn family(&self) -> u8 {
+        self.head[0]
+    }
+
+    /// The routing table: attribute 15 of both rules and routes, or the
+    /// fixed part's byte.
+    fn table(&self) -> u32 {
+        self.u32(15).unwrap_or(self.head[4] as u32)
+    }
+
+    /// Is this what a request to delete `want` means? Everything it says
+    /// has to be so; what it leaves out doesn't matter.
+    fn matches(&self, want: &Entry, bytes: &[usize]) -> bool {
+        self.family() == want.family()
+            && (want.table() == 0 || want.table() == self.table())
+            && bytes.iter().all(|&i| want.head[i] == 0 || want.head[i] == self.head[i])
+            && want.attrs.iter().all(|(t, v)| *t == 15 || self.get(*t) == Some(v))
+    }
+}
+
+/// The network as netlink shows it, one for the whole system.
+pub struct Net {
+    /// In order of priority.
+    rules: Vec<Entry>,
+    routes: Vec<Entry>,
+    addrs: Vec<Entry>,
+    ports: u32,
+}
+
+impl Default for Net {
+    fn default() -> Self {
+        // struct fib_rule_hdr: family, dst_len, src_len, tos, table, -, -,
+        // action (1: look the table up), flags.
+        let rule = |family, table: u8, prio: u32| Entry::new([family, 0, 0, 0, table, 0, 0, 1, 0, 0, 0, 0], &[(15, &(table as u32).to_le_bytes()), (6, &prio.to_le_bytes())]);
+        // struct rtmsg: family, dst_len, src_len, tos, table, protocol
+        // (2: the kernel's), scope (254: host), type (2: local), flags.
+        let route = |family, len, dst: &[u8]| Entry::new([family, len, 0, 0, 255, 2, 254, 2, 0, 0, 0, 0], &[(15, &255u32.to_le_bytes()), (1, dst), (4, &LO.to_le_bytes())]);
+        // struct ifaddrmsg: family, prefix length, flags (permanent), scope, index.
+        let addr = |family, len, a: &[u8]| Entry::new([family, len, 0x80, 254, 1, 0, 0, 0, 0, 0, 0, 0], &[(1, a), (2, a)]);
+        let mut one = [0; 16];
+        one[15] = 1;
+        let mut v4 = addr(AF_INET, 8, &[127, 0, 0, 1]);
+        v4.attrs.push((3, b"lo\0".to_vec()));
+        Net {
+            rules: vec![rule(AF_INET, 255, 0), rule(AF_INET6, 255, 0), rule(AF_INET, 254, 32766), rule(AF_INET6, 254, 32766), rule(AF_INET, 253, 32767)],
+            routes: vec![route(AF_INET, 8, &[127, 0, 0, 0]), route(AF_INET, 32, &[127, 0, 0, 1]), route(AF_INET6, 128, &one)],
+            addrs: vec![v4, addr(AF_INET6, 128, &one)],
+            ports: 0,
+        }
+    }
+}
+
+impl Net {
+    /// A new socket's address: the process id, as Linux gives the first.
+    pub fn port(&mut self, pid: u32) -> u32 {
+        self.ports += 1;
+        if self.ports == 1 { pid } else { 0x8000_0000 | self.ports }
+    }
+
+    /// The kernel's answers, as datagrams, to what was sent on a socket of
+    /// `protocol` with address `port`.
+    pub fn request(&mut self, protocol: u32, port: u32, mut data: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while data.len() >= 16 {
+            let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+            if len < 16 || len > data.len() {
+                break;
+            }
+            let (msg, rest) = (&data[..len], &data[len.next_multiple_of(4).min(data.len())..]);
+            data = rest;
+            let u16_at = |i: usize| u16::from_le_bytes([msg[i], msg[i + 1]]);
+            let (ty, flags) = (u16_at(4), u16_at(6));
+            let seq = &msg[8..12];
+            let message = |ty: u16, flags: u16, body: &[u8]| {
+                let mut b = (16 + body.len() as u32).to_le_bytes().to_vec();
+                b.extend(ty.to_le_bytes());
+                b.extend(flags.to_le_bytes());
+                b.extend(seq);
+                b.extend(port.to_le_bytes());
+                b.extend(body);
+                b.resize(b.len().next_multiple_of(4), 0);
+                b
+            };
+            if flags & F_REQUEST == 0 {
+                continue;
+            }
+            let dump = flags & F_DUMP == F_DUMP && (protocol != ROUTE || ty % 4 == 2);
+            let res = match (protocol, ty) {
+                (_, ..16) => Ok(Vec::new()), // control messages
+                (ROUTE, _) => self.route(ty, flags, &msg[16..], dump),
+                _ if dump => Ok(Vec::new()),
+                // Generic netlink: there are no families to find.
+                (GENERIC, 16) => Err(ENOENT),
+                _ => Ok(Vec::new()),
+            };
+            match res {
+                Ok(list) if dump => {
+                    let mut b = Vec::new();
+                    for (ty, body) in list {
+                        b.extend(message(ty, F_MULTI, &body));
+                        if b.len() >= CHUNK {
+                            out.push(std::mem::take(&mut b));
+                        }
+                    }
+                    if !b.is_empty() {
+                        out.push(b);
+                    }
+                    out.push(message(NLMSG_DONE, F_MULTI, &[0; 4]));
+                }
+                Ok(list) => {
+                    out.extend(list.iter().map(|(ty, body)| message(*ty, 0, body)));
+                    if flags & F_ACK != 0 {
+                        out.push(message(NLMSG_ERROR, F_CAPPED, &[&[0; 4], &msg[..16]].concat()));
+                    }
+                }
+                Err(e) => out.push(message(NLMSG_ERROR, 0, &[&(-e).to_le_bytes(), msg].concat())),
+            }
+        }
+        out
+    }
+
+    /// A NETLINK_ROUTE request: the messages it is answered with.
+    fn route(&mut self, ty: u16, flags: u16, body: &[u8], dump: bool) -> Result<Vec<(u16, Vec<u8>)>, i32> {
+        // A dump may ask with less than the whole fixed part (or, long
+        // ago, with another one): only the family counts.
+        let family = body.first().copied().unwrap_or(0);
+        let list = |all: &[Entry], ty, size| Ok(all.iter().filter(|e| family == 0 || e.family() == family).map(|e| (ty, e.bytes(size))).collect());
+        let entry = |size| Entry::parse(body, size).ok_or(EINVAL);
+        match ty {
+            GETLINK if dump => Ok(vec![(NEWLINK, loopback())]),
+            GETLINK | SETLINK | NEWLINK | DELLINK => {
+                // struct ifinfomsg: family, -, type, index, flags, change
+                let index = u32::from_le_bytes(body.get(4..8).ok_or(EINVAL)?.try_into().unwrap());
+                let e = Entry::parse(body.get(4..).ok_or(EINVAL)?, 12).ok_or(EINVAL)?;
+                let named = e.get(3).or(e.get(53)).map(|n| n.split(|&b| b == 0).next() == Some(b"lo"));
+                let lo = index == LO || (index == 0 && named == Some(true));
+                match ty {
+                    NEWLINK if !lo && flags & F_CREATE != 0 => Err(EOPNOTSUPP), // no other kinds of interface
+                    _ if !lo => Err(ENODEV),
+                    GETLINK => Ok(vec![(NEWLINK, loopback())]),
+                    DELLINK => Err(EOPNOTSUPP),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            GETADDR => list(&self.addrs, NEWADDR, 8),
+            NEWADDR | DELADDR => {
+                let e = entry(8)?;
+                if e.head[4..8] != LO.to_le_bytes() {
+                    return Err(ENODEV);
+                }
+                let own = |e: &Entry| e.get(2).or(e.get(1)).map(<[u8]>::to_vec);
+                let at = self.addrs.iter().position(|o| o.family() == e.family() && o.head[1] == e.head[1] && own(o) == own(&e));
+                match (ty, at) {
+                    (NEWADDR, Some(_)) if flags & F_REPLACE == 0 => return Err(EEXIST),
+                    (NEWADDR, Some(k)) => self.addrs[k] = e,
+                    (NEWADDR, None) => self.addrs.push(e),
+                    (_, Some(k)) => _ = self.addrs.remove(k),
+                    (_, None) => return Err(99), // EADDRNOTAVAIL
+                }
+                Ok(Vec::new())
+            }
+            GETRULE => list(&self.rules, NEWRULE, 12),
+            NEWRULE => {
+                let e = entry(12)?;
+                if flags & F_EXCL != 0 && self.rules.contains(&e) {
+                    return Err(EEXIST);
+                }
+                let prio = |e: &Entry| e.u32(6).unwrap_or(0);
+                let at = self.rules.iter().position(|o| prio(o) > prio(&e)).unwrap_or(self.rules.len());
+                self.rules.insert(at, e);
+                Ok(Vec::new())
+            }
+            DELRULE => {
+                let e = entry(12)?;
+                let at = self.rules.iter().position(|o| o.matches(&e, &[1, 2, 3, 7])).ok_or(ENOENT)?;
+                self.rules.remove(at);
+                Ok(Vec::new())
+            }
+            GETROUTE if dump => list(&self.routes, NEWROUTE, 12),
+            GETROUTE => {
+                // The way to one address.
+                let e = entry(12)?;
+                let dst = e.get(1).unwrap_or(&[]);
+                let to = self.routes.iter().filter(|r| r.family() == e.family() && r.table() == 255).find(|r| match r.family() {
+                    AF_INET => dst.first() == Some(&127),
+                    _ => r.get(1) == Some(dst),
+                });
+                Ok(vec![(NEWROUTE, to.ok_or(ENETUNREACH)?.bytes(12))])
+            }
+            NEWROUTE => {
+                let e = entry(12)?;
+                if e.u32(4).is_some_and(|i| i != LO) {
+                    return Err(ENODEV);
+                }
+                let key = |r: &Entry| (r.family(), r.head[1], r.head[3], r.table(), r.get(1).map(<[u8]>::to_vec), r.u32(6).unwrap_or(0));
+                match self.routes.iter().position(|r| key(r) == key(&e)) {
+                    Some(_) if flags & F_EXCL != 0 => return Err(EEXIST),
+                    Some(k) if flags & F_REPLACE != 0 => self.routes[k] = e,
+                    Some(_) if flags & F_APPEND == 0 => return Err(EEXIST),
+                    None if flags & F_CREATE == 0 => return Err(ENOENT),
+                    _ => self.routes.push(e),
+                }
+                Ok(Vec::new())
+            }
+            DELROUTE => {
+                let mut e = entry(12)?;
+                if e.table() == 0 {
+                    e.head[4] = 254; // the main table
+                }
+                let at = self.routes.iter().position(|r| r.head[1] == e.head[1] && r.matches(&e, &[2, 3, 5, 7])).ok_or(ESRCH)?;
+                self.routes.remove(at);
+                Ok(Vec::new())
+            }
+            // Neighbours, queues, filters: nothing to list, changes accepted.
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+/// `struct ifinfomsg` and attributes of the loopback interface.
+fn loopback() -> Vec<u8> {
+    const ARPHRD_LOOPBACK: u16 = 772;
+    const FLAGS: u32 = 0x1_0049; // up, loopback, running, lower layer up
+    let mut b = vec![0, 0];
+    b.extend(ARPHRD_LOOPBACK.to_le_bytes());
+    b.extend(LO.to_le_bytes());
+    b.extend(FLAGS.to_le_bytes());
+    b.extend([0; 4]);
+    // Name, MTU, queue length, operational state (unknown), queueing,
+    // hardware and broadcast address.
+    let attrs = Entry::new([0; 12], &[(3, b"lo\0"), (4, &65536u32.to_le_bytes()), (13, &1000u32.to_le_bytes()), (16, &[0]), (6, b"noqueue\0"), (1, &[0; 6]), (2, &[0; 6])]);
+    b.extend(attrs.bytes(0));
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(n: &mut Net, ty: u16, flags: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut m = (16 + body.len() as u32).to_le_bytes().to_vec();
+        m.extend(ty.to_le_bytes());
+        m.extend((flags | F_REQUEST).to_le_bytes());
+        m.extend(7u32.to_le_bytes());
+        m.extend(0u32.to_le_bytes());
+        m.extend(body);
+        let mut v = Vec::new();
+        for d in n.request(ROUTE, 42, &m) {
+            let mut d = &d[..];
+            while !d.is_empty() {
+                let len = u32::from_le_bytes(d[..4].try_into().unwrap()) as usize;
+                assert_eq!(d[8..16], [7, 0, 0, 0, 42, 0, 0, 0], "sequence and port");
+                v.push((u16::from_le_bytes([d[4], d[5]]), d[16..len].to_vec()));
+                d = &d[len.next_multiple_of(4)..];
+            }
+        }
+        v
+    }
+
+    /// The error of a request that asks for an acknowledgement.
+    fn change(n: &mut Net, ty: u16, flags: u16, body: &[u8]) -> i32 {
+        let v = ask(n, ty, flags | F_ACK, body);
+        assert_eq!((v.len(), v[0].0), (1, NLMSG_ERROR));
+        assert_eq!(v[0].1[8..10], ty.to_le_bytes(), "the request's header");
+        -i32::from_le_bytes(v[0].1[..4].try_into().unwrap())
+    }
+
+    /// What netd's RouteController does when it starts.
+    #[test]
+    fn rules_are_flushed_and_installed() {
+        let mut n = Net::default();
+        let all = ask(&mut n, GETRULE, F_DUMP, &[AF_INET]);
+        assert_eq!(all.last().unwrap().0, NLMSG_DONE);
+        let old: Vec<_> = all.iter().filter(|m| m.0 == NEWRULE).map(|m| m.1.clone()).collect();
+        assert_eq!(old.len(), 3);
+        for r in &old[1..] {
+            assert_eq!(change(&mut n, DELRULE, 0, r), 0);
+        }
+        assert_eq!(change(&mut n, DELRULE, 0, &old[1]), ENOENT);
+        let rule = |prio: u32, table: u32| Entry::new([AF_INET, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], &[(6, &prio.to_le_bytes()), (15, &table.to_le_bytes()), (10, &3u32.to_le_bytes())]).bytes(12);
+        for (p, t) in [(31000, 97), (10000, 99)] {
+            assert_eq!(change(&mut n, NEWRULE, F_CREATE | F_EXCL, &rule(p, t)), 0);
+        }
+        assert_eq!(change(&mut n, NEWRULE, F_CREATE | F_EXCL, &rule(10000, 99)), EEXIST);
+        let now = ask(&mut n, GETRULE, F_DUMP, &[AF_INET]);
+        assert_eq!(now.len(), 4);
+        assert!(now[1].1 == rule(10000, 99) && now[2].1 == rule(31000, 97), "by priority");
+        assert_eq!(ask(&mut n, GETRULE, F_DUMP, &[AF_INET6]).len(), 3, "the other family's are untouched");
+        // Delete by priority alone.
+        let any = Entry::new([AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[(6, &10000u32.to_le_bytes())]).bytes(12);
+        assert_eq!((change(&mut n, DELRULE, 0, &any), change(&mut n, DELRULE, 0, &any)), (0, ENOENT));
+    }
+
+    #[test]
+    fn routes_and_links() {
+        let mut n = Net::default();
+        let route = |oif: u32| Entry::new([AF_INET, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0], &[(15, &1003u32.to_le_bytes()), (4, &oif.to_le_bytes())]).bytes(12);
+        assert_eq!(change(&mut n, NEWROUTE, F_CREATE | F_EXCL, &route(9)), ENODEV);
+        assert_eq!(change(&mut n, NEWROUTE, F_CREATE | F_EXCL, &route(LO)), 0);
+        assert_eq!(change(&mut n, NEWROUTE, F_CREATE | F_EXCL, &route(LO)), EEXIST);
+        assert_eq!(change(&mut n, NEWROUTE, F_CREATE | F_REPLACE, &route(LO)), 0);
+        assert_eq!(ask(&mut n, GETROUTE, F_DUMP, &[AF_INET]).len(), 4);
+        assert_eq!((change(&mut n, DELROUTE, 0, &route(LO)), change(&mut n, DELROUTE, 0, &route(LO))), (0, ESRCH));
+        let to = |a: [u8; 4]| Entry::new([AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[(1, &a)]).bytes(12);
+        assert_eq!(ask(&mut n, GETROUTE, 0, &to([127, 0, 0, 1]))[0].0, NEWROUTE);
+        assert_eq!(change(&mut n, GETROUTE, 0, &to([8, 8, 8, 8])), ENETUNREACH);
+        // Links: all, by index, one that isn't there.
+        let v = ask(&mut n, GETLINK, F_DUMP, &[0; 16]);
+        assert_eq!((v.len(), v[0].0, v[1].0), (2, NEWLINK, NLMSG_DONE));
+        assert_eq!(v[0].1[4..8], LO.to_le_bytes());
+        let mut link = [0; 16];
+        link[4] = 1;
+        assert_eq!(ask(&mut n, GETLINK, 0, &link).len(), 1);
+        link[4] = 2;
+        assert_eq!(change(&mut n, GETLINK, 0, &link), ENODEV);
+        assert_eq!(ask(&mut n, GETADDR, F_DUMP, &[0; 8]).len(), 3);
+        // Malformed requests don't get far.
+        assert_eq!(change(&mut n, NEWROUTE, F_CREATE, &[2]), EINVAL);
+        assert!(n.request(ROUTE, 1, &[255; 20]).is_empty() && n.request(ROUTE, 1, &[1]).is_empty());
+        // Other families: a dump is empty, a command is acknowledged.
+        let m = [20u32.to_le_bytes(), [20, 0, 1, 3], [0; 4], [0; 4], [0; 4]].concat();
+        assert_eq!(n.request(4, 1, &m)[0][4], NLMSG_DONE as u8);
+    }
+}

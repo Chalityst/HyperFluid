@@ -513,6 +513,8 @@ pub struct Vfs {
     pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
     /// Netfilter's tables (see [`crate::netfilter`]).
     pub netfilter: Rc<RefCell<crate::netfilter::Tables>>,
+    /// Routes and rules (see [`crate::netlink`]).
+    net: Rc<RefCell<crate::netlink::Net>>,
     /// The host renderer's state (see [`crate::gpu`]).
     pub gpu: crate::gpu::HostRef,
     /// (A bound datagram socket's entry is kept here: it stays reachable
@@ -933,6 +935,7 @@ impl Vfs {
             kernel: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
+            net: Default::default(),
             gpu: Default::default(),
             links: Rc::new(RefCell::new({
                 // (a table from an older run may hold links under /dev)
@@ -1626,6 +1629,7 @@ impl Vfs {
             kernel: self.kernel.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
+            net: self.net.clone(),
             gpu: self.gpu.clone(),
             links: self.links.clone(),
         }
@@ -1811,6 +1815,16 @@ impl Vfs {
     pub fn write_ext<'a>(&mut self, fd: i64, data: &'a [u8], dontwait: bool) -> Result<WriteTo<'a>, i64> {
         let cgroups = self.cgroups.clone();
         let own_logd = self.logd.is_some();
+        if let Some((protocol, port)) = self.netlink_of(fd) {
+            let replies = self.net.borrow_mut().request(protocol, port, data);
+            if let Node::Sock(Sock::Connected { tx: Some(tx), .. }) = &self.fd(fd)?.node {
+                for r in replies {
+                    // (A reader that never reads loses the rest.)
+                    let _ = tx.write(&r, true);
+                }
+            }
+            return Ok(WriteTo::Done(data.len() as i64));
+        }
         let f = self.fd_mut(fd)?;
         if f.flags & O_ACCMODE == 0 && matches!(f.node, Node::File(_) | Node::Dev(_)) {
             return Err(EBADF);
@@ -2563,13 +2577,28 @@ impl Vfs {
         }
     }
 
-    /// A netlink socket (`AF_NETLINK`): accepted, but nothing is ever
-    /// announced on it (no SELinux policy reloads, no uevents). It reads
-    /// from its own empty queue, so reads block or give EAGAIN.
-    pub fn netlink(&mut self, ty: u64) -> Result<i64, i64> {
+    /// A netlink socket (`AF_NETLINK`): one queue, of the kernel's answers.
+    /// Its name keeps the protocol and its address.
+    pub fn netlink(&mut self, ty: u64, protocol: u32, pid: u32) -> Result<i64, i64> {
+        let port = self.net.borrow_mut().port(pid);
         let p = crate::ipc::Pipe::new(true);
-        let s = Sock::Connected { stype: crate::ipc::SOCK_DGRAM, rx: Some(PipeEnd::new(&p, false)), tx: Some(PipeEnd::new(&p, true)), name: None, peer: None };
+        let name = Some(format!("netlink:{protocol}:{port}"));
+        let s = Sock::Connected { stype: ty as u32 & 0xf, rx: Some(PipeEnd::new(&p, false)), tx: Some(PipeEnd::new(&p, true)), name, peer: None };
         self.install_node(Node::Sock(s), "socket:", ty)
+    }
+
+    /// The protocol and address of a netlink socket.
+    pub fn netlink_of(&self, fd: i64) -> Option<(u32, u32)> {
+        match &self.fd(fd).ok()?.node {
+            Node::Sock(s) => Self::netlink_name(s),
+            _ => None,
+        }
+    }
+
+    fn netlink_name(s: &Sock) -> Option<(u32, u32)> {
+        let Sock::Connected { name: Some(n), .. } = s else { return None };
+        let (protocol, port) = n.strip_prefix("netlink:")?.split_once(':')?;
+        Some((protocol.parse().ok()?, port.parse().ok()?))
     }
 
     pub fn socketpair(&mut self, ty: u64) -> Result<(i64, i64), i64> {
