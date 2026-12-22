@@ -1,18 +1,59 @@
 package com.hyperfluid.shell;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Bundle;
-import android.widget.TextView;
 
+/** Android's home screen: the phone's or the desktop's. */
 public class HomeActivity extends Activity {
+    /** One of the two home screens. */
+    interface Screen {
+        void onNewIntent();
+
+        void onConfigurationChanged();
+
+        /** True if it used the press. */
+        boolean onBack();
+
+        void onDestroy();
+    }
+
+    private Screen screen;
+
+    /** Whether apps open in windows (HF_MODE=desktop). */
+    static boolean desktop(Context c) {
+        return c.getPackageManager().hasSystemFeature("android.software.freeform_window_management");
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        TextView t = new TextView(this);
-        t.setText("HyperFluid shell");
-        t.setTextSize(28);
-        t.setPadding(80, 300, 0, 0);
-        t.setBackgroundColor(0xff1f6b66);
-        setContentView(t);
+        screen = desktop(this) ? new DesktopHome(this) : new PhoneHome(this);
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        screen.onNewIntent();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        screen.onConfigurationChanged();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        screen.onBack(); // (home is where back ends)
+    }
+
+    @Override
+    protected void onDestroy() {
+        screen.onDestroy();
+        super.onDestroy();
     }
 }
