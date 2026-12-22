@@ -39,9 +39,12 @@ TARGETS = {
 MANIFEST = """<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.hyperfluid.theme.{name}" android:versionCode="{version}" android:versionName="1">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
     <application android:hasCode="false" android:label="HyperFluid theme" />
-    <overlay android:targetPackage="{target}" android:isStatic="true" android:priority="50" />
+    <overlay android:targetPackage="{target}"{names} android:isStatic="true" android:priority="50" />
 </manifest>
 """
+
+# An app that lists what overlays may change wants the list's name.
+LISTS = {"documentsui": "DocumentsUICustomization"}
 
 # Settings' grouped cards and coloured icons: a design it has built in, behind
 # this property.
@@ -173,7 +176,8 @@ def build(name, target, out):
         write_colors(dir / "res", palette())
     if name == "settings":
         write_colors(dir / "res", {f"homepage_{n}_{part}": (c, c) for n, bg in HOMEPAGE.items() for part, c in (("bg", bg), ("fg", "FFFFFF"))})
-    (dir / "AndroidManifest.xml").write_text(MANIFEST.format(name=name, target=target, version=1), encoding="utf-8")
+    names = f' android:targetName="{LISTS[name]}"' if name in LISTS else ""
+    (dir / "AndroidManifest.xml").write_text(MANIFEST.format(name=name, target=target, names=names, version=1), encoding="utf-8")
     aapt2 = find("aapt2" + exe)
     run(aapt2, "compile", "--dir", dir / "res", "-o", dir / "res.zip")
     # (Without sharing equal entries: overlaid ones are looked up one by one.)
