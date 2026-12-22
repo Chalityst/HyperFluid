@@ -16,7 +16,9 @@
 //!   properties stay unset: they are for another, unfinished design where
 //!   apps open full screen first.
 //!
-//! The launcher shows its taskbar by itself on a screen this wide.
+//! Without HyperFluid's shell, Android's launcher shows its taskbar by itself
+//! on a screen this wide. With it, a resource overlay ([`ROLE_APK`]) names the
+//! shell as the system's recents app, in place of that launcher.
 
 use std::path::Path;
 
@@ -57,6 +59,15 @@ pub struct Own {
 /// presented as one of the system's.
 pub const SHELL_APK: &str = "/system/priv-app/HyperFluidShell.apk";
 
+/// A resource overlay (`shell/role/`), presented in desktop mode if it lies
+/// beside the shell. It has no code: it sets the framework's
+/// `config_recentsComponentName` to the shell. Android gives the app named
+/// there the permissions a taskbar needs (manage tasks, draw above apps,
+/// reserve its strip of the screen; protection level `recents`), and SystemUI
+/// no longer starts the launcher's own taskbar.
+pub const ROLE_APK: &str = "/product/overlay/HyperFluidDesktop.apk";
+const ROLE_FILE: &str = "HyperFluidDesktop.apk";
+
 /// A privileged app gets only the privileged permissions listed for it.
 const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <permissions>
@@ -86,6 +97,9 @@ pub fn files(desktop: bool) -> &'static [Own] {
                 let time = std::fs::metadata(&apk).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
                 v.push(Own { path: SHELL_APK, data: data.leak(), mtime: time.map_or(0, |t| t.as_secs()) });
                 v.push(Own { path: "/system/etc/permissions/privapp-permissions-hyperfluid.xml", data: SHELL_PERMISSIONS.as_bytes(), mtime: 0 });
+                if let (true, Ok(data)) = (desktop, std::fs::read(apk.with_file_name(ROLE_FILE))) {
+                    v.push(Own { path: ROLE_APK, data: data.leak(), mtime: 0 });
+                }
             }
             Err(e) => eprintln!("[device] no shell: {}: {e}", apk.display()),
         }
