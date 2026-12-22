@@ -8,13 +8,14 @@ A high-performance Android emulator written from scratch in Rust.
 > on the Windows Hypervisor Platform, and draw through the host's GPU. There
 > is no Linux kernel in it: HyperFluid itself answers every system call.
 >
-> **You can watch it, not use it yet:** there is no mouse or keyboard input,
-> no internet and no sound. ARM64 programs run too, through HyperFluid's own
+> **You can use it with the mouse and keyboard**, as a phone or as a desktop
+> with apps in windows. There is no internet and no sound yet. ARM64 programs run too, through HyperFluid's own
 > CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
 
 | Works | Not yet |
 |---|---|
-| Android 14 (x86-64) to the home screen | Mouse, keyboard and touch |
+| Android 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
+| Desktop mode: apps in movable windows | HyperFluid's own launcher and taskbar |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
 | Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
 | Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
@@ -34,14 +35,14 @@ one can be measured and optimized on its own:
 4. **Hypervisor**: run x86-64 Android's code directly on the processor
    *(done on Windows, with one virtual processor; several are being prepared)*
 5. **Android**: bionic, the linker, ART, Binder, the services and the GPU
-   *(boots to the home screen; input, network and sound next)*
+   *(boots to the home screen and takes input; network and sound next)*
 6. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
    the plan has two routes: [microG](https://microg.org/) (open-source
    GMS replacement, shipped by default) and user-installed Google Play packages.
 7. **Desktop mode**: HyperFluid's own launcher, with apps in windows
-   *(planned)*
+   *(the windows work, with Android's stock launcher; our own is designed)*
 
 ## Layout
 
@@ -109,6 +110,24 @@ file, `.hfpack`, in the image's folder (about 1.2 GB). Later boots read that
 file, which is much faster on Windows than opening thousands of small ones.
 It is safe to delete while HyperFluid isn't running.
 
+### Using it
+
+| In the window | Phone mode | Desktop mode |
+|---|---|---|
+| Left button | A finger: tap, drag, swipe | The mouse |
+| Right button | Back | The right button |
+| Middle button | Home | The middle button |
+| Wheel | Drags the page | Scrolls |
+| Esc | Back | Back |
+| Other keys | Typed, by Android's keyboard layout | The same |
+
+Closing the window ends the run. While the window is open, Android's clock
+keeps time with the PC's.
+
+`HF_MODE=desktop` starts a 1920x1080 desktop instead of a phone: apps open in
+windows that move, resize, minimise and maximise. The first boot after
+changing modes is slower, because Android looks at its packages again.
+
 ### The phone it presents
 
 By default Android reports a **Samsung Galaxy S26 Ultra** (`SM-S948B`) with
@@ -142,21 +161,21 @@ own, so an app that looks closely can tell.
 | Variable | Effect |
 |---|---|
 | `HF_LOGCAT=1` | Print all of Android's log, not just warnings |
-| `HF_DISPLAY=0` | Don't open the window |
+| `HF_DISPLAY=0` | Don't open the window (the guest's clock then runs ahead when idle) |
 | `HF_SCREENSHOT=file.bmp` | Save every frame shown there (slow) |
 | `HF_GPU_BACKEND=d3d11\|d3d9\|vulkan\|warp` | ANGLE's backend (`warp` needs no GPU) |
 | `HF_HVSTATS=1` | Where the time went: exits, page faults, the costliest system calls |
-| `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process |
+| `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process. Ctrl+F12 in the window prints it at any time |
 | `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |
 | `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
 | `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0` | Turn one optimization off |
 
 ### Known problems
 
-- One boot in December 2026 froze with `system_server`'s threads waiting for
-  a lock. It has not happened again, and its cause is unknown.
-- When every thread is idle the guest's clock jumps to the next timer, so an
-  idle Android's clock runs faster than real time.
+- Android warns of "an internal problem with your device" after each boot: it
+  misses the kernel's configuration (`/proc/config.gz`). Click OK.
+- In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
+- Gallery finds no storage: there is no shared storage yet.
 - `devicelockcontroller` crashes twice per boot (it expects a service this
   image doesn't start), and the fingerprint service once (no sensor).
 - Crash dumps have no stack traces: there is no `ptrace`.
@@ -402,7 +421,7 @@ saturating shifts by register; MMU and exception levels.
   and a blocked signal stays pending for `rt_sigtimedwait`. x86-64 guests get
   x86-64 frames.
 - **Time is virtual:** the clock advances 10 ns per guest instruction and,
-  when every thread is waiting, jumps straight to the next deadline (a sleep,
+  when every thread is waiting (and no window is open), jumps straight to the next deadline (a sleep,
   a timeout, a timer, an alarm). `sleep 3600` returns at once, `timeout 1`
   still cuts a busy loop after one (virtual) second, and every run sees the
   same clock. `clock_gettime`/`gettimeofday` (CLOCK_REALTIME = real start

@@ -14,8 +14,8 @@
 //!   decides what they type. Escape is Back.
 //!
 //! `HF_INPUT=1` takes input while the window is hidden (`HF_DISPLAY=0`).
-//! `HF_CURSOR=1` keeps the host's cursor over the window in desktop mode,
-//! beside the pointer Android draws.
+//! `HF_CURSOR=0` hides the host's cursor over the window in desktop mode
+//! (it stays by default: Android's own pointer isn't drawn yet).
 
 use crate::waits::{changed, key_of};
 use std::cell::{Cell, RefCell};
@@ -176,7 +176,7 @@ pub fn desktop() -> bool {
 
 /// Does Android's pointer take the place of the host's cursor?
 pub fn hides_cursor() -> bool {
-    desktop() && POINTER.with(Cell::get) && std::env::var("HF_CURSOR").map_or(true, |v| v != "1")
+    desktop() && POINTER.with(Cell::get) && std::env::var("HF_CURSOR").is_ok_and(|v| v == "0")
 }
 
 /// The files of `/dev/input`.
