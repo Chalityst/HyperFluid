@@ -43,6 +43,56 @@ pub const FILES: &[(&str, &str)] = &[
     ("/vendor/etc/permissions/android.software.freeform_window_management.xml", FREEFORM_FEATURE),
 ];
 
+/// A file HyperFluid shows to the guest: a path on a read-only partition, in
+/// a directory the image has.
+#[derive(Clone, Copy)]
+pub struct Own {
+    pub path: &'static str,
+    pub data: &'static [u8],
+    /// (The package manager compares it with what it has cached.)
+    pub mtime: u64,
+}
+
+/// The app that is HyperFluid's home screen (`shell/` in the repository),
+/// presented as one of the system's.
+pub const SHELL_APK: &str = "/system/priv-app/HyperFluidShell.apk";
+
+/// A privileged app gets only the privileged permissions listed for it.
+const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <privapp-permissions package="com.hyperfluid.shell">
+        <permission name="android.permission.REAL_GET_TASKS" />
+        <permission name="android.permission.WRITE_SECURE_SETTINGS" />
+        <permission name="android.permission.PACKAGE_USAGE_STATS" />
+        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
+        <permission name="android.permission.STATUS_BAR" />
+        <permission name="android.permission.MODIFY_DAY_NIGHT_MODE" />
+    </privapp-permissions>
+</permissions>
+"#;
+
+/// The files of this run: [`FILES`] in desktop mode, and the shell, from
+/// `HF_SHELL` (a path; `0`: none) or beside the running program.
+pub fn files(desktop: bool) -> &'static [Own] {
+    let mut v: Vec<Own> = if desktop { FILES } else { &[] }.iter().map(|&(path, text)| Own { path, data: text.as_bytes(), mtime: 0 }).collect();
+    let apk = match std::env::var_os("HF_SHELL") {
+        Some(p) if p == "0" => None,
+        Some(p) => Some(p.into()),
+        None => std::env::current_exe().ok().map(|e| e.with_file_name("HyperFluidShell.apk")).filter(|p| p.exists()),
+    };
+    if let Some(apk) = apk {
+        match std::fs::read(&apk) {
+            Ok(data) => {
+                let time = std::fs::metadata(&apk).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                v.push(Own { path: SHELL_APK, data: data.leak(), mtime: time.map_or(0, |t| t.as_secs()) });
+                v.push(Own { path: "/system/etc/permissions/privapp-permissions-hyperfluid.xml", data: SHELL_PERMISSIONS.as_bytes(), mtime: 0 });
+            }
+            Err(e) => eprintln!("[device] no shell: {}: {e}", apk.display()),
+        }
+    }
+    v.leak()
+}
+
 /// Lines for the end of the product partition's build.prop, which init
 /// loads after all others.
 pub const PRODUCT_PROPS: &str = "# HyperFluid desktop mode.\nro.build.characteristics=tablet,emulator\n";

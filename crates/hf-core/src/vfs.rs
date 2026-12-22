@@ -464,7 +464,7 @@ pub struct Vfs {
     /// HyperFluid's own files on the read-only partitions, by real guest
     /// path: they replace the image's, or are there besides them. They come
     /// before `ro_stats` and the pack, which so only ever know the image's.
-    overlay: &'static [(&'static str, &'static str)],
+    overlay: &'static [crate::desktop::Own],
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -895,7 +895,7 @@ impl Vfs {
                 _ => CacheMode::On,
             },
             stale: Default::default(),
-            overlay: if root_dir.is_some() && crate::device::current().desktop { crate::desktop::FILES } else { &[] },
+            overlay: if root_dir.is_some() { crate::desktop::files(crate::device::current().desktop) } else { &[] },
             pack: Rc::new(RefCell::new(root_dir.as_deref().and_then(crate::pack::Pack::load))),
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
@@ -1266,7 +1266,7 @@ impl Vfs {
                 f if f & (O_ACCMODE | O_TRUNC) != 0 => Err(EROFS),
                 f if f & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(EEXIST),
                 f if f & O_DIRECTORY != 0 => Err(ENOTDIR),
-                _ => self.open_bytes(&gpath, data.as_bytes(), flags),
+                _ => self.open_bytes(&gpath, data.data, flags),
             };
         }
         let host = self.map(&gpath)?;
@@ -1796,7 +1796,7 @@ impl Vfs {
             return self.known_stat(real).unwrap_or_else(|| self.ask_stat(real));
         }
         if let Some(data) = self.overlaid(real) {
-            return Ok(Stat { size: data.len() as u64, ..Self::file_stat(real) });
+            return Ok(Stat { size: data.data.len() as u64, mtime: data.mtime, ..Self::file_stat(real) });
         }
         if let Some(r) = self.ro_stats.borrow().get(real) {
             return r.clone();
@@ -1807,8 +1807,8 @@ impl Vfs {
     }
 
     /// HyperFluid's own file at guest path `real`, if there is one.
-    fn overlaid(&self, real: &str) -> Option<&'static str> {
-        self.overlay.iter().find(|(p, _)| *p == real).map(|(_, data)| *data)
+    fn overlaid(&self, real: &str) -> Option<&'static crate::desktop::Own> {
+        self.overlay.iter().find(|f| f.path == real)
     }
 
     /// The contents of `real`, a file on a read-only partition, from the
@@ -2006,7 +2006,7 @@ impl Vfs {
                     }
                 }
                 names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME && n.2 != crate::desktop::MODE_FILE);
-                for (p, _) in overlay {
+                for crate::desktop::Own { path: p, .. } in overlay {
                     if let Some(name) = p.strip_prefix(&prefix).filter(|n| !n.contains('/') && !names.iter().any(|o| o.2 == *n)) {
                         names.push((ino(p), 8, name.to_string()));
                     }
@@ -2603,7 +2603,7 @@ impl Vfs {
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
         let real = self.walk(gpath, true)?;
         if let Some(data) = self.overlaid(&real) {
-            return Ok(data.as_bytes().to_vec());
+            return Ok(data.data.to_vec());
         }
         if read_only_fs(&real) {
             if let Some(o) = self.image(&real, &self.host_stat(&real)?)? {
@@ -2727,7 +2727,7 @@ mod tests {
         };
         {
             let mut v = Vfs::new(Some(dir.0.clone()));
-            v.overlay = crate::desktop::FILES;
+            v.overlay = crate::desktop::files(true);
             v.symlink("/vendor", "/v").unwrap();
             for (p, text) in crate::desktop::FILES {
                 let st = v.stat_path(p).unwrap();

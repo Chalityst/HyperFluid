@@ -413,7 +413,7 @@ mod win {
                 let (w, h) = crate::device::current().window_size(GetSystemMetrics(0).max(640) as u32, GetSystemMetrics(1).max(640) as u32); // SM_CXSCREEN, SM_CYSCREEN
                 let mut r = Rect { l: 0, t: 0, r: w as i32, b: h as i32 };
                 AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, 0);
-                let title = wide("HyperFluid");
+                let title = wide(&std::env::var("HF_TITLE").unwrap_or_else(|_| "HyperFluid".into()));
                 let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
                 let window = if hwnd.is_null() { std::ptr::null_mut() } else { (egl.create_window_surface)(dpy, config, hwnd, [EGL_NONE].as_ptr()) };
                 Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false })
