@@ -876,6 +876,15 @@ impl Vfs {
             if let Ok(b) = TempDir::new("block") {
                 m.push(("/sys/block".to_string(), Rc::new(b)));
             }
+            // The network interfaces: loopback.
+            if let Ok(net) = TempDir::new("net") {
+                let lo = net.0.join("lo");
+                let _ = fs::create_dir(&lo);
+                for (f, v) in [("ifindex", "1"), ("flags", "0x9"), ("mtu", "65536"), ("type", "772"), ("address", "00:00:00:00:00:00"), ("operstate", "unknown"), ("carrier", "1")] {
+                    let _ = fs::write(lo.join(f), format!("{v}\n"));
+                }
+                m.push(("/sys/class/net".to_string(), Rc::new(net)));
+            }
             // The unified cgroup hierarchy (the others live in /dev).
             if let Ok(cg) = TempDir::new("cgroup") {
                 m.push(("/sys/fs/cgroup".to_string(), Rc::new(cg)));
