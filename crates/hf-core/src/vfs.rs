@@ -928,6 +928,32 @@ impl Vfs {
                 }
                 m.push(("/sys/class/net".to_string(), Rc::new(net)));
             }
+            // The power: from the wall, and a battery that is always full.
+            // (Without one Android shows an empty battery with a "?".)
+            if let Ok(power) = TempDir::new("power") {
+                let battery: &[(&str, &str)] = &[
+                    ("type", "Battery"),
+                    ("present", "1"),
+                    ("status", "Full"),
+                    ("health", "Good"),
+                    ("technology", "Li-ion"),
+                    ("capacity", "100"),
+                    ("charge_counter", "5000000"), // uAh
+                    ("charge_full", "5000000"),
+                    ("current_now", "0"),
+                    ("voltage_now", "4350000"), // uV
+                    ("temp", "250"),            // tenths of a degree
+                    ("cycle_count", "1"),
+                ];
+                for (name, files) in [("ac", &[("type", "Mains"), ("online", "1")][..]), ("battery", battery)] {
+                    let dir = power.0.join(name);
+                    let _ = fs::create_dir(&dir);
+                    for (f, v) in files {
+                        let _ = fs::write(dir.join(f), format!("{v}\n"));
+                    }
+                }
+                m.push(("/sys/class/power_supply".to_string(), Rc::new(power)));
+            }
             // The unified cgroup hierarchy (the others live in /dev).
             if let Ok(cg) = TempDir::new("cgroup") {
                 m.push(("/sys/fs/cgroup".to_string(), Rc::new(cg)));
