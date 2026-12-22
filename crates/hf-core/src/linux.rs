@@ -28,6 +28,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+
+mod more;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -522,6 +524,8 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// What the open pidfds of each process share: readable once it ends.
+    pidfds: std::collections::HashMap<u64, std::rc::Weak<std::cell::RefCell<crate::ipc::EventFd>>>,
     /// The mount namespace each process is in (none: `FIRST_NS`), and the
     /// last one made.
     mnt_ns: std::collections::HashMap<u64, u64>,
@@ -805,6 +809,7 @@ impl Process {
             passcred: Default::default(),
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
+            pidfds: Default::default(),
             mnt_ns: Default::default(),
             last_ns: FIRST_NS,
             ptimers: Default::default(),
@@ -1751,6 +1756,7 @@ impl Process {
             eprintln!("[strace] process {} {what}", self.pid);
         }
         self.ended = Some(how);
+        self.pidfd_ended(self.pid);
         let parent = self.ppid;
         if let Some(p) = self.procs.iter_mut().find(|p| p.pid == parent && p.ended.is_none()) {
             if p.sigact[SIGCHLD].caught() {
@@ -2471,23 +2477,8 @@ impl Process {
                 self.write_bytes(a[1], &self.stat_out(&st)).map(|_| 0)
             })()),
             nr::NEWFSTATAT => r((|| {
-                const AT_EMPTY_PATH: u64 = 0x1000;
                 let path = self.read_cstr(a[1])?;
-                let st = if path.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
-                    self.vfs.fstat(fd)?
-                } else {
-                    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-                    let g = self.vfs.resolve(fd, &path)?;
-                    if self.proc_dir(&g).is_some() {
-                        crate::vfs::Vfs::dir_stat(&g)
-                    } else if g.starts_with("/proc/") && self.proc_file(&g).is_some() {
-                        crate::vfs::Vfs::file_stat(&g)
-                    } else if a[3] & AT_SYMLINK_NOFOLLOW != 0 && self.proc_link(&g).is_none() {
-                        self.vfs.lstat_path(&g)?
-                    } else {
-                        self.vfs.stat_path(&self.exe_path(g))?
-                    }
-                };
+                let st = self.stat_at(fd, &path, a[3])?;
                 self.write_bytes(a[2], &self.stat_out(&st)).map(|_| 0)
             })()),
             nr::FACCESSAT | nr::FACCESSAT2 => r((|| {
@@ -3422,8 +3413,8 @@ impl Process {
                 self.free_mmap(addr, len);
                 Flow::Ret(0)
             }
-            nr::STATX | nr::RSEQ => Flow::Ret(-ENOSYS),
-            _ => Flow::Ret(-ENOSYS),
+            nr::RSEQ => Flow::Ret(-ENOSYS),
+            _ => self.more(n, a, out),
         }
     }
 
@@ -5537,6 +5528,10 @@ impl Process {
         let want: i64 = match a[0] {
             0 | 2 => -1, // P_ALL, P_PGID (groups are not modeled)
             1 => a[1] as i32 as i64,
+            3 => match self.pidfd(a[1] as i32 as i64) {
+                Ok(pid) => pid as i64, // P_PIDFD
+                Err(e) => return Flow::Ret(-e),
+            },
             _ => return Flow::Ret(-EINVAL),
         };
         let me = self.pid;
