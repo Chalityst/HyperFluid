@@ -714,6 +714,10 @@ const TRACEFS: &[(&str, &str)] = &[
 
 /// The kernel release HyperFluid reports: one Android 14 accepts (it checks
 /// for 5.10, 5.15 or 6.1, and warns the user of anything else).
+/// The paths of TCP sockets' descriptors.
+const TCP4: &str = "socket:tcp4";
+const TCP6: &str = "socket:tcp6";
+
 pub const KERNEL: &str = "5.15.148-hyperfluid";
 
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
@@ -2462,7 +2466,49 @@ impl Vfs {
         if !matches!(stype, 1..=3 | 5) {
             return Err(EINVAL);
         }
+        if stype == crate::ipc::SOCK_STREAM && family != 40 {
+            // TCP reaches this machine itself (loopback), over the same
+            // queues as local sockets. The descriptor's path keeps the
+            // family; see `tcp_family`.
+            let path = if family == 10 { TCP6 } else { TCP4 };
+            return self.install_node(Node::Sock(Sock::Fresh { stype, name: None }), path, ty);
+        }
         self.install_node(Node::Inet(family as u32, stype), "socket:", ty)
+    }
+
+    /// The address family of the TCP socket `fd`, if it is one. Its names
+    /// are "tcp:<port>", whichever family it is: an IPv6 listener also takes
+    /// IPv4 connections.
+    pub fn tcp_family(&self, fd: i64) -> Option<u16> {
+        match self.fd(fd).ok()?.path.as_str() {
+            TCP4 => Some(2),
+            TCP6 => Some(10),
+            _ => None,
+        }
+    }
+
+    /// A TCP port nothing listens on, for a socket that didn't choose one.
+    pub fn free_port(&self) -> Result<u16, i64> {
+        thread_local!(static NEXT: Cell<u16> = const { Cell::new(0) });
+        for _ in 0..28232 {
+            let n = NEXT.get();
+            NEXT.set((n + 1) % 28232);
+            let port = 32768 + n;
+            if !self.sockets.borrow().get(&format!("tcp:{port}")).is_some_and(|w| w.strong_count() > 0) {
+                return Ok(port);
+            }
+        }
+        Err(EADDRINUSE)
+    }
+
+    /// Give the TCP socket `fd` a port if it has none (before `listen` and
+    /// `connect`).
+    pub fn tcp_autobind(&mut self, fd: i64) -> Result<(), i64> {
+        if matches!(self.sock(fd)?, Sock::Fresh { name: None, .. }) {
+            let port = self.free_port()?;
+            self.bind(fd, &format!("tcp:{port}"))?;
+        }
+        Ok(())
     }
 
     /// Connect vsock socket `fd` to the emulator's pipe service (host
@@ -2548,12 +2594,13 @@ impl Vfs {
 
     pub fn accept(&mut self, fd: i64, flags: u64) -> Result<(i64, Option<String>), i64> {
         let nb = self.fd(fd)?.flags & O_NONBLOCK != 0;
+        let path = if self.tcp_family(fd).is_some() { self.fd(fd)?.path.clone() } else { "socket:".into() };
         let s = self.sock(fd)?.accept(nb)?;
         let peer = match &s {
             Sock::Connected { peer, .. } => peer.clone(),
             _ => None,
         };
-        Ok((self.install_node(Node::Sock(s), "socket:", flags)?, peer))
+        Ok((self.install_node(Node::Sock(s), &path, flags)?, peer))
     }
 
     /// Write to shared memory, honoring memfd seals.
@@ -2797,6 +2844,28 @@ pub fn read_only_fs(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_over_loopback() {
+        let mut v = Vfs::new(Some(std::env::temp_dir()));
+        let (l, c) = (v.inet(10, 1).unwrap(), v.inet(2, 1).unwrap());
+        let reg = v.sockets.clone();
+        assert_eq!(v.sock(c).unwrap().connect(&reg, "tcp:9"), Err(ECONNREFUSED));
+        v.tcp_autobind(l).unwrap();
+        v.sock(l).unwrap().listen(&reg).unwrap();
+        let name = v.sock(l).unwrap().name().unwrap();
+        v.tcp_autobind(c).unwrap();
+        v.sock(c).unwrap().connect(&reg, &name).unwrap();
+        let (s, peer) = v.accept(l, 0).unwrap();
+        assert_eq!((v.tcp_family(s), v.tcp_family(c)), (Some(10), Some(2)));
+        assert!(peer.is_some() && peer == v.sock(c).unwrap().name() && peer.as_deref() != Some(&name));
+        assert_eq!(v.sock(s).unwrap().write(b"@", false), Ok(1));
+        let mut b = [0; 4];
+        assert_eq!((v.sock(c).unwrap().read(&mut b, false), b[0]), (Ok(1), b'@'));
+        // The port is taken while something listens on it.
+        let other = v.inet(2, 1).unwrap();
+        assert_eq!(v.bind(other, &name), Err(EADDRINUSE));
+    }
 
     #[test]
     fn a_pseudo_terminal_joins_two_sides() {

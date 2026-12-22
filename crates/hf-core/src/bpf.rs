@@ -249,6 +249,42 @@ impl Prog {
     }
 }
 
+thread_local! {
+    /// Programs attached to a target (a cgroup's path) at an attach type.
+    static ATTACHED: RefCell<BTreeMap<(String, u32), Vec<Rc<Prog>>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// `BPF_PROG_ATTACH`: beside the others with `BPF_F_ALLOW_MULTI`, else
+/// instead of what was there.
+pub fn attach(target: &str, ty: u32, prog: Rc<Prog>, flags: u32) -> Result<(), i64> {
+    const ALLOW_MULTI: u32 = 2;
+    ATTACHED.with_borrow_mut(|a| {
+        let v = a.entry((target.to_string(), ty)).or_default();
+        if flags & ALLOW_MULTI == 0 {
+            v.clear();
+        } else if v.iter().any(|p| p.id == prog.id) {
+            return Err(EINVAL);
+        }
+        v.push(prog);
+        Ok(())
+    })
+}
+
+/// `BPF_PROG_DETACH`: one program, or whatever is attached.
+pub fn detach(target: &str, ty: u32, prog: Option<u32>) -> Result<(), i64> {
+    ATTACHED.with_borrow_mut(|a| {
+        let v = a.get_mut(&(target.to_string(), ty)).ok_or(ENOENT)?;
+        let n = v.len();
+        v.retain(|p| prog.is_some_and(|id| id != p.id));
+        if v.len() == n { Err(ENOENT) } else { Ok(()) }
+    })
+}
+
+/// `BPF_PROG_QUERY`: the ids of the programs attached.
+pub fn attached(target: &str, ty: u32) -> Vec<u32> {
+    ATTACHED.with_borrow(|a| a.get(&(target.to_string(), ty)).map_or(vec![], |v| v.iter().map(|p| p.id).collect()))
+}
+
 /// What a BPF file descriptor (or a pin in `/sys/fs/bpf`) holds.
 #[derive(Clone)]
 pub enum Obj {
@@ -318,6 +354,22 @@ mod tests {
     fn storage_maps_have_no_size() {
         assert!(Map::new(24, 4, 8, 0, 1, [0; 16]).is_ok() && Map::new(24, 4, 8, 5, 1, [0; 16]).is_err());
         assert!(Map::new(22, 0, 8, 5, 0, [0; 16]).is_ok() && Map::new(1, 0, 8, 5, 0, [0; 16]).is_err());
+    }
+
+    #[test]
+    fn attach_replace_and_detach() {
+        let p = || Rc::new(Prog::new(8, &[0; 8], [0; 16]));
+        let (a, b) = (p(), p());
+        attach("/t", 3, a.clone(), 0).unwrap();
+        attach("/t", 3, b.clone(), 0).unwrap();
+        assert_eq!(attached("/t", 3), [b.id]);
+        attach("/t", 3, a.clone(), 2).unwrap();
+        assert_eq!(attached("/t", 3), [b.id, a.id]);
+        assert_eq!(attached("/t", 4), []);
+        detach("/t", 3, Some(b.id)).unwrap();
+        assert_eq!(attached("/t", 3), [a.id]);
+        detach("/t", 3, None).unwrap();
+        assert_eq!(detach("/t", 3, None), Err(ENOENT));
     }
 
     #[test]

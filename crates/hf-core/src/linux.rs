@@ -675,6 +675,8 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
     b
 }
 
+const ENETUNREACH: i64 = 101;
+const EADDRNOTAVAIL: i64 = 99;
 /// The namespaces the system starts with (their inode number).
 const FIRST_NS: u64 = 4_026_531_840;
 /// `unshare` and `clone`: a new mount namespace.
@@ -2414,6 +2416,7 @@ impl Process {
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
+                n @ 0x8910..=0x894f if self.vfs.inet_of(fd).is_some() || self.vfs.tcp_family(fd).is_some() => self.netif_ioctl(n, a[2]),
                 n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
                 n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
@@ -3135,7 +3138,15 @@ impl Process {
                 if self.read_bytes(a[1], 2)? == [16, 0] {
                     return self.vfs.fd(fd).map(|_| 0); // netlink: nothing to name
                 }
-                let name = self.read_sockaddr(a[1], a[2])?;
+                let name = if self.vfs.tcp_family(fd).is_some() {
+                    let (local, port) = self.read_inet_addr(a[1], a[2])?;
+                    if !local {
+                        return Err(EADDRNOTAVAIL);
+                    }
+                    format!("tcp:{}", if port == 0 { self.vfs.free_port()? } else { port })
+                } else {
+                    self.read_sockaddr(a[1], a[2])?
+                };
                 self.vfs.bind(fd, &name)?;
                 if self.passcred_unbound.remove(&(self.pid, fd)) {
                     self.passcred.insert(name);
@@ -3143,16 +3154,28 @@ impl Process {
                 Ok(0)
             })()),
             nr::LISTEN => r((|| {
+                if self.vfs.tcp_family(fd).is_some() {
+                    self.vfs.tcp_autobind(fd)?;
+                }
                 let reg = self.vfs.sockets.clone();
                 self.vfs.sock(fd)?.listen(&reg).map(|_| 0)
             })()),
             nr::CONNECT => r((|| {
-                let name = self.read_sockaddr(a[1], a[2])?;
+                let name = if self.vfs.tcp_family(fd).is_some() {
+                    let (local, port) = self.read_inet_addr(a[1], a[2])?;
+                    if !local {
+                        return Err(ENETUNREACH); // no network but this machine
+                    }
+                    self.vfs.tcp_autobind(fd)?;
+                    format!("tcp:{port}")
+                } else {
+                    self.read_sockaddr(a[1], a[2])?
+                };
                 let reg = self.vfs.sockets.clone();
                 self.vfs.sock(fd)?.connect(&reg, &name).map(|_| 0)
             })()),
             nr::ACCEPT | nr::ACCEPT4 => match self.vfs.accept(fd, if n == nr::ACCEPT4 { a[3] } else { 0 }) {
-                Ok((new, peer)) => r(self.write_sockaddr(a[1], a[2], peer.as_deref()).map(|_| new)),
+                Ok((new, peer)) => r(self.write_sock_name(fd, a[1], a[2], peer.as_deref()).map(|_| new)),
                 Err(e) => self.io_result(fd, -e, 0, false),
             },
             nr::GETSOCKNAME | nr::GETPEERNAME => r((|| {
@@ -3165,7 +3188,7 @@ impl Process {
                         _ => return Err(ENOTCONN),
                     }
                 };
-                self.write_sockaddr(a[1], a[2], name.as_deref()).map(|_| 0)
+                self.write_sock_name(fd, a[1], a[2], name.as_deref()).map(|_| 0)
             })()),
             nr::SENDTO => match self.read_bytes(a[1], a[2]) {
                 Ok(buf) => self.send(fd, &buf, Vec::new(), a[3], out),
@@ -3182,7 +3205,7 @@ impl Process {
                         let res = self.write_bytes(a[1], &data).and_then(|_| {
                             if a[4] != 0 {
                                 let peer = self.peer_name(fd);
-                                self.write_sockaddr(a[4], a[5], peer.as_deref())?;
+                                self.write_sock_name(fd, a[4], a[5], peer.as_deref())?;
                             }
                             Ok(data.len() as i64)
                         });
@@ -3588,15 +3611,34 @@ impl Process {
                 Ok(0)
             }
             PROG_ATTACH | PROG_DETACH => {
-                // attach_bpf_fd must be a program; the target isn't checked.
-                if cmd == PROG_ATTACH && !matches!(self.vfs.bpf_obj(u32_at(4) as i32 as i64)?, Obj::Prog(_)) {
-                    return Err(EINVAL);
+                // target_fd, attach_bpf_fd, attach_type, attach_flags
+                let target = self.vfs.fd(u32_at(0) as i32 as i64)?.path.clone();
+                let prog = match self.vfs.bpf_obj(u32_at(4) as i32 as i64) {
+                    Ok(Obj::Prog(p)) => Some(p),
+                    _ if cmd == PROG_DETACH => None,
+                    Ok(_) => return Err(EINVAL),
+                    Err(e) => return Err(e),
+                };
+                match prog {
+                    Some(p) if cmd == PROG_ATTACH => crate::bpf::attach(&target, u32_at(8), p, u32_at(12))?,
+                    p => crate::bpf::detach(&target, u32_at(8), p.map(|p| p.id))?,
                 }
                 Ok(0)
             }
             PROG_QUERY => {
-                // Nothing attached anywhere: prog_cnt 0.
-                self.write_bytes(attr + 32, &0u32.to_le_bytes())?;
+                // target_fd, attach_type, query_flags, attach_flags,
+                // prog_ids, prog_cnt (in: room, out: how many)
+                let target = self.vfs.fd(u32_at(0) as i32 as i64)?.path.clone();
+                let ids = crate::bpf::attached(&target, u32_at(4));
+                let room = u32_at(24) as usize;
+                self.write_bytes(attr + 24, &(ids.len() as u32).to_le_bytes())?;
+                if u64_at(16) != 0 {
+                    let b: Vec<u8> = ids.iter().take(room).flat_map(|i| i.to_le_bytes()).collect();
+                    self.write_bytes(u64_at(16), &b)?;
+                    if ids.len() > room {
+                        return Err(ENOSPC);
+                    }
+                }
                 Ok(0)
             }
             RAW_TRACEPOINT_OPEN | LINK_CREATE => {
@@ -4907,6 +4949,95 @@ impl Process {
         self.write_bytes(lenp, &(b.len() as u32).to_le_bytes())
     }
 
+    /// An internet address: is it this machine's (loopback, or "any"), and
+    /// the port.
+    fn read_inet_addr(&self, addr: u64, len: u64) -> Result<(bool, u16), i64> {
+        if !(16..=128).contains(&len) {
+            return Err(EINVAL);
+        }
+        let b = self.read_bytes(addr, len)?;
+        let v4 = |a: &[u8]| a[0] == 127 || a == [0; 4];
+        let local = match u16::from_le_bytes([b[0], b[1]]) {
+            2 => v4(&b[4..8]),
+            10 if len >= 24 => {
+                let a = &b[8..24];
+                (a[..15] == [0; 15] && a[15] <= 1) || (a[..10] == [0; 10] && a[10..12] == [0xff; 2] && v4(&a[12..]))
+            }
+            _ => return Err(EAFNOSUPPORT),
+        };
+        Ok((local, u16::from_be_bytes([b[2], b[3]])))
+    }
+
+    /// Store a name of socket `fd` (its own or its peer's): for TCP, the
+    /// loopback address once connected, "any" before.
+    fn write_sock_name(&mut self, fd: i64, addr: u64, lenp: u64, name: Option<&str>) -> Result<(), i64> {
+        let Some(family) = self.vfs.tcp_family(fd) else { return self.write_sockaddr(addr, lenp, name) };
+        if addr == 0 || lenp == 0 {
+            return Ok(());
+        }
+        let port: u16 = name.and_then(|n| n.strip_prefix("tcp:")).and_then(|p| p.parse().ok()).unwrap_or(0);
+        // (`accept` asks with the listener: its peer is connected.)
+        let own = self.vfs.sock(fd)?.name();
+        let connected = matches!(self.vfs.sock(fd)?, crate::ipc::Sock::Connected { .. }) || own.as_deref() != name;
+        let mut b = family.to_le_bytes().to_vec();
+        b.extend(port.to_be_bytes());
+        if family == 10 {
+            b.resize(28, 0);
+            b[23] = connected as u8; // ::1
+        } else {
+            b.extend(if connected { [127, 0, 0, 1] } else { [0; 4] });
+            b.resize(16, 0);
+        }
+        let cap = self.read_u32(lenp)? as usize;
+        self.write_bytes(addr, &b[..b.len().min(cap)])?;
+        self.write_bytes(lenp, &(b.len() as u32).to_le_bytes())
+    }
+
+    /// Network interface requests (`struct ifreq`: a 16-byte name, then the
+    /// value). The only interface is loopback, which is always up.
+    fn netif_ioctl(&mut self, cmd: u64, arg: u64) -> Result<i64, i64> {
+        const SIOCGIFCONF: u64 = 0x8912;
+        if cmd == SIOCGIFCONF {
+            // struct ifconf { len, buf }: entries of 40 bytes
+            let buf = u64::from_le_bytes(self.read_bytes(arg + 8, 8)?.try_into().unwrap());
+            let n = if buf == 0 || self.read_u32(arg)? >= 40 { 40u32 } else { 0 };
+            if buf != 0 && n != 0 {
+                let mut e = [0u8; 40];
+                e[..2].copy_from_slice(b"lo");
+                e[16] = 2;
+                e[20..24].copy_from_slice(&[127, 0, 0, 1]);
+                self.write_bytes(buf, &e)?;
+            }
+            return self.write_bytes(arg, &n.to_le_bytes()).map(|_| 0);
+        }
+        let name = self.read_bytes(arg, 16)?;
+        let name = name.split(|&c| c == 0).next().unwrap_or(&[]);
+        let mut v = [0u8; 16];
+        match cmd {
+            0x8910 => {
+                // SIOCGIFNAME: by index
+                if self.read_u32(arg + 16)? != 1 {
+                    return Err(ENODEV);
+                }
+                v[..2].copy_from_slice(b"lo");
+                return self.write_bytes(arg, &v).map(|_| 0);
+            }
+            _ if name != b"lo" => return Err(ENODEV),
+            0x8913 => v[0] = 0x49, // SIOCGIFFLAGS: up, loopback, running
+            0x8915 | 0x891b => {
+                // SIOCGIFADDR, SIOCGIFNETMASK
+                v[0] = 2;
+                v[4..8].copy_from_slice(if cmd == 0x8915 { &[127, 0, 0, 1] } else { &[255, 0, 0, 0] });
+            }
+            0x8921 => v[..4].copy_from_slice(&65536u32.to_le_bytes()), // SIOCGIFMTU
+            0x8927 => v[..2].copy_from_slice(&772u16.to_le_bytes()),   // SIOCGIFHWADDR: ARPHRD_LOOPBACK
+            0x8933 => v[0] = 1,                                        // SIOCGIFINDEX
+            0x8914 | 0x8916 | 0x891c | 0x8922 => return Ok(0),         // setting flags, address, mask, MTU
+            _ => return Err(EINVAL),
+        }
+        self.write_bytes(arg + 16, &v).map(|_| 0)
+    }
+
     fn peer_name(&mut self, fd: i64) -> Option<String> {
         match self.vfs.sock(fd).ok()? {
             crate::ipc::Sock::Connected { peer, .. } => peer.clone(),
@@ -5021,12 +5152,21 @@ impl Process {
         Ok((buf, fds))
     }
 
+    /// `SO_COOKIE`: a number for the socket (by process and descriptor).
+    fn sock_cookie(&self, fd: i64) -> [u8; 8] {
+        (self.pid << 20 | fd as u64).to_le_bytes()
+    }
+
     fn getsockopt(&mut self, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
+        let tcp = self.vfs.tcp_family(fd);
         let s = self.vfs.sock(fd)?;
         let (stype, listening) = (s.stype(), matches!(s, crate::ipc::Sock::Listening(_)));
         let val: Vec<u8> = match (a[1], a[2]) {
             (1, 3) => (stype as i32).to_le_bytes().to_vec(),                        // SO_TYPE
             (1, 7) | (1, 8) => (crate::ipc::PIPE_CAP as i32).to_le_bytes().to_vec(), // SO_SNDBUF, SO_RCVBUF
+            (1, 38) => (if tcp.is_some() { 6i32 } else { 0 }).to_le_bytes().to_vec(), // SO_PROTOCOL
+            (1, 39) => (tcp.unwrap_or(1) as i32).to_le_bytes().to_vec(),            // SO_DOMAIN
+            (1, 57) => self.sock_cookie(fd).to_vec(),                               // SO_COOKIE
             (1, 30) => (listening as i32).to_le_bytes().to_vec(),                   // SO_ACCEPTCONN
             (1, 17) => {
                 // SO_PEERCRED: { pid, uid, gid } (the peer is in this guest: uid 0)
@@ -5046,7 +5186,6 @@ impl Process {
     /// be bound and configured but reach nothing; raw sockets carry
     /// netfilter's table interface (`iptables`).
     fn inet_call(&mut self, n: u64, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
-        const ENETUNREACH: i64 = 101;
         const SOL_IP: u64 = 0;
         const SOL_IPV6: u64 = 41;
         let (family, stype) = self.vfs.inet_of(fd).ok_or(EBADF)?;
@@ -5089,9 +5228,34 @@ impl Process {
                 self.write_bytes(a[4], &(ans.len() as u32).to_le_bytes())?;
                 Ok(0)
             }
+            // netd's check that its getsockopt program is attached, and what
+            // that program answers on this kernel version: the 8 bytes it
+            // keeps for the socket (none yet), or refusal of a short buffer.
+            nr::GETSOCKOPT if (a[1], a[2]) == (1, 0x0ad0_1d01) => {
+                if self.read_u32(a[4])? < 8 {
+                    return Err(EPERM);
+                }
+                self.write_bytes(a[3], &[0; 8])?;
+                self.write_bytes(a[4], &8u32.to_le_bytes())?;
+                Ok(0)
+            }
+            nr::GETSOCKOPT if (a[1], a[2]) == (1, 57) => {
+                if self.read_u32(a[4])? < 8 {
+                    return Err(EINVAL);
+                }
+                self.write_bytes(a[3], &self.sock_cookie(fd))?;
+                self.write_bytes(a[4], &8u32.to_le_bytes())?;
+                Ok(0)
+            }
             _ => {
-                // SO_TYPE, and 0 for the rest (SO_ERROR included).
-                let val = if (a[1], a[2]) == (1, 3) { stype as i32 } else { 0 };
+                // SO_TYPE, SO_PROTOCOL, SO_DOMAIN, and 0 for the rest
+                // (SO_ERROR included).
+                let val = match (a[1], a[2]) {
+                    (1, 3) => stype as i32,
+                    (1, 38) if stype == 2 => 17, // UDP
+                    (1, 39) => family as i32,
+                    _ => 0,
+                };
                 let cap = self.read_u32(a[4])? as usize;
                 self.write_bytes(a[3], &val.to_le_bytes()[..4.min(cap)])?;
                 self.write_bytes(a[4], &(4.min(cap) as u32).to_le_bytes())?;
