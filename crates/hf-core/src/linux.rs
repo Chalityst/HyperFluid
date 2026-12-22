@@ -3462,6 +3462,15 @@ impl Process {
                 o.publish();
                 self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
             }
+            18 => {
+                // BPF_BTF_LOAD
+                let size = u32_at(16) as u64;
+                if size > 16 << 20 {
+                    return Err(E2BIG);
+                }
+                let o = crate::bpf::load_btf(self.read_bytes(u64_at(0), size)?)?;
+                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
+            }
             // BPF_{PROG,MAP}_GET_NEXT_ID, _GET_FD_BY_ID
             11 | 12 => {
                 let id = crate::bpf::id_after(cmd == 12, u32_at(0)).ok_or(ENOENT)?;
@@ -3516,6 +3525,13 @@ impl Process {
                 let info = match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
                     Obj::Map(m) => m.borrow().info(),
                     Obj::Prog(p) | Obj::Link(p) => p.info(),
+                    // struct bpf_btf_info: btf, btf_size, id
+                    Obj::Btf(id, data) => {
+                        let mut i = vec![0u8; 16];
+                        i[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                        i[12..16].copy_from_slice(&id.to_le_bytes());
+                        i
+                    }
                 };
                 let n = (u32_at(4) as usize).min(info.len());
                 self.write_bytes(u64_at(8), &info[..n])?;

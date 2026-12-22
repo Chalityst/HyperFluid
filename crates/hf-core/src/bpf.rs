@@ -75,7 +75,11 @@ pub struct Map {
 
 impl Map {
     pub fn new(ty: u32, key_size: u32, value_size: u32, max_entries: u32, flags: u32, name: [u8; 16]) -> Result<Map, i64> {
-        if max_entries == 0 {
+        // Storage attached to an object (cgroup, socket, inode, task) has no
+        // size of its own; queues, stacks and bloom filters have no keys.
+        let storage = matches!(ty, 19 | 21 | 24 | 28 | 29 | 32);
+        let keyless = matches!(ty, 22 | 23 | 30);
+        if (max_entries == 0) != storage {
             return Err(EINVAL);
         }
         let ring = if ty == MAP_RINGBUF {
@@ -85,7 +89,7 @@ impl Map {
             }
             Some(Shm::new(2 * PAGE + n, "bpf_ringbuf"))
         } else {
-            if value_size == 0 || (key_size == 0) || key_size > 512 || value_size > 1 << 20 {
+            if value_size == 0 || (key_size == 0) != keyless || key_size > 512 || value_size > 1 << 20 {
                 return Err(EINVAL);
             }
             if Self::is_array_type(ty) && key_size != 4 {
@@ -236,6 +240,9 @@ impl Prog {
         b[0..4].copy_from_slice(&self.ty.to_le_bytes());
         b[4..8].copy_from_slice(&self.id.to_le_bytes());
         b[8..16].copy_from_slice(&self.tag);
+        // jited_prog_len: programs are never run here (there are no packets),
+        // but Android's loader stops the boot over one that isn't compiled.
+        b[16..20].copy_from_slice(&(self.insns * 8).to_le_bytes());
         b[20..24].copy_from_slice(&(self.insns * 8).to_le_bytes()); // xlated_prog_len
         b[64..80].copy_from_slice(&self.name);
         b
@@ -249,6 +256,16 @@ pub enum Obj {
     Prog(Rc<Prog>),
     /// A link or raw tracepoint: attaches a program (to nothing, here).
     Link(Rc<Prog>),
+    /// Type information (BTF): its id and its bytes.
+    Btf(u32, Rc<Vec<u8>>),
+}
+
+/// `BPF_BTF_LOAD`: kept as it is, after a look at the header.
+pub fn load_btf(data: Vec<u8>) -> Result<Obj, i64> {
+    if data.len() < 24 || data[..2] != [0x9f, 0xeb] {
+        return Err(EINVAL);
+    }
+    Ok(Obj::Btf(next_id(), Rc::new(data)))
 }
 
 thread_local! {
@@ -262,8 +279,7 @@ impl Obj {
         match self {
             Obj::Prog(p) => Some((p.id, false)),
             Obj::Map(m) => Some((m.borrow().id, true)),
-            #[allow(unreachable_patterns)]
-            _ => None,
+            Obj::Btf(..) | Obj::Link(_) => None,
         }
     }
 
@@ -273,8 +289,7 @@ impl Obj {
         let weak: std::rc::Weak<dyn std::any::Any> = match self {
             Obj::Prog(p) => { let w = std::rc::Rc::downgrade(p); w }
             Obj::Map(m) => { let w = std::rc::Rc::downgrade(m); w }
-            #[allow(unreachable_patterns)]
-            _ => return,
+            Obj::Btf(..) | Obj::Link(_) => return,
         };
         ALL.with(|a| {
             let mut a = a.borrow_mut();
@@ -298,6 +313,12 @@ pub fn by_id(map: bool, id: u32) -> Option<Obj> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_maps_have_no_size() {
+        assert!(Map::new(24, 4, 8, 0, 1, [0; 16]).is_ok() && Map::new(24, 4, 8, 5, 1, [0; 16]).is_err());
+        assert!(Map::new(22, 0, 8, 5, 0, [0; 16]).is_ok() && Map::new(1, 0, 8, 5, 0, [0; 16]).is_err());
+    }
 
     #[test]
     fn hash_map_semantics() {

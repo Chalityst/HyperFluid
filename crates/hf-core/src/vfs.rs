@@ -2328,6 +2328,7 @@ impl Vfs {
             crate::bpf::Obj::Map(_) => "anon_inode:bpf-map",
             crate::bpf::Obj::Prog(_) => "anon_inode:bpf-prog",
             crate::bpf::Obj::Link(_) => "anon_inode:bpf_link",
+            crate::bpf::Obj::Btf(..) => "anon_inode:btf",
         };
         self.install_node(Node::Bpf(obj), name, if cloexec { O_CLOEXEC } else { 0 })
     }
