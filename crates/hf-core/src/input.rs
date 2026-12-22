@@ -1,5 +1,6 @@
-//! Input devices: a touchscreen (`/dev/input/event0`) and a keyboard
-//! (`/dev/input/event1`), driven by the mouse and keys of the display
+//! Input devices: a touchscreen (`/dev/input/event0`), a keyboard
+//! (`/dev/input/event1`) and, in desktop mode, a mouse
+//! (`/dev/input/event2`), driven by the mouse and keys of the display
 //! window.
 //!
 //! The window's messages arrive as [`Host`] events ([`post`]) while the
@@ -8,10 +9,13 @@
 //!
 //! - Left button: a finger. Wheel: a finger that drags. Right button: Back.
 //!   Middle button: Home.
+//!   (In desktop mode they are a mouse's instead: see [`Mouse`].)
 //! - Keys go by their position (scan codes), so Android's keyboard layout
 //!   decides what they type. Escape is Back.
 //!
 //! `HF_INPUT=1` takes input while the window is hidden (`HF_DISPLAY=0`).
+//! `HF_CURSOR=1` keeps the host's cursor over the window in desktop mode,
+//! beside the pointer Android draws.
 
 use crate::waits::{changed, key_of};
 use std::cell::{Cell, RefCell};
@@ -25,10 +29,23 @@ const ENOENT: i64 = 2;
 // Event types and codes (linux/input-event-codes.h).
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 const EV_REP: u16 = 0x14;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+const REL_HWHEEL: u16 = 6;
+const REL_WHEEL: u16 = 8;
+const REL_WHEEL_HI_RES: u16 = 0x0b;
+const REL_HWHEEL_HI_RES: u16 = 0x0c;
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+/// The thumb buttons: Android makes them Back and Forward.
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
 const BTN_TOUCH: u16 = 0x14a;
 const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
@@ -37,6 +54,7 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_PRESSURE: u16 = 0x3a;
 const KEY_BACK: u16 = 158;
 const KEY_HOMEPAGE: u16 = 172;
+const INPUT_PROP_POINTER: u16 = 0;
 const INPUT_PROP_DIRECT: u16 = 1;
 /// Keys the keyboard has besides 1..=88 (the main block).
 const MORE_KEYS: &[u16] = &[96, 97, 98, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 117, 119, 125, 126, 127, KEY_BACK, KEY_HOMEPAGE];
@@ -44,6 +62,13 @@ const MORE_KEYS: &[u16] = &[96, 97, 98, 100, 102, 103, 104, 105, 106, 107, 108, 
 /// A descriptor's queue holds this many events; then the reader has fallen
 /// behind and gets SYN_DROPPED.
 const QUEUE: usize = 4096;
+
+/// Pixel `at` of a window `of` this many pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub at: [i32; 2],
+    pub of: [i32; 2],
+}
 
 /// What happened in the window. Positions are fractions of the display.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +78,16 @@ pub enum Host {
     Up,
     /// Wheel notches (up is positive), at a position.
     Wheel(f32, f32, f32),
+    /// Desktop mode: the mouse is here,
+    MouseMove(Spot),
+    /// one of its buttons (`BTN_*`) went down or up,
+    Button(u16, bool, Spot),
+    /// its wheel turned (right and up are positive; 120 to a notch),
+    Scroll(i32, i32, Spot),
+    /// it left the window,
+    MouseLeave,
+    /// or the window lost hold of it: no button stays pressed.
+    MouseLost,
     /// A Linux key code and whether it is down.
     Key(u16, bool),
     /// The window lost the focus: nothing stays pressed.
@@ -64,6 +99,7 @@ pub enum Host {
 pub enum Kind {
     Touch,
     Keyboard,
+    Mouse,
 }
 
 pub type Ref = Rc<RefCell<Client>>;
@@ -87,7 +123,39 @@ struct State {
     /// A wheel's drag: how far it has yet to go (pixels), and when it last
     /// moved (host ns).
     wheel: Option<(f32, u64)>,
+    mouse: Mouse,
 }
+
+/// The desktop's mouse: a plain relative one (`BTN_MOUSE`, `REL_X`,
+/// `REL_Y`), since that is all Android 14's EventHub classes as a cursor.
+/// Absolute axes need `BTN_TOUCH` to count at all, and then make a
+/// touchscreen (no pointer, no wheel, not `SOURCE_MOUSE`), a pen, or a
+/// touchpad, which is relative again.
+///
+/// Android's pointer still stands exactly where the host's does:
+///
+/// - No acceleration. Android scales motion by its speed over the events'
+///   own times. An event at the same time as the last replaces it, and one
+///   more than 40 ms after it starts afresh; either way one sample is left,
+///   which has no speed, and the scale is 1. So events keep the time of the
+///   first for [`HOLD`].
+/// - No drift. The pointer stops at the display's edges, so a push far past
+///   a corner puts it in a known place. That happens whenever its place is
+///   not known (`at` is `None`), as on entering the window, and motion that
+///   ends at an edge is a push past that edge.
+#[derive(Default)]
+struct Mouse {
+    /// Where Android's pointer is.
+    at: Option<(i32, i32)>,
+    buttons: BTreeSet<u16>,
+    /// The time events have now.
+    stamp: Option<Now>,
+    /// Parts of a notch not yet reported, across and up.
+    wheel: [i32; 2],
+}
+
+/// Longer than the 40 ms after which Android takes a pointer as stopped.
+const HOLD: u64 = 41_000_000;
 
 thread_local! {
     static POSTED: RefCell<VecDeque<Host>> = const { RefCell::new(VecDeque::new()) };
@@ -95,17 +163,37 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
     /// The window is on show (or `HF_INPUT=1`).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Android has read the mouse's events, so it draws a pointer.
+    static POINTER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Is this a desktop, with a mouse (`HF_MODE=desktop`)?
+pub fn desktop() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("HF_MODE").is_ok_and(|v| v == "desktop"))
+}
+
+/// Does Android's pointer take the place of the host's cursor?
+pub fn hides_cursor() -> bool {
+    desktop() && POINTER.with(Cell::get) && std::env::var("HF_CURSOR").map_or(true, |v| v != "1")
 }
 
 /// The files of `/dev/input`.
-pub const FILES: [&str; 2] = ["event0", "event1"];
+pub fn files() -> &'static [&'static str] {
+    files_of(desktop())
+}
+
+fn files_of(desktop: bool) -> &'static [&'static str] {
+    if desktop { &["event0", "event1", "event2"] } else { &["event0", "event1"] }
+}
 
 pub fn kind(path: &str) -> Option<Kind> {
-    match path.strip_prefix("/dev/input/")? {
-        "event0" => Some(Kind::Touch),
-        "event1" => Some(Kind::Keyboard),
-        _ => None,
-    }
+    kind_of(path, desktop())
+}
+
+fn kind_of(path: &str, desktop: bool) -> Option<Kind> {
+    let i = files_of(desktop).iter().position(|f| path.strip_prefix("/dev/input/") == Some(f))?;
+    Some([Kind::Touch, Kind::Keyboard, Kind::Mouse][i])
 }
 
 /// The display window exists; `shown`: it is on the screen.
@@ -136,6 +224,9 @@ pub fn open(kind: Kind) -> Ref {
         l.retain(|w| w.strong_count() > 0);
         l.push(Rc::downgrade(&c));
     });
+    if kind == Kind::Mouse {
+        STATE.with(|s| s.borrow_mut().mouse.at = None); // (what came before is lost on it)
+    }
     c
 }
 
@@ -148,7 +239,10 @@ pub struct Now {
     pub host: u64,
 }
 
-fn emit(kind: Kind, now: Now, events: &[(u16, u16, i32)]) {
+/// Give events to a device's readers. False if one had fallen behind and
+/// lost some.
+fn emit(kind: Kind, now: Now, events: &[(u16, u16, i32)]) -> bool {
+    let mut kept = true;
     CLIENTS.with(|l| {
         for c in l.borrow().iter().filter_map(Weak::upgrade) {
             let mut c = c.borrow_mut();
@@ -166,6 +260,7 @@ fn emit(kind: Kind, now: Now, events: &[(u16, u16, i32)]) {
                 b
             };
             if c.queue.len() + events.len() > QUEUE {
+                kept = false;
                 c.queue.clear();
                 c.queue.push_back(record(&(EV_SYN, SYN_DROPPED, 0)));
             }
@@ -175,6 +270,110 @@ fn emit(kind: Kind, now: Now, events: &[(u16, u16, i32)]) {
             changed(key_of(&*c));
         }
     });
+    kept
+}
+
+impl Spot {
+    /// The display's pixel here: the one under the middle of the window's,
+    /// and the window's edges are the display's.
+    fn pixel(self) -> (i32, i32) {
+        let d = crate::device::current();
+        let f = |i: i32, of: i32, n: u32| match i {
+            i if i <= 0 => 0,
+            i if i >= of - 1 => n as i32 - 1,
+            i => ((2 * i as i64 + 1) * n as i64 / (2 * of as i64)) as i32,
+        };
+        (f(self.at[0], self.of[0], d.width), f(self.at[1], self.of[1], d.height))
+    }
+}
+
+impl Mouse {
+    /// (After a loss Android's pointer may be anywhere.)
+    fn emit(&mut self, now: Now, events: &[(u16, u16, i32)]) {
+        let t = match self.stamp {
+            Some(t) if now.mono < t.mono + HOLD => t,
+            _ => now,
+        };
+        self.stamp = Some(t);
+        if !emit(Kind::Mouse, t, events) {
+            self.at = None;
+        }
+    }
+
+    fn go(&mut self, to: (i32, i32), now: Now) {
+        let d = crate::device::current();
+        let (w, h) = (d.width as i32, d.height as i32);
+        let from = match self.at {
+            Some(at) => at,
+            None => {
+                self.at = Some((0, 0));
+                self.emit(now, &[(EV_REL, REL_X, -2 * w), (EV_REL, REL_Y, -2 * h)]);
+                (0, 0)
+            }
+        };
+        let known = self.at.is_some();
+        let by = |from: i32, to: i32, n: i32| match to {
+            _ if from == to => 0,
+            0 => -n,
+            to if to == n - 1 => n,
+            to => to - from,
+        };
+        self.at = known.then_some(to);
+        let moves = [(EV_REL, REL_X, by(from.0, to.0, w)), (EV_REL, REL_Y, by(from.1, to.1, h))];
+        let moves: Vec<_> = moves.into_iter().filter(|m| m.2 != 0).collect();
+        if !moves.is_empty() {
+            self.emit(now, &moves);
+        }
+    }
+
+    fn button(&mut self, code: u16, down: bool, now: Now) {
+        let change = if down { self.buttons.insert(code) } else { self.buttons.remove(&code) };
+        if change {
+            self.emit(now, &[(EV_KEY, code, down as i32)]);
+        }
+    }
+
+    fn let_go(&mut self, now: Now) {
+        while let Some(&b) = self.buttons.first() {
+            self.button(b, false, now);
+        }
+    }
+
+    /// The wheel, as Linux reports a fine one: every part of a notch
+    /// (`_HI_RES`), and the notches as they fill up. (Android 14 reads only
+    /// whole notches.)
+    fn scroll(&mut self, by: [i32; 2], now: Now) {
+        let mut events = Vec::new();
+        for (i, (notch, fine)) in [(REL_HWHEEL, REL_HWHEEL_HI_RES), (REL_WHEEL, REL_WHEEL_HI_RES)].into_iter().enumerate() {
+            let (by, sum) = (by[i], &mut self.wheel[i]);
+            if by == 0 {
+                continue;
+            }
+            if *sum != 0 && (*sum > 0) != (by > 0) {
+                *sum = 0; // it turned back
+            }
+            *sum += by;
+            events.push((EV_REL, fine, by));
+            if *sum / 120 != 0 {
+                events.push((EV_REL, notch, *sum / 120));
+                *sum %= 120;
+            }
+        }
+        if !events.is_empty() {
+            self.emit(now, &events);
+        }
+    }
+
+    /// The host's cursor left. A mouse has no event for that; Android's
+    /// pointer goes to the right edge, which takes it out of sight and off
+    /// what it hovered over.
+    fn leave(&mut self, now: Now) {
+        self.wheel = [0; 2];
+        if let (Some((_, y)), true) = (self.at, self.buttons.is_empty()) {
+            self.go((crate::device::current().width as i32 - 1, y), now);
+            self.at = None;
+        }
+    }
 }
 
 impl State {
@@ -270,9 +469,21 @@ pub fn deliver(now: Now) -> bool {
                         None => {}
                     }
                 }
+                Host::MouseMove(p) => s.mouse.go(p.pixel(), now),
+                Host::Button(code, down, p) => {
+                    s.mouse.go(p.pixel(), now);
+                    s.mouse.button(code, down, now);
+                }
+                Host::Scroll(x, y, p) => {
+                    s.mouse.go(p.pixel(), now);
+                    s.mouse.scroll([x, y], now);
+                }
+                Host::MouseLeave => s.mouse.leave(now),
+                Host::MouseLost => s.mouse.let_go(now),
                 Host::Key(code, down) => s.key(code, down, now),
                 Host::Release => {
                     s.lift(now);
+                    s.mouse.let_go(now);
                     for k in std::mem::take(&mut s.keys) {
                         emit(Kind::Keyboard, now, &[(EV_KEY, k, 0)]);
                     }
@@ -355,6 +566,9 @@ impl Client {
         }
         self.gen += 1;
         changed(key_of(self));
+        if self.kind == Kind::Mouse {
+            POINTER.with(|p| p.set(true));
+        }
         Ok(n * 24)
     }
 
@@ -376,22 +590,31 @@ impl Client {
     /// that set something.
     pub fn ioctl(&mut self, cmd: u64, arg: impl Fn(u64) -> Result<Vec<u8>, i64>) -> Result<Reply, i64> {
         let (nr, size) = (cmd & 0xff, (cmd >> 16 & 0x3fff) as usize);
-        let touch = self.kind == Kind::Touch;
+        let (touch, mouse) = (self.kind == Kind::Touch, self.kind == Kind::Mouse);
         let axes = [ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, ABS_MT_PRESSURE];
         let text = |s: &str| [s.as_bytes(), &[0]].concat();
         let state = |f: &dyn Fn(&State) -> Vec<u8>| STATE.with(|s| f(&s.borrow()));
         let mut data = match nr {
             0x01 => 0x01_0001i32.to_le_bytes().to_vec(), // EVIOCGVERSION
             // EVIOCGID: a virtual bus (an internal device), vendor, product, version
-            0x02 => [6u16, 0x4846, if touch { 1 } else { 2 }, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            0x02 => [6u16, 0x4846, match self.kind { Kind::Touch => 1, Kind::Keyboard => 2, Kind::Mouse => 3 }, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
             0x03 if cmd >> 30 == 1 => return Ok(Reply::Done), // EVIOCSREP
-            0x03 if !touch => [250u32, 33].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            0x03 if self.kind == Kind::Keyboard => [250u32, 33].iter().flat_map(|v| v.to_le_bytes()).collect(),
             // The touchscreen has the emulator's name: its settings in
             // the image (/vendor/usr/idc) make it the display's own.
-            0x06 => text(if touch { "virtio_input_multi_touch_1" } else { "HyperFluid Keyboard" }),
-            0x07 => text(if touch { "virtio_input_multi_touch_1/input0" } else { "hyperfluid/keyboard" }),
+            0x06 => text(match self.kind {
+                Kind::Touch => "virtio_input_multi_touch_1",
+                Kind::Keyboard => "HyperFluid Keyboard",
+                Kind::Mouse => "HyperFluid Mouse",
+            }),
+            0x07 => text(match self.kind {
+                Kind::Touch => "virtio_input_multi_touch_1/input0",
+                Kind::Keyboard => "hyperfluid/keyboard",
+                Kind::Mouse => "hyperfluid/mouse",
+            }),
             0x08 => return Err(ENOENT),
-            0x09 => bits(touch.then_some(INPUT_PROP_DIRECT), 31),
+            0x09 => bits(touch.then_some(INPUT_PROP_DIRECT).or(mouse.then_some(INPUT_PROP_POINTER)), 31),
+            0x0a if mouse => return Err(EINVAL),
             0x0a => {
                 // EVIOCGMTSLOTS: a code, and gets its value in each slot
                 let code = u32::from_le_bytes(arg(4)?.try_into().unwrap()) as u16;
@@ -413,10 +636,20 @@ impl Client {
                 }
                 b
             }
-            0x18 => state(&|s| if touch { bits(s.finger.map(|_| BTN_TOUCH), 0x2ff) } else { bits(s.keys.iter().copied(), 0x2ff) }),
+            0x18 => state(&|s| match self.kind {
+                Kind::Touch => bits(s.finger.map(|_| BTN_TOUCH), 0x2ff),
+                Kind::Keyboard => bits(s.keys.iter().copied(), 0x2ff),
+                Kind::Mouse => bits(s.mouse.buttons.iter().copied(), 0x2ff),
+            }),
             0x19..=0x1b => vec![0; 8], // LEDs, sounds, switches: none on
-            0x20 => bits(if touch { vec![EV_SYN, EV_KEY, EV_ABS] } else { vec![EV_SYN, EV_KEY, EV_REP] }, 0x1f),
+            0x20 => bits([EV_SYN, EV_KEY, match self.kind {
+                Kind::Touch => EV_ABS,
+                Kind::Keyboard => EV_REP,
+                Kind::Mouse => EV_REL,
+            }], 0x1f),
             0x21 if touch => bits([BTN_TOUCH], 0x2ff),
+            0x21 if mouse => bits(BTN_LEFT..=BTN_EXTRA, 0x2ff),
+            0x22 if mouse => bits([REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES], 0x0f),
             0x21 => bits((1..=88).filter(|k| *k != 84 && *k != 85).chain(MORE_KEYS.iter().copied()), 0x2ff),
             0x23 if touch => bits(axes, 0x3f),
             0x22..=0x3f => vec![0; size.min(96)], // no codes of the other types
@@ -529,5 +762,219 @@ mod tests {
         assert!([16, 21, 30, 57, 28, 103, KEY_BACK, KEY_HOMEPAGE].iter().all(|&c| has(&keys, c)), "Q, Y, A, space, enter, ...");
         assert!(!has(&keys, BTN_TOUCH) && query(&k, 0x23, 8) == [0; 8]);
         assert_eq!(query(&t, 0x06, 256), b"virtio_input_multi_touch_1\0");
+    }
+
+    /// The mouse's events as Android's cursor takes them: the pointer's
+    /// place after each report, and the other events. Checks that no two
+    /// times are such that Android would work out a speed from them.
+    #[derive(Default)]
+    struct Cursor {
+        at: (i32, i32),
+        last: u64,
+    }
+
+    impl Cursor {
+        fn read(&mut self, c: &Ref) -> Vec<(i32, i32, Vec<(u16, u16, i32)>)> {
+            let d = crate::device::current();
+            let (mut by, mut rest, mut out) = ((0, 0), Vec::new(), Vec::new());
+            let mut b = [0u8; 24];
+            while c.borrow_mut().read(&mut b).is_ok() {
+                let n = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                let t = n(0) * 1_000_000 + n(8);
+                assert!(t == self.last || t > self.last + 40_000, "{} then {t} us", self.last);
+                self.last = t;
+                match (u16::from_le_bytes([b[16], b[17]]), u16::from_le_bytes([b[18], b[19]]), i32::from_le_bytes(b[20..].try_into().unwrap())) {
+                    (EV_REL, REL_X, v) => by.0 = v,
+                    (EV_REL, REL_Y, v) => by.1 = v,
+                    (EV_SYN, SYN_REPORT, _) => {
+                        self.at.0 = (self.at.0 + by.0).clamp(0, d.width as i32 - 1);
+                        self.at.1 = (self.at.1 + by.1).clamp(0, d.height as i32 - 1);
+                        by = (0, 0);
+                        out.push((self.at.0, self.at.1, std::mem::take(&mut rest)));
+                    }
+                    e => rest.push(e),
+                }
+            }
+            out
+        }
+    }
+
+    /// A pixel of a window as large as the display.
+    fn spot(x: i32, y: i32) -> Spot {
+        let d = crate::device::current();
+        Spot { at: [x, y], of: [d.width as i32, d.height as i32] }
+    }
+
+    fn at_ms(ms: u64) -> Now {
+        Now { mono: 5_000_000_000 + ms * 1_000_000, real: 9_000_000_000 + ms * 1_000_000, host: ms * 1_000_000 }
+    }
+
+    #[test]
+    fn the_mouse_is_there_on_a_desktop_only() {
+        assert_eq!(kind_of("/dev/input/event2", true), Some(Kind::Mouse));
+        assert_eq!(kind_of("/dev/input/event2", false), None);
+        assert_eq!((files_of(true).len(), files_of(false).len()), (3, 2));
+        let (m, has) = (open(Kind::Mouse), |b: &[u8], c: u16| b[c as usize / 8] >> (c % 8) & 1 == 1);
+        // EventHub: BTN_MOUSE, REL_X and REL_Y make a cursor; no key, touch
+        // or gamepad button may make it more than that.
+        let (keys, rel) = (query(&m, 0x21, 96), query(&m, 0x22, 8));
+        assert_eq!((0..768).filter(|&c| has(&keys, c)).collect::<Vec<_>>(), (BTN_LEFT..=BTN_EXTRA).collect::<Vec<_>>());
+        assert!([REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES].iter().all(|&c| has(&rel, c)));
+        assert_eq!(query(&m, 0x23, 8), [0; 8]);
+        assert!(has(&query(&m, 0x20, 4), EV_REL) && !has(&query(&m, 0x20, 4), EV_ABS) && !has(&query(&m, 0x09, 4), INPUT_PROP_DIRECT));
+        assert_eq!(query(&m, 0x06, 79), b"HyperFluid Mouse\0");
+        assert!(m.borrow_mut().ioctl(2 << 30 | 24 << 16 | 0x4540, |_| Err(EINVAL)).is_err(), "no ABS_X");
+    }
+
+    #[test]
+    fn the_pointer_is_where_the_cursor_is() {
+        let (m, t) = (open(Kind::Mouse), open(Kind::Touch));
+        // Android's pointer starts anywhere.
+        let mut c = Cursor { at: (333, 444), last: 0 };
+        for i in 0..400i32 {
+            let (x, y) = (100 + i * 37 % 600, 200 + i * 91 % 700);
+            post(Host::MouseMove(spot(x, y)));
+            deliver(at_ms(i as u64 * 7));
+            let got = c.read(&m);
+            assert_eq!(got.last().unwrap(), &(x, y, vec![]));
+            assert_eq!(got.len(), if i == 0 { 2 } else { 1 }, "over a corner at first only");
+        }
+        // Knocked off its place, it is right again after an edge.
+        c.at = (5, 6);
+        let d = crate::device::current();
+        let w = d.width as i32;
+        for (x, y) in [(w - 1, 50), (60, 0), (300, 301)] {
+            post(Host::MouseMove(spot(x, y)));
+        }
+        deliver(at_ms(5000));
+        assert_eq!(c.read(&m).last().unwrap(), &(300, 301, vec![]));
+        assert!(!t.borrow().readable() && POINTER.with(Cell::get));
+    }
+
+    #[test]
+    fn a_scaled_window_reaches_every_edge() {
+        let d = crate::device::current();
+        let (w, h) = (d.width as i32, d.height as i32);
+        for of in [[w, h], [w / 3, h / 3], [w * 2, h * 2], [401, 777]] {
+            let p = |x, y| Spot { at: [x, y], of }.pixel();
+            assert_eq!(p(0, 0), (0, 0));
+            assert_eq!(p(of[0] - 1, of[1] - 1), (w - 1, h - 1));
+            assert_eq!(p(-50, of[1] + 50), (0, h - 1), "a drag outside");
+            assert!((1..of[0]).all(|x| p(x, 0).0 >= p(x - 1, 0).0));
+        }
+        assert!((0..w).all(|x| spot(x, 0).pixel().0 == x));
+    }
+
+    #[test]
+    fn clicks_drags_and_letting_go() {
+        let m = open(Kind::Mouse);
+        let mut c = Cursor::default();
+        post(Host::MouseMove(spot(10, 20)));
+        deliver(at_ms(0));
+        c.read(&m);
+        for e in [
+            Host::Button(BTN_LEFT, true, spot(30, 40)),
+            Host::MouseMove(spot(50, 60)),
+            Host::MouseLeave, // (held: it stays)
+            Host::Button(BTN_RIGHT, true, spot(50, 60)),
+            Host::Button(BTN_LEFT, false, spot(70, 60)),
+        ] {
+            post(e);
+        }
+        deliver(at_ms(9));
+        let key = |b, v| vec![(EV_KEY, b, v)];
+        assert_eq!(c.read(&m), [
+            (30, 40, vec![]),
+            (30, 40, key(BTN_LEFT, 1)),
+            (50, 60, vec![]),
+            (50, 60, key(BTN_RIGHT, 1)),
+            (70, 60, vec![]),
+            (70, 60, key(BTN_LEFT, 0)),
+        ]);
+        assert_eq!(query(&m, 0x18, 96)[BTN_RIGHT as usize / 8], 2, "still held");
+        // The window loses the focus; the button's own release is no news.
+        for e in [Host::Release, Host::MouseLost, Host::Button(BTN_RIGHT, false, spot(70, 60)), Host::Button(BTN_SIDE, true, spot(70, 60)), Host::MouseLost] {
+            post(e);
+        }
+        deliver(at_ms(100));
+        assert_eq!(c.read(&m), [(70, 60, key(BTN_RIGHT, 0)), (70, 60, key(BTN_SIDE, 1)), (70, 60, key(BTN_SIDE, 0))]);
+    }
+
+    #[test]
+    fn the_mouse_wheel_and_leaving() {
+        let m = open(Kind::Mouse);
+        let mut c = Cursor::default();
+        post(Host::Scroll(0, 120, spot(10, 20)));
+        deliver(at_ms(0));
+        assert_eq!(c.read(&m).last().unwrap(), &(10, 20, vec![(EV_REL, REL_WHEEL_HI_RES, 120), (EV_REL, REL_WHEEL, 1)]));
+        for (x, y) in [(0, -80), (0, -80), (0, 30), (-240, 0)] {
+            post(Host::Scroll(x, y, spot(10, 20)));
+        }
+        deliver(at_ms(20));
+        let got: Vec<_> = c.read(&m).into_iter().map(|e| e.2).collect();
+        assert_eq!(got, [
+            vec![(EV_REL, REL_WHEEL_HI_RES, -80)],
+            vec![(EV_REL, REL_WHEEL_HI_RES, -80), (EV_REL, REL_WHEEL, -1)],
+            vec![(EV_REL, REL_WHEEL_HI_RES, 30)],
+            vec![(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)],
+        ]);
+        let w = crate::device::current().width as i32;
+        post(Host::MouseLeave);
+        post(Host::MouseLeave);
+        deliver(at_ms(100));
+        assert_eq!(c.read(&m), [(w - 1, 20, vec![])]);
+        post(Host::MouseMove(spot(11, 12)));
+        deliver(at_ms(120));
+        assert_eq!(c.read(&m), [(0, 0, vec![]), (11, 12, vec![])], "entering");
+    }
+
+    #[test]
+    fn a_reader_that_fell_behind_finds_the_pointer_again() {
+        // (Different places in the queue for the loss to happen at.)
+        for n in QUEUE as i32 / 2 - 6..QUEUE as i32 / 2 + 6 {
+            let m = open(Kind::Mouse);
+            for i in 0..n {
+                post(Host::MouseMove(spot(100 + i % 2, 100)));
+            }
+            post(Host::MouseMove(spot(7, 8)));
+            deliver(at_ms(0));
+            // Like Android, take nothing between a loss and the next report.
+            let (mut at, mut by, mut skip) = ((900, 900), (0, 0), false);
+            loop {
+                let got = events(&m);
+                if got.is_empty() {
+                    break;
+                }
+                for e in got {
+                    match e {
+                        (EV_SYN, SYN_DROPPED, _) => (skip, by) = (true, (0, 0)),
+                        (EV_SYN, _, _) => {
+                            if !std::mem::take(&mut skip) {
+                                at = ((at.0 + by.0).max(0), (at.1 + by.1).max(0));
+                            }
+                            by = (0, 0);
+                        }
+                        (EV_REL, REL_X, v) => by.0 = v,
+                        (_, _, v) => by.1 = v,
+                    }
+                }
+            }
+            // (If the loss was the last thing, the next motion puts it right.)
+            let known = STATE.with(|s| s.borrow().mouse.at);
+            assert!(known.is_none() || (known, at) == (Some((7, 8)), (7, 8)), "{n}: {known:?} {at:?}");
+            post(Host::MouseMove(spot(9, 9)));
+            deliver(at_ms(100));
+            for e in events(&m) {
+                match e {
+                    (EV_REL, REL_X, v) => by.0 = v,
+                    (EV_REL, REL_Y, v) => by.1 = v,
+                    _ => {
+                        at = ((at.0 + by.0).max(0), (at.1 + by.1).max(0));
+                        by = (0, 0);
+                    }
+                }
+            }
+            assert_eq!(at, (9, 9), "{n}");
+        }
     }
 }

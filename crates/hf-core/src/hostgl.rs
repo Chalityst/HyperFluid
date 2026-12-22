@@ -76,6 +76,14 @@ mod win {
         b: i32,
     }
 
+    #[repr(C)]
+    struct TrackMouse {
+        size: u32,
+        flags: u32,
+        hwnd: Handle,
+        hover: u32,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -96,6 +104,8 @@ mod win {
         fn LoadCursorW(inst: Handle, name: usize) -> Handle;
         fn SetCapture(h: Handle) -> Handle;
         fn ReleaseCapture() -> i32;
+        fn SetCursor(c: Handle) -> Handle;
+        fn TrackMouseEvent(t: *mut TrackMouse) -> i32;
         fn ScreenToClient(h: Handle, p: *mut [i32; 2]) -> i32;
         fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const Handle, ms: u32, wake: u32, flags: u32) -> u32;
         fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
@@ -131,7 +141,87 @@ mod win {
         }
     }
 
+    /// The mouse's messages in desktop mode, where Android has a mouse of
+    /// its own. `None`: not one of them.
+    fn mouse(h: Handle, m: u32, w: usize, l: isize) -> Option<isize> {
+        thread_local! {
+            /// Windows will tell when the cursor leaves.
+            static TRACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let track = || {
+            let mut t = TrackMouse { size: size_of::<TrackMouse>() as u32, flags: 2, hwnd: h, hover: 0 }; // TME_LEAVE
+            TRACKED.set(unsafe { TrackMouseEvent(&mut t) } != 0);
+        };
+        let spot = |at: [i32; 2]| {
+            let mut r = Rect::default();
+            unsafe { GetClientRect(h, &mut r) };
+            input::Spot { at, of: [r.r - r.l, r.b - r.t] }
+        };
+        let point = [l as i16 as i32, (l >> 16) as i16 as i32];
+        let side = if w >> 16 & 1 != 0 { input::BTN_SIDE } else { input::BTN_EXTRA };
+        let (button, down) = match m {
+            0x0201 | 0x0203 => (input::BTN_LEFT, true), // WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
+            0x0202 => (input::BTN_LEFT, false),
+            0x0204 | 0x0206 => (input::BTN_RIGHT, true),
+            0x0205 => (input::BTN_RIGHT, false),
+            0x0207 | 0x0209 => (input::BTN_MIDDLE, true),
+            0x0208 => (input::BTN_MIDDLE, false),
+            0x020b | 0x020d => (side, true), // WM_XBUTTONDOWN
+            0x020c => (side, false),
+            0x0200 => {
+                // WM_MOUSEMOVE
+                if !TRACKED.get() {
+                    track();
+                }
+                input::post(Host::MouseMove(spot(point)));
+                return Some(0);
+            }
+            0x020a | 0x020e => {
+                // WM_MOUSEWHEEL, WM_MOUSEHWHEEL, at a point on the screen
+                let mut p = point;
+                unsafe { ScreenToClient(h, &mut p) };
+                let n = (w >> 16) as i16 as i32;
+                input::post(if m == 0x020a { Host::Scroll(0, n, spot(p)) } else { Host::Scroll(n, 0, spot(p)) });
+                return Some(0);
+            }
+            0x02a3 => {
+                // WM_MOUSELEAVE
+                TRACKED.set(false);
+                input::post(Host::MouseLeave);
+                return Some(0);
+            }
+            0x0215 => {
+                // WM_CAPTURECHANGED (our own ReleaseCapture sends it too)
+                input::post(Host::MouseLost);
+                return Some(0);
+            }
+            0x0020 if l & 0xffff == 1 && input::hides_cursor() => {
+                // WM_SETCURSOR over the client area
+                unsafe { SetCursor(std::ptr::null_mut()) };
+                return Some(1);
+            }
+            _ => return None,
+        };
+        input::post(Host::Button(button, down, spot(point)));
+        if down {
+            // Moves and the release come here wherever the cursor goes.
+            unsafe { SetCapture(h) };
+        } else if w & 0x73 == 0 {
+            // No button is left. (If the cursor is outside by now, this
+            // tracking ends at once with a WM_MOUSELEAVE.)
+            unsafe { ReleaseCapture() };
+            track();
+        }
+        // (Windows wants 1 for the side buttons.)
+        Some((m >= 0x020b) as isize)
+    }
+
     unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
+        if input::desktop() {
+            if let Some(r) = mouse(h, m, w, l) {
+                return r;
+            }
+        }
         // A point in the window as fractions of the display.
         let place = |p: [i32; 2]| {
             let mut r = Rect::default();
@@ -175,7 +265,13 @@ mod win {
                     input::post(Host::Key(k, m & 1 == 0));
                 }
             }
-            0x0008 => input::post(Host::Release), // WM_KILLFOCUS
+            0x0008 => {
+                // WM_KILLFOCUS
+                input::post(Host::Release);
+                if input::desktop() {
+                    unsafe { ReleaseCapture() };
+                }
+            }
             0x0010 => input::post(Host::Close),   // WM_CLOSE: the run ends
             _ => return unsafe { DefWindowProcW(h, m, w, l) },
         }

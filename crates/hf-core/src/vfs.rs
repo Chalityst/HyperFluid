@@ -812,7 +812,7 @@ impl Vfs {
             for sub in ["socket", "pts", "block", "input"] {
                 let _ = fs::create_dir(d.0.join(sub));
             }
-            for f in crate::input::FILES {
+            for f in crate::input::files() {
                 let _ = fs::write(d.0.join("input").join(f), ""); // (for listings)
             }
             let mut m = vec![("/dev".to_string(), Rc::new(d))];
