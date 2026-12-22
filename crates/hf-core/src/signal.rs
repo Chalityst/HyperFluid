@@ -177,8 +177,7 @@ pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &S
     }
     put(&mut b, SP, &cpu.sp().to_le_bytes());
     put(&mut b, PC, &cpu.pc.to_le_bytes());
-    let nzcv = (cpu.n as u64) << 31 | (cpu.z as u64) << 30 | (cpu.c as u64) << 29 | (cpu.v as u64) << 28;
-    put(&mut b, PSTATE, &nzcv.to_le_bytes());
+    put(&mut b, PSTATE, &pstate(cpu).to_le_bytes());
     put(&mut b, RESERVED, &FPSIMD_MAGIC.to_le_bytes());
     put(&mut b, RESERVED + 4, &(FPSIMD_SIZE as u32).to_le_bytes());
     put(&mut b, RESERVED + 8, &(cpu.fpsr as u32).to_le_bytes());
@@ -203,6 +202,11 @@ pub fn push_frame(m: &mut Machine, top: u64, sig: usize, origin: Origin, act: &S
     cpu.pc = act.handler;
     cpu.excl = None;
     Ok(())
+}
+
+/// The condition flags as `pstate` holds them (arm64).
+pub fn pstate(cpu: &crate::machine::Cpu) -> u64 {
+    (cpu.n as u64) << 31 | (cpu.z as u64) << 30 | (cpu.c as u64) << 29 | (cpu.v as u64) << 28
 }
 
 /// `rt_sigreturn`: restore the registers saved in the frame at sp. Returns

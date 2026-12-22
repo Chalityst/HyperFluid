@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 mod more;
+mod trace;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -225,6 +226,7 @@ mod nr {
     pub const GETRANDOM: u64 = 278;
     pub const MEMBARRIER: u64 = 283;
     pub const STATX: u64 = 291;
+    pub const PTRACE: u64 = 117;
     pub const RSEQ: u64 = 293;
     pub const MEMFD_CREATE: u64 = 279;
     pub const FACCESSAT2: u64 = 439;
@@ -319,6 +321,9 @@ enum TState {
     Runnable,
     Futex { addr: u64, bitset: u32, deadline: Option<u64> },
     Blocked(Block),
+    /// By its tracer. `rerun`: in the middle of a system call that waits,
+    /// which starts over.
+    Stopped { rerun: bool },
     Dead,
 }
 
@@ -524,6 +529,8 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// Traced threads, by id (see [`trace`]).
+    traces: BTreeMap<u64, trace::Trace>,
     /// What the open pidfds of each process share: readable once it ends.
     pidfds: std::collections::HashMap<u64, std::rc::Weak<std::cell::RefCell<crate::ipc::EventFd>>>,
     /// The mount namespace each process is in (none: `FIRST_NS`), and the
@@ -618,6 +625,7 @@ struct ProcInfo<'a> {
     cred: &'a Cred,
     /// Exited, not yet reaped.
     zombie: bool,
+    tracer: u64,
 }
 
 impl ProcInfo<'_> {
@@ -647,9 +655,9 @@ impl ProcInfo<'_> {
         let (u, g) = (self.cred.uid, self.cred.gid);
         let state = if self.zombie { "Z (zombie)" } else { "R (running)" };
         format!(
-            "Name:\t{}\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\n\
+            "Name:\t{}\nState:\t{state}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\n\
              Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\nVmRSS:\t   10240 kB\n",
-            self.comm(), self.pid, self.pid, self.ppid, u[0], u[1], u[2], u[1], g[0], g[1], g[2], g[1], self.threads
+            self.comm(), self.pid, self.pid, self.ppid, self.tracer, u[0], u[1], u[2], u[1], g[0], g[1], g[2], g[1], self.threads
         )
         .into_bytes()
     }
@@ -810,6 +818,7 @@ impl Process {
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
             pidfds: Default::default(),
+            traces: BTreeMap::new(),
             mnt_ns: Default::default(),
             last_ns: FIRST_NS,
             ptimers: Default::default(),
@@ -891,6 +900,7 @@ impl Process {
                     TState::Blocked(Block::Poll { waits, deadline }) => format!("poll {:?} {}", waits.iter().map(wait).collect::<Vec<_>>(), left(deadline)),
                     TState::Blocked(Block::Sleep(d)) => format!("sleep {}", left(&Some(*d))),
                     TState::Blocked(_) => "child or signal".into(),
+                    TState::Stopped { .. } => "traced, stopped".into(),
                 };
                 // No frame pointers in most libraries: return addresses are
                 // the stack words that point into mapped code.
@@ -1228,6 +1238,12 @@ impl Process {
                 let all = std::iter::once((self.pid, self.ppid, self.ended.is_some()))
                     .chain(self.procs.iter().map(|p| (p.pid, p.ppid, p.ended.is_some())));
                 let mut any = false;
+                for (tid, stopped) in self.tracees(waiter, *want) {
+                    if stopped {
+                        return true;
+                    }
+                    any |= self.traced_lives(tid);
+                }
                 for (pid, ppid, ended) in all {
                     if ppid == waiter && (*want < 0 || pid == *want as u64) {
                         if ended {
@@ -1309,7 +1325,7 @@ impl Process {
             }
             // (Few threads wait for children.)
             TState::Blocked(Block::Child(_)) => n.always = true,
-            TState::Blocked(Block::Signal) | TState::Runnable | TState::Dead => {}
+            TState::Blocked(Block::Signal) | TState::Runnable | TState::Stopped { .. } | TState::Dead => {}
         }
         n
     }
@@ -1757,6 +1773,7 @@ impl Process {
         }
         self.ended = Some(how);
         self.pidfd_ended(self.pid);
+        self.trace_ended();
         let parent = self.ppid;
         if let Some(p) = self.procs.iter_mut().find(|p| p.pid == parent && p.ended.is_none()) {
             if p.sigact[SIGCHLD].caught() {
@@ -2258,6 +2275,7 @@ impl Process {
                 }
                 self.threads[t].state = TState::Dead;
                 self.waits.forget(self.threads[t].tid);
+                self.traces.remove(&self.threads[t].tid);
                 self.last_exit = a[0] as i32;
                 if self.live_threads() == 0 {
                     return self.exit_process(Term::Code(self.last_exit));
@@ -3379,11 +3397,8 @@ impl Process {
                 use clone_flags::*;
                 // vfork shares memory only until the child execs or exits; a
                 // copy behaves the same for programs that follow the rules.
-                if a[0] & CLONE_VM == 0 || a[0] & CLONE_VFORK != 0 {
-                    self.fork(a)
-                } else {
-                    self.clone_thread(a)
-                }
+                let made = if a[0] & CLONE_VM == 0 || a[0] & CLONE_VFORK != 0 { self.fork(a) } else { self.clone_thread(a) };
+                self.traced_clone(a[0], made)
             }
 
             nr::BRK => {
@@ -3414,6 +3429,7 @@ impl Process {
                 Flow::Ret(0)
             }
             nr::RSEQ => Flow::Ret(-ENOSYS),
+            nr::PTRACE => r(self.ptrace(a)),
             _ => self.more(n, a, out),
         }
     }
@@ -4182,7 +4198,7 @@ impl Process {
             let p = self.procs.iter().find(|p| p.pid == id || p.threads.iter().any(|t| t.tid == id))?;
             let pid = p.pid;
             let live = p.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).count();
-            let info = ProcInfo { pid, ppid: p.ppid, exe: &p.exe, threads: live, retired: p.m.retired, cred: &p.cred, zombie: p.ended.is_some() };
+            let info = ProcInfo { pid, ppid: p.ppid, exe: &p.exe, threads: live, retired: p.m.retired, cred: &p.cred, zombie: p.ended.is_some(), tracer: self.tracer_of(pid) };
             return match what {
                 "stat" => Some(info.stat()),
                 "status" => Some(info.status()),
@@ -4197,7 +4213,7 @@ impl Process {
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
             "comm" => Some(format!("{}\n", self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect::<String>()).into_bytes()),
             "stat" | "status" => {
-                let info = ProcInfo { pid: self.pid, ppid: self.ppid, exe: &self.exe, threads: self.live_threads(), retired: self.m.retired, cred: &self.cred, zombie: false };
+                let info = ProcInfo { pid: self.pid, ppid: self.ppid, exe: &self.exe, threads: self.live_threads(), retired: self.m.retired, cred: &self.cred, zombie: false, tracer: self.tracer_of(self.pid) };
                 Some(if what == "stat" { info.stat() } else { info.status() })
             }
             "mounts" => self.proc_file("/proc/mounts"),
@@ -5572,8 +5588,18 @@ impl Process {
         // Process groups are not modeled: 0 and -pgid mean "any child".
         let want = if want <= 0 { -1 } else { want };
         let me = self.pid;
+        let stopped = self.tracees(me, want).find(|t| t.1).map(|t| t.0);
+        if let Some(tid) = stopped {
+            let status = self.take_stop(tid);
+            if a[1] != 0 {
+                if let Err(e) = self.write_bytes(a[1], &status.to_le_bytes()) {
+                    return Flow::Ret(-e);
+                }
+            }
+            return Flow::Ret(tid as i64);
+        }
         let mine = |p: &Parked| p.ppid == me && (want < 0 || p.pid == want as u64);
-        if !self.procs.iter().any(mine) {
+        if !self.procs.iter().any(mine) && !self.tracees(me, want).any(|(tid, _)| self.traced_lives(tid)) {
             return Flow::Ret(-ECHILD);
         }
         let Some(k) = self.procs.iter().position(|p| mine(p) && p.ended.is_some()) else {

@@ -150,7 +150,9 @@ pub fn syscall(n: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
         98 => same(165), // getrusage
         99 => same(179), // sysinfo
         100 => same(153), // times
+        101 => same(117), // ptrace
         102 => same(174), // getuid
+        103 => same(116), // syslog
         104 => same(176), // getgid
         105 => same(146), // setuid
         106 => same(144), // setgid
@@ -199,6 +201,7 @@ pub fn syscall(n: u64, a: [u64; 6]) -> (u64, [u64; 6]) {
         160 => same(164), // setrlimit
         161 => same(51),  // chroot
         162 => same(81),  // sync
+        164 => same(170), // settimeofday
         165 => same(40),  // mount
         166 => same(39),  // umount2
         169 => same(142), // reboot

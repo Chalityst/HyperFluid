@@ -178,6 +178,7 @@ impl Process {
     fn process_vm_readv(&mut self, a: [u64; 6]) -> Result<i64, i64> {
         let pid = a[0] as i32 as u64;
         self.alive(pid)?;
+        self.may_inspect(pid)?;
         let (local, remote) = (self.iovecs(a[1], a[2])?, self.iovecs(a[3], a[4])?);
         let mut room = local.iter().fold(0u64, |s, (_, n)| s.saturating_add(*n)).min(1 << 24);
         // Read up to the first page that can't be.
