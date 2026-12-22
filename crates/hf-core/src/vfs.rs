@@ -538,6 +538,12 @@ pub fn normalize(base: &str, path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Android's shared memory device. (Newer versions only use the name that
+/// ends in the boot id, which old apps don't know.)
+fn is_ashmem(path: &str) -> bool {
+    path.strip_prefix("/dev/ashmem").is_some_and(|id| id.is_empty() || SYSCTL_DEFAULTS.contains(&("kernel/random/boot_id", id)))
+}
+
 /// The goldfish pipe device (by its current and older names).
 fn is_gpu_pipe(path: &str) -> bool {
     matches!(path, "/dev/goldfish_pipe_dprctd" | "/dev/goldfish_pipe" | "/dev/qemu_pipe")
@@ -729,7 +735,7 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/hostname", "localhost"),
     ("kernel/osrelease", crate::kconfig::RELEASE),
     ("kernel/pid_max", "32768"),
-    ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-hyperfluid01"),
+    ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-687970657266"),
     ("kernel/random/entropy_avail", "256"),
     ("kernel/core_pattern", "core"),
     ("kernel/sched_child_runs_first", "0"),
@@ -1425,10 +1431,10 @@ impl Vfs {
             let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
-        if gpath == "/dev/ashmem" {
+        if is_ashmem(&gpath) {
             // Android shared memory: a fresh region, sized by ioctl.
             let node = Node::Shm(Shm::new(0, ""), Rc::new(Cell::new(0)));
-            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node, path: "/dev/ashmem".into(), flags, cloexec }, 0);
         }
         if let Some(dev) = device(&gpath) {
             return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
@@ -1973,7 +1979,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
+        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if real == "/dev/ptmx" || pts(&real).is_some_and(|n| self.ptys.borrow().get(n).is_some_and(|p| !p.hung_up())) {
