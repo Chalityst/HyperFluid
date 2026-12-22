@@ -522,6 +522,10 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// The mount namespace each process is in (none: `FIRST_NS`), and the
+    /// last one made.
+    mnt_ns: std::collections::HashMap<u64, u64>,
+    last_ns: u64,
     /// The host's clock starts here, and when to look at the window next.
     started: std::time::Instant,
     input_due: u64,
@@ -671,6 +675,11 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
     b
 }
 
+/// The namespaces the system starts with (their inode number).
+const FIRST_NS: u64 = 4_026_531_840;
+/// `unshare` and `clone`: a new mount namespace.
+const CLONE_NEWNS: u64 = 0x2_0000;
+
 /// The lowest address a mapping may have (`vm.mmap_min_addr`).
 const MMAP_MIN_ADDR: u64 = 32768;
 
@@ -700,11 +709,18 @@ fn extended_file(g: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Up to Android 14 the APEXes unpacked under /apex are used as they are.
+/// Later versions always activate each one (see `loopdev`), and their init
+/// starts no service that depends on one until that's done.
+const ODM_PROPS_FLAT_APEX: &str = "ro.apex.updatable=false\n";
+
+/// The Android API level in a /system/build.prop.
+fn sdk_level(build_prop: &str) -> Option<u32> {
+    build_prop.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk="))?.trim().parse().ok()
+}
+
 const ODM_PROPS: &str = "\
 # HyperFluid board properties.
-# The APEXes are already extracted under /apex: there are no loop or
-# device-mapper devices to mount the .apex images with.
-ro.apex.updatable=false
 # /data is a plain host directory: no file-based encryption to unlock
 # (vold would set this when mounting /data; zygote starts on it).
 ro.crypto.state=unencrypted
@@ -762,6 +778,8 @@ impl Process {
             passcred: Default::default(),
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
+            mnt_ns: Default::default(),
+            last_ns: FIRST_NS,
             ptimers: Default::default(),
             started: std::time::Instant::now(),
             input_due: 0,
@@ -2323,6 +2341,10 @@ impl Process {
                     let list: String = self.vfs.cgroups.borrow().in_group(root, dir, &live).iter().map(|p| format!("{p}\n")).collect();
                     return self.vfs.open_bytes(&g, list.as_bytes(), a[2]);
                 }
+                if let Some(Ok(ns)) = self.proc_link(&g).filter(|_| g.contains("/ns/")) {
+                    // The descriptor stands for the namespace (see SETNS).
+                    return self.vfs.open_bytes(&ns, b"", a[2]);
+                }
                 if let Some(o) = self.oom_file(&g, a[2] & 3 != 0) {
                     return self.vfs.open_shared(&g, o, a[2]);
                 }
@@ -2395,6 +2417,7 @@ impl Process {
                 n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
                 n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
+                n if self.vfs.fd(fd).is_ok_and(|f| crate::vfs::pty_of(&f.path).is_some()) => self.pty_ioctl(fd, n, a[2]),
                 // The Bluetooth controller's serial line: TCGETS, TCSETS(W, F),
                 // TCSBRK, TCXONC and TCFLSH. It is always raw.
                 0x5401 if self.is_bt(fd) => self.write_bytes(a[2], &[0; 36]).map(|_| 0),
@@ -2899,8 +2922,21 @@ impl Process {
                 Flow::Ret(0)
             }
             nr::PIVOT_ROOT => Flow::Ret(0),
-            // Namespaces: there is one of each, so entering or leaving is a no-op.
-            nr::UNSHARE | nr::SETNS => Flow::Ret(0),
+            // Namespaces share one view of the system, but a mount namespace
+            // has an identity: Android's init tells by it whether it has left
+            // the one it started in.
+            nr::UNSHARE => {
+                if a[0] & CLONE_NEWNS != 0 {
+                    self.new_mnt_ns(self.pid);
+                }
+                Flow::Ret(0)
+            }
+            nr::SETNS => r(self.vfs.fd(a[0] as i32 as i64).map(|f| {
+                if let Some(id) = f.path.strip_prefix("mnt:[").and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()) {
+                    self.mnt_ns.insert(self.pid, id);
+                }
+                0
+            })),
             nr::WAITID => self.waitid(a),
             // User and group ids (kept, not enforced on files); limits and
             // priorities are accepted and not kept.
@@ -2988,17 +3024,31 @@ impl Process {
                 Flow::Exit(0)
             }
             nr::STATFS | nr::FSTATFS => r((|| {
-                let mut magic = 0xef53; // ext4
-                if n == nr::STATFS {
+                let g = if n == nr::STATFS {
                     let g = self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)?;
-                    if g == SELINUXFS {
-                        magic = 0xf97c_ff8c; // SELINUX_MAGIC
-                    } else {
+                    if g != SELINUXFS {
                         self.vfs.stat_path(&g)?;
                     }
+                    g
                 } else {
-                    self.vfs.fd(fd)?;
-                }
+                    self.vfs.fd(fd)?.path.clone()
+                };
+                // Which file system this is on: programs check that some
+                // directories are what they should be.
+                let under = |p: &str| g.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+                let magic = [
+                    (SELINUXFS, 0xf97c_ff8c),
+                    ("/sys/fs/bpf", 0xcafe_4a11),
+                    ("/sys/fs/cgroup", 0x6367_7270), // cgroup2
+                    ("/sys/kernel/tracing", 0x7472_6163),
+                    ("/sys", 0x6265_6572),
+                    ("/proc", 0x9fa0),
+                    ("/dev/pts", 0x1cd1),
+                    ("/dev", 0x0102_1994), // tmpfs
+                ]
+                .iter()
+                .find(|(p, _)| under(p))
+                .map_or(0xef53, |m| m.1); // ext4
                 // struct statfs: a filesystem with room to spare.
                 let mut s = [0u64; 15];
                 s[0] = magic; // f_type
@@ -3491,7 +3541,11 @@ impl Process {
                 self.vfs.bpf_fd(Obj::by_id(kind, u32_at(0))?, BPF_F_CLOEXEC_ALWAYS)
             }
             BTF_LOAD => {
-                let b = Btf::new(self.read_bytes(u64_at(0), (u32_at(16) as u64).min(16 << 20))?)?;
+                let size = u32_at(16) as u64;
+                if size > 16 << 20 {
+                    return Err(E2BIG);
+                }
+                let b = Btf::new(self.read_bytes(u64_at(0), size)?)?;
                 self.vfs.bpf_fd(Obj::Btf(std::rc::Rc::new(b)).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
             // An iterator's output, which its program would write: none.
@@ -3896,6 +3950,10 @@ impl Process {
             }
             b.extend_from_slice(extra.as_bytes());
             if g == ODM_BUILD_PROP {
+                let system = self.vfs.read_file("/system/build.prop").unwrap_or_default();
+                if sdk_level(&String::from_utf8_lossy(&system)).is_none_or(|v| v <= 34) {
+                    b.extend_from_slice(ODM_PROPS_FLAT_APEX.as_bytes());
+                }
                 let image = self.vfs.read_file(PRODUCT_BUILD_PROP).unwrap_or_default();
                 let image = String::from_utf8_lossy(&image);
                 let fingerprint = image.lines().find_map(|l| l.strip_prefix("ro.product.build.fingerprint="));
@@ -4108,8 +4166,9 @@ impl Process {
             return None;
         }
         if let Some(ns) = what.strip_prefix("ns/") {
-            // One namespace of each kind, shared by every process.
-            return Some(Ok(format!("{ns}:[4026531840]")));
+            // One namespace of each kind, but for the mount namespaces.
+            let id = if ns == "mnt" { self.mnt_ns.get(&self.pid).copied().unwrap_or(FIRST_NS) } else { FIRST_NS };
+            return Some(Ok(format!("{ns}:[{id}]")));
         }
         if what == "exe" {
             return Some(Ok(self.exe.clone()));
@@ -4117,6 +4176,7 @@ impl Process {
         let n: i64 = what.strip_prefix("fd/")?.parse().ok()?;
         Some(self.vfs.fd(n).map_err(|_| ENOENT).map(|f| match f.node {
             crate::vfs::Node::Pipe(_) => format!("pipe:[{}]", 4000 + n),
+            crate::vfs::Node::Sock(_) if crate::vfs::pty_of(&f.path).is_some() => f.path.split(':').next().unwrap().into(),
             crate::vfs::Node::Sock(_) => format!("socket:[{}]", 5000 + n),
             crate::vfs::Node::Stdin | crate::vfs::Node::Stdout | crate::vfs::Node::Stderr => "/dev/pts/0".into(),
             crate::vfs::Node::Event(_) => "anon_inode:[eventfd]".into(),
@@ -4133,6 +4193,27 @@ impl Process {
             crate::vfs::Node::Loop(k) => Some(k),
             _ => None,
         }
+    }
+
+    fn pty_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let n = crate::vfs::pty_of(&self.vfs.fd(fd)?.path).ok_or(ENOTTY)?;
+        match cmd as u32 {
+            0x5401 => {
+                // TCGETS: raw, 38400 baud, 8 bits, receiver on
+                let mut t = [0u8; 36];
+                t[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
+                self.write_bytes(arg, &t)?;
+            }
+            0x5413 => self.write_bytes(arg, &[24, 0, 80, 0, 0, 0, 0, 0])?, // TIOCGWINSZ: 24 x 80
+            0x540f => self.write_bytes(arg, &(self.pid as u32).to_le_bytes())?, // TIOCGPGRP
+            0x8004_5430 => self.write_bytes(arg, &(n as u32).to_le_bytes())?, // TIOCGPTN
+            0x5441 => return self.vfs.open(AT_FDCWD, &format!("/dev/pts/{n}"), arg), // TIOCGPTPEER
+            // TCSETS(W, F), TCSBRK, TCXONC, TCFLSH, TIOCSCTTY, TIOCSPGRP,
+            // TIOCSWINSZ, TIOCNOTTY, TIOCSPTLCK
+            0x5402..=0x5404 | 0x5409..=0x540b | 0x540e | 0x5410 | 0x5414 | 0x5422 | 0x4004_5431 => {}
+            _ => return Err(ENOTTY),
+        }
+        Ok(0)
     }
 
     fn mapper_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
@@ -4599,6 +4680,12 @@ impl Process {
         Flow::Ret(0)
     }
 
+    /// Put process `pid` in a mount namespace of its own.
+    fn new_mnt_ns(&mut self, pid: u64) {
+        self.last_ns += 1;
+        self.mnt_ns.insert(pid, self.last_ns);
+    }
+
     fn fork(&mut self, a: [u64; 6]) -> Flow {
         use clone_flags::*;
         let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
@@ -4630,6 +4717,11 @@ impl Process {
         let mut thread = Thread::new(pid, cpu, clear_tid, self.cur_mask());
         thread.alt = self.threads[self.cur].alt;
         self.vfs.cgroups.borrow_mut().fork(self.pid, pid);
+        if flags & CLONE_NEWNS != 0 {
+            self.new_mnt_ns(pid);
+        } else if let Some(&id) = self.mnt_ns.get(&self.pid) {
+            self.mnt_ns.insert(pid, id);
+        }
         self.waits.runnable.insert(pid);
         self.procs.push(Parked {
             pid,

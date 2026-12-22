@@ -37,7 +37,9 @@ pub const MAP_DEVMAP_HASH: u32 = 25;
 pub const MAP_RINGBUF: u32 = 27;
 /// Values kept with the kernel's own objects (sockets, inodes, tasks,
 /// cgroups), one per object: `max_entries` is 0.
-const MAP_STORAGE: [u32; 4] = [24, 28, 29, 32];
+const MAP_STORAGE: [u32; 6] = [19, 21, 24, 28, 29, 32];
+/// Queues, stacks and bloom filters: maps without keys.
+const MAP_KEYLESS: [u32; 3] = [22, 23, 30];
 
 // Update flags.
 const BPF_NOEXIST: u64 = 1;
@@ -95,7 +97,7 @@ impl Map {
             }
             Some(Shm::new(2 * PAGE + 2 * n, "bpf_ringbuf"))
         } else {
-            if value_size == 0 || (key_size == 0) || key_size > 512 || value_size > 1 << 20 {
+            if value_size == 0 || (key_size == 0) != MAP_KEYLESS.contains(&ty) || key_size > 512 || value_size > 1 << 20 {
                 return Err(EINVAL);
             }
             if Self::is_array_type(ty) && key_size != 4 {
@@ -288,8 +290,9 @@ impl Prog {
         b[0..4].copy_from_slice(&self.ty.to_le_bytes());
         b[4..8].copy_from_slice(&self.id.to_le_bytes());
         b[8..16].copy_from_slice(&self.tag);
-        // (netbpfload reports a kernel whose JIT did nothing.)
-        b[16..20].copy_from_slice(&(self.insns * 8).to_le_bytes()); // jited_prog_len
+        // jited_prog_len: programs are never run here (there are no packets),
+        // but Android's loader stops the boot over one that isn't compiled.
+        b[16..20].copy_from_slice(&(self.insns * 8).to_le_bytes());
         b[20..24].copy_from_slice(&(self.insns * 8).to_le_bytes()); // xlated_prog_len
         b[64..80].copy_from_slice(&self.name);
         b
@@ -391,6 +394,12 @@ pub fn next_id_of(kind: Kind, id: u32) -> Result<u32, i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_maps_have_no_size() {
+        assert!(Map::new(24, 4, 8, 0, 1, [0; 16]).is_ok() && Map::new(24, 4, 8, 5, 1, [0; 16]).is_err());
+        assert!(Map::new(22, 0, 8, 5, 0, [0; 16]).is_ok() && Map::new(1, 0, 8, 5, 0, [0; 16]).is_err());
+    }
 
     #[test]
     fn hash_map_semantics() {
