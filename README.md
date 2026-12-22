@@ -3,19 +3,20 @@
 A high-performance Android emulator written from scratch in Rust.
 
 > Status: **prototype.** On Windows, HyperFluid boots Google's x86-64
-> Android 14 emulator image to its home screen: Android's own `init`,
-> `zygote`, `system_server`, SystemUI and launcher run at near-native speed
+> Android 17 and Android 14 emulator images to its own home screen: Android's
+> `init`, `zygote`, `system_server` and SystemUI run at near-native speed
 > on the Windows Hypervisor Platform, and draw through the host's GPU. There
 > is no Linux kernel in it: HyperFluid itself answers every system call.
 >
 > **You can use it with the mouse and keyboard**, as a phone or as a desktop
-> with apps in windows. There is no internet and no sound yet. ARM64 programs run too, through HyperFluid's own
-> CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
+> with apps in windows, both with HyperFluid's own look. There is no internet
+> and no sound yet. ARM64 programs run too, through HyperFluid's own CPU core
+> and JIT, but ARM apps don't run inside x86-64 Android yet.
 
 | Works | Not yet |
 |---|---|
-| Android 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
-| Desktop mode: apps in movable windows | HyperFluid's own launcher and taskbar |
+| Android 17 and 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
+| HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | Shared storage (Files and Gallery are empty) |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
 | Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
 | Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
@@ -41,8 +42,8 @@ one can be measured and optimized on its own:
    Google's own GMS apps can't be bundled without a license from Google, so
    the plan has two routes: [microG](https://microg.org/) (open-source
    GMS replacement, shipped by default) and user-installed Google Play packages.
-7. **Desktop mode**: HyperFluid's own launcher, with apps in windows
-   *(the windows work, with Android's stock launcher; our own is designed)*
+7. **HyperFluid's own interface**: a phone and a desktop *(both work; see
+   `shell/`)*
 
 ## Layout
 
@@ -56,6 +57,10 @@ crates/
              devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth)
              images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
+shell/       HyperFluid's interface for Android, built by two scripts:
+             src/        the home screens: phone, and desktop with its taskbar
+             role/       makes the desktop Android's app for recent apps
+             overlays/   the look of Android's own apps, Settings and SystemUI
 guest/
   common/    shared guest runtime (_start, syscalls, heap) and numeric workloads
   selftest/  integer test program (AArch64, soft-float)
@@ -90,15 +95,17 @@ on ("Turn Windows features on or off") and virtualization enabled in the
 firmware. `hf hv` checks it, and measures what each step of leaving and
 entering the virtual machine costs.
 
-1. Get Google's x86-64 Android 14 image (`x86_64-34_r04.zip`, under the
-   Android SDK License Agreement) and extract its partitions and APEXes with
-   `hf image`, the way `guest/fetch-android.sh` does for the ARM64 image
-   (there is no script for the x86-64 one yet). Images are never part of this
-   repository.
+1. Get Google's x86-64 emulator image of Android 17 (`x86_64-37.2_r08.zip`)
+   or 14 (`x86_64-34_r04.zip`), under the Android SDK License Agreement, and
+   extract its partitions and APEXes with `hf image`, the way
+   `guest/fetch-android.sh` does for the ARM64 image (there is no script for
+   the x86-64 one yet). Images are never part of this repository.
 2. For graphics, HyperFluid loads ANGLE's `libEGL.dll` and `libGLESv2.dll`
    from the folder in `HF_ANGLE_DIR`, or from beside `hf.exe`. They are not
    included. Without them nothing is drawn.
-3. Boot:
+3. For HyperFluid's interface, build `shell/` (below). Without it Android
+   shows its own.
+4. Boot:
 
 ```powershell
 $env:HF_ANGLE_DIR = "C:\path\to\angle"
@@ -128,12 +135,29 @@ keeps time with the PC's.
 windows that move, resize, minimise and maximise. The first boot after
 changing modes is slower, because Android looks at its packages again.
 
+### HyperFluid's interface
+
+Needs Python, a JDK, and the Android SDK's build tools and platform (their
+folder goes in `HF_ANDROID_SDK`):
+
+```powershell
+python shell/build.py target/release/HyperFluidShell.apk
+python shell/build_overlays.py target/release/HyperFluidTheme
+```
+
+Beside `hf.exe` they are found by themselves. The first script also writes
+`HyperFluidDesktop.apk`. In desktop mode that file makes HyperFluid's home
+screen Android's app for recent apps, and Android then lets it manage and
+close other apps' windows and draw its taskbar above them. Without it there
+is a desktop, but its taskbar can only open apps. Nothing is written into the
+Android image: HyperFluid shows these files to Android as part of the system.
+
 ### The phone it presents
 
 By default Android reports a **Samsung Galaxy S26 Ultra** (`SM-S948B`) with
 a 1080x2340 screen: the phone's shape with 56% of its panel's 1440x3120
 pixels. Only the name and the screen are the phone's. The software stays
-Google's Android 14, not One UI, and the build fingerprint stays the image's
+Google's Android, not One UI, and the build fingerprint stays the image's
 own, so an app that looks closely can tell.
 
 | Setting | Effect |
@@ -141,6 +165,7 @@ own, so an app that looks closely can tell.
 | `HF_DEVICE=generic` | The image's own identity, 720x1280 |
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
+| `HF_SHELL=<file>` | HyperFluid's home screen (default: `HyperFluidShell.apk` beside the program; `0`: Android's own) |
 | `HF_THEME=<folder>` | HyperFluid's look for Android itself, built by `shell/build_overlays.py` (default: `HyperFluidTheme` beside the program; `0`: Android's own look) |
 
 ### How x86-64 guests run
@@ -174,10 +199,14 @@ own, so an app that looks closely can tell.
 ### Known problems
 
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
-- Gallery finds no storage: there is no shared storage yet.
-- `devicelockcontroller` crashes twice per boot (it expects a service this
-  image doesn't start), and the fingerprint service once (no sensor).
-- Crash dumps have no stack traces: there is no `ptrace`.
+- Files and Gallery find no storage: there is no shared storage yet.
+- On Android 17 a window brought back from the taskbar may come back in the
+  middle of the screen, and desktop icons are hidden while a window is open.
+- The desktop's "Phone mode" and "Power" don't do anything yet.
+- A wallpaper that Android has saved from an earlier run stays.
+- On Android 14 `devicelockcontroller` crashes twice per boot (it expects a
+  service this image doesn't start). On both, the fingerprint service crashes
+  once (no sensor).
 
 ## Testing against real compiler output
 
