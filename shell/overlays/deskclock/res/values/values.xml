@@ -1,0 +1,6 @@
+<resources>
+    <color name="default_background">#000000</color>
+    <color name="white_08p">#17171A</color>
+    <color name="hairline">#26262B</color>
+    <color name="preference_fallback_accent_color">#6F9BFF</color>
+</resources>

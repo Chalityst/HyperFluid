@@ -676,6 +676,13 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
 }
 
 const ENETUNREACH: i64 = 101;
+const FINIT_MODULE: u64 = 273;
+
+/// `PROT_*` as the processor applies them: there is no write-only memory
+/// (Android's graphics buffers are mapped so, then read).
+fn guest_prot(p: u64) -> u8 {
+    (p & 7) as u8 | if p & 2 != 0 { 1 } else { 0 }
+}
 const EADDRNOTAVAIL: i64 = 99;
 /// The namespaces the system starts with (their inode number).
 const FIRST_NS: u64 = 4_026_531_840;
@@ -705,7 +712,7 @@ const PRODUCT_BUILD_PROP: &str = "/product/etc/build.prop";
 /// (Whole files of its own are the file system's: `Vfs::overlay`.)
 fn extended_file(g: &str) -> Option<&'static str> {
     match g {
-        PRODUCT_BUILD_PROP if crate::device::current().desktop => Some(crate::desktop::PRODUCT_PROPS),
+        PRODUCT_BUILD_PROP => crate::desktop::product_props(crate::device::current().desktop),
         ODM_BUILD_PROP => Some(ODM_PROPS),
         INIT_RC => Some(INIT_RC_EXTRA),
         _ => None,
@@ -963,7 +970,7 @@ impl Process {
             p.vfs.props = None;
             p.vfs.logd = None;
             if let Some(r) = p.vfs.root() {
-                crate::desktop::booting(r, crate::device::current().desktop);
+                crate::desktop::booting(r, crate::device::current().desktop, crate::desktop::theme());
             }
         }
         let mut entry = e.entry;
@@ -2750,7 +2757,7 @@ impl Process {
                 if addr % PAGE != 0 {
                     return Flow::Ret(-EINVAL);
                 }
-                Flow::Ret(if self.m.mem.protect(addr, len, (a[2] & 7) as u8) { 0 } else { -ENOMEM })
+                Flow::Ret(if self.m.mem.protect(addr, len, guest_prot(a[2])) { 0 } else { -ENOMEM })
             }
             nr::MADVISE => {
                 const MADV_DONTNEED: u64 = 4;
@@ -2954,6 +2961,8 @@ impl Process {
             // Namespaces share one view of the system, but a mount namespace
             // has an identity: Android's init tells by it whether it has left
             // the one it started in.
+            // Loading a kernel module: every driver Android has here is built in.
+            FINIT_MODULE => r(self.vfs.fd(fd).map(|_| 0)),
             nr::UNSHARE => {
                 if a[0] & CLONE_NEWNS != 0 {
                     self.new_mnt_ns(self.pid);
@@ -3422,7 +3431,7 @@ impl Process {
         const MAP_FIXED: u64 = 0x10;
         const MAP_ANONYMOUS: u64 = 0x20;
         let (addr, len, flags, fd, off) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]), a[3], a[4] as i64, a[5]);
-        let prot = (a[2] & 7) as u8;
+        let prot = guest_prot(a[2]);
         if len == 0 || off % PAGE != 0 {
             return Err(EINVAL);
         }
@@ -4024,6 +4033,17 @@ impl Process {
     }
 
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
+        if g == "/vendor/etc/fstab.ranchu" && self.sdk().is_some_and(|v| v > 34) {
+            // The board's partitions: here they are directories, in place
+            // already (see INIT_RC_EXTRA for what mounting /data would do).
+            return Some(b"# HyperFluid: everything is mounted.\n".to_vec());
+        }
+        if g == "/proc/filesystems" {
+            let nodev = ["sysfs", "tmpfs", "bdev", "proc", "cgroup", "cgroup2", "devtmpfs", "binder", "configfs", "debugfs", "tracefs", "securityfs", "selinuxfs", "bpf", "pipefs", "ramfs", "devpts", "overlay", "functionfs", "incremental-fs", "fuse", "fusectl"];
+            let mut s: String = nodev.iter().map(|f| format!("nodev\t{f}\n")).collect();
+            s += "\text4\n\text3\n\text2\n\tvfat\n\texfat\n\tf2fs\n\terofs\n";
+            return Some(s.into_bytes());
+        }
         if g == "/proc/cmdline" {
             return Some(b"console=ttyS0 bootconfig\n".to_vec());
         }

@@ -1,0 +1,9 @@
+<resources>
+    <!-- Icons: a square with sides that curve all the way, the same in each corner. -->
+    <string name="config_icon_mask">"M 50 0 L 66 0 C 88 0 100 12 100 34 L 100 66 C 100 88 88 100 66 100 L 34 100 C 12 100 0 88 0 66 L 0 34 C 0 12 12 0 34 0 Z"</string>
+    <dimen name="config_dialogCornerRadius">26dp</dimen>
+    <dimen name="config_bottomDialogCornerRadius">26dp</dimen>
+    <dimen name="config_buttonCornerRadius">20dp</dimen>
+    <!-- Behind the shade where the GPU doesn't blur. -->
+    <color name="shade_panel_fallback">#F4F4F7</color>
+</resources>
