@@ -461,6 +461,10 @@ pub struct Vfs {
     stale: Rc<Cell<u64>>,
     /// The contents of the read-only partitions' files.
     pack: Rc<RefCell<Option<crate::pack::Pack>>>,
+    /// HyperFluid's own files on the read-only partitions, by real guest
+    /// path: they replace the image's, or are there besides them. They come
+    /// before `ro_stats` and the pack, which so only ever know the image's.
+    overlay: &'static [(&'static str, &'static str)],
     /// Binder devices (shared by the whole guest).
     pub binder: crate::binder::Hub,
     /// Android's property service (with a guest root; shared by the whole guest).
@@ -891,6 +895,7 @@ impl Vfs {
                 _ => CacheMode::On,
             },
             stale: Default::default(),
+            overlay: if root_dir.is_some() && crate::device::current().desktop { crate::desktop::FILES } else { &[] },
             pack: Rc::new(RefCell::new(root_dir.as_deref().and_then(crate::pack::Pack::load))),
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
@@ -1094,7 +1099,7 @@ impl Vfs {
     /// Keep the host's answer about `real` (not on a read-only partition).
     fn learn(&self, real: &str, r: Result<Stat, i64>) {
         // The root itself also changes with HyperFluid's own files in it.
-        let own = |n: &str| matches!(n, SYMLINK_TABLE | META_TABLE | crate::pack::NAME);
+        let own = |n: &str| matches!(n, SYMLINK_TABLE | META_TABLE | crate::pack::NAME | crate::desktop::MODE_FILE);
         if self.mode == CacheMode::Off || real == "/" || own(&real[1..]) {
             return;
         }
@@ -1255,6 +1260,14 @@ impl Vfs {
         }
         if let Some(dev) = device(&gpath) {
             return self.install(Fd { node: Node::Dev(dev), path: gpath, flags, cloexec }, 0);
+        }
+        if let Some(data) = self.overlaid(&gpath) {
+            return match flags {
+                f if f & (O_ACCMODE | O_TRUNC) != 0 => Err(EROFS),
+                f if f & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(EEXIST),
+                f if f & O_DIRECTORY != 0 => Err(ENOTDIR),
+                _ => self.open_bytes(&gpath, data.as_bytes(), flags),
+            };
         }
         let host = self.map(&gpath)?;
         let known = self.known_stat(&gpath);
@@ -1439,6 +1452,7 @@ impl Vfs {
             walks: self.walks.clone(),
             mode: self.mode,
             stale: self.stale.clone(),
+            overlay: self.overlay,
             pack: self.pack.clone(),
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
@@ -1781,12 +1795,20 @@ impl Vfs {
         if !read_only_fs(real) {
             return self.known_stat(real).unwrap_or_else(|| self.ask_stat(real));
         }
+        if let Some(data) = self.overlaid(real) {
+            return Ok(Stat { size: data.len() as u64, ..Self::file_stat(real) });
+        }
         if let Some(r) = self.ro_stats.borrow().get(real) {
             return r.clone();
         }
         let r = Self::stat_host(real, &self.map(real)?);
         self.ro_stats.borrow_mut().insert(real.to_string(), r.clone());
         r
+    }
+
+    /// HyperFluid's own file at guest path `real`, if there is one.
+    fn overlaid(&self, real: &str) -> Option<&'static str> {
+        self.overlay.iter().find(|(p, _)| *p == real).map(|(_, data)| *data)
     }
 
     /// The contents of `real`, a file on a read-only partition, from the
@@ -1928,7 +1950,10 @@ impl Vfs {
                 // property files).
                 let sealed = s.borrow().seals & F_SEAL_WRITE != 0 && !f.path.starts_with("/memfd:");
                 let perm = if f.path == crate::props::AREA_PATH || sealed { 0o444 } else { 0o777 };
-                Ok(Stat { ino: 0x7c00 + fd as u64, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0, ..Default::default() })
+                // (A generated file is the same one by path: bionic's
+                // realpath compares the two.)
+                let ino = if sealed { ino(&f.path) } else { 0x7c00 + fd as u64 };
+                Ok(Stat { ino, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0, ..Default::default() })
             }
             Node::File(h) => {
                 let md = h.metadata().map_err(|e| io_errno(&e))?;
@@ -1951,7 +1976,7 @@ impl Vfs {
             let first = matches!(f.node, Node::Dir(None, _));
             (f.path.clone(), if first { self.host(&f.path, true).ok() } else { None })
         };
-        let links = self.links.clone();
+        let (links, overlay) = (self.links.clone(), self.overlay);
         let f = self.fd_mut(fd)?;
         let Node::Dir(entries, pos) = &mut f.node else { unreachable!() };
         if entries.is_none() {
@@ -1980,7 +2005,12 @@ impl Vfs {
                         names.push((ino(p), 10, rest.to_string()));
                     }
                 }
-                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME);
+                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME && n.2 != crate::desktop::MODE_FILE);
+                for (p, _) in overlay {
+                    if let Some(name) = p.strip_prefix(&prefix).filter(|n| !n.contains('/') && !names.iter().any(|o| o.2 == *n)) {
+                        names.push((ino(p), 8, name.to_string()));
+                    }
+                }
                 names.sort_by(|a, b| a.2.cmp(&b.2));
                 v.extend(names);
             }
@@ -2572,6 +2602,9 @@ impl Vfs {
     /// Read a whole guest file (used to load the dynamic linker).
     pub fn read_file(&self, gpath: &str) -> Result<Vec<u8>, i64> {
         let real = self.walk(gpath, true)?;
+        if let Some(data) = self.overlaid(&real) {
+            return Ok(data.as_bytes().to_vec());
+        }
         if read_only_fs(&real) {
             if let Some(o) = self.image(&real, &self.host_stat(&real)?)? {
                 let mut b = vec![0; o.borrow().len()];
@@ -2667,6 +2700,64 @@ mod tests {
         let b = v.bpf_fd(map, false).unwrap();
         v.bpf_pin(b, "/sys/fs/bpf/m").unwrap();
         assert!(v.stat_path("/sys/fs/bpf/m").is_ok());
+    }
+
+    /// HyperFluid's own files replace the image's or join them, wherever
+    /// one looks; the pack keeps the image's.
+    #[test]
+    fn own_files_over_the_image() {
+        let dir = TempDir::new("overlay").unwrap();
+        let etc = dir.0.join("vendor/etc");
+        fs::create_dir_all(etc.join("permissions")).unwrap();
+        fs::write(etc.join("display_settings.xml"), "image").unwrap();
+        fs::write(etc.join("other.xml"), "other").unwrap();
+        let (settings, feature) = (crate::desktop::FILES[0], crate::desktop::FILES[1]);
+        let list = |v: &mut Vfs, p: &str| {
+            let fd = v.open(AT_FDCWD, p, O_DIRECTORY).unwrap();
+            let b = v.getdents(fd, 4096).unwrap();
+            v.close(fd).unwrap();
+            let (mut at, mut names) = (0, Vec::new());
+            while at < b.len() {
+                let n = u16::from_le_bytes([b[at + 16], b[at + 17]]) as usize;
+                let name = &b[at + 19..at + n];
+                names.push(String::from_utf8(name[..name.iter().position(|c| *c == 0).unwrap()].to_vec()).unwrap());
+                at += n;
+            }
+            names
+        };
+        {
+            let mut v = Vfs::new(Some(dir.0.clone()));
+            v.overlay = crate::desktop::FILES;
+            v.symlink("/vendor", "/v").unwrap();
+            for (p, text) in crate::desktop::FILES {
+                let st = v.stat_path(p).unwrap();
+                assert_eq!((st.size, st.mode), (text.len() as u64, S_IFREG | 0o444), "{p}");
+                assert_eq!(v.read_file(p).unwrap(), text.as_bytes());
+                let mut child = v.fork().unwrap();
+                let fd = child.open(AT_FDCWD, &p.replace("/vendor", "/v"), 0).unwrap();
+                let mut b = vec![0; 4096];
+                let n = child.read(fd, &mut b).unwrap();
+                assert_eq!(&b[..n], text.as_bytes());
+                assert_eq!(child.fstat(fd).unwrap().ino, st.ino);
+                assert_eq!(v.open(AT_FDCWD, p, 1), Err(EROFS));
+                assert_eq!(v.open(AT_FDCWD, p, O_DIRECTORY), Err(ENOTDIR));
+            }
+            assert_eq!(list(&mut v, "/vendor/etc"), [".", "..", "display_settings.xml", "other.xml", "permissions"]);
+            assert_eq!(list(&mut v, "/vendor/etc/permissions"), [".", "..", feature.0.rsplit('/').next().unwrap()]);
+            assert_eq!(v.read_file("/vendor/etc/other.xml").unwrap(), b"other");
+            assert!(v.ro_stats.borrow().keys().all(|k| k != settings.0 && k != feature.0));
+        }
+        // Without them (phone mode, same root): the image's.
+        let mut v = Vfs::new(Some(dir.0.clone()));
+        v.overlay = &[];
+        assert_eq!(v.read_file(settings.0).unwrap(), b"image");
+        assert_eq!(v.stat_path(settings.0).unwrap().size, 5);
+        assert_eq!(v.stat_path(feature.0).err(), Some(ENOENT));
+        assert_eq!(list(&mut v, "/vendor/etc/permissions"), [".", ".."]);
+        drop(v);
+        if let Ok(pack) = fs::read(dir.0.join(crate::pack::NAME)) {
+            assert!(!pack.windows(8).any(|w| w == b"freeform"));
+        }
     }
 
     /// A file's cached `stat` never outlives a change to it, whoever made

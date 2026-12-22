@@ -308,16 +308,14 @@ mod win {
                     return None;
                 }
                 // The display window (shown on the first posted frame), in
-                // the display's shape and at most three quarters of the
-                // desktop's height; it scales when resized.
+                // the display's shape; it scales when resized.
                 let inst = GetModuleHandleW(std::ptr::null());
                 let cls = wide("HyperFluidDisplay");
                 let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: LoadCursorW(std::ptr::null_mut(), 32512), // the arrow
                     background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
                 RegisterClassW(&wc);
-                let d = crate::device::current();
-                let h = (d.height / 2).min((GetSystemMetrics(1).max(640) * 3 / 4) as u32); // SM_CYSCREEN
-                let mut r = Rect { l: 0, t: 0, r: (d.width * h / d.height) as i32, b: h as i32 };
+                let (w, h) = crate::device::current().window_size(GetSystemMetrics(0).max(640) as u32, GetSystemMetrics(1).max(640) as u32); // SM_CXSCREEN, SM_CYSCREEN
+                let mut r = Rect { l: 0, t: 0, r: w as i32, b: h as i32 };
                 AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, 0);
                 let title = wide("HyperFluid");
                 let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
