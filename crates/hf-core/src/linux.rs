@@ -513,6 +513,9 @@ pub struct Process {
     /// sockets (pid, fd) that asked before `bind`.
     passcred: std::collections::HashSet<String>,
     passcred_unbound: std::collections::HashSet<(u64, i64)>,
+    /// `/proc/<pid>/oom_score_adj` of each process that opened or was
+    /// given one (lmkd and ActivityManager write them): kept text.
+    oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
 }
 
 /// The signal return trampoline (`mov x8, #139; svc #0`: rt_sigreturn),
@@ -715,6 +718,7 @@ impl Process {
             tmpfs_over: Default::default(),
             passcred: Default::default(),
             passcred_unbound: Default::default(),
+            oom_adj: Default::default(),
             exe: String::new(),
             last_exit: 0,
             sigact: [SigAct::default(); 65],
@@ -2109,6 +2113,9 @@ impl Process {
                     let list: String = self.vfs.cgroups.borrow().in_group(root, dir, &live).iter().map(|p| format!("{p}\n")).collect();
                     return self.vfs.open_bytes(&g, list.as_bytes(), a[2]);
                 }
+                if let Some(o) = self.oom_file(&g, a[2] & 3 != 0) {
+                    return self.vfs.open_shared(&g, o, a[2]);
+                }
                 if let Some(data) = self.proc_file(&g) {
                     return self.vfs.open_bytes(&g, &data, a[2]);
                 }
@@ -3381,19 +3388,124 @@ impl Process {
 
     /// Generated files: `/proc` of this process (`maps`, `cmdline`, the
     /// SELinux context) and a permissive selinuxfs with no policy loaded.
-    /// Generated /proc directories of this process: `task` (its threads)
-    /// and `fd` (its open files), as (name, d_type).
+    /// Generated /proc directories, as (name, d_type): `/proc` itself (the
+    /// live pids), `/proc/<pid>`, its `task` (thread ids) and
+    /// `task/<tid>`, for any live process; `fd` (open files) of this one.
     fn proc_dir(&self, g: &str) -> Option<Vec<(String, u8)>> {
-        let (who, what) = g.strip_prefix("/proc/")?.split_once('/')?;
-        let me = who == "self" || who.parse::<u64>().ok() == Some(self.pid);
-        if !me {
-            return None;
+        const FILES: [&str; 7] = ["stat", "status", "cmdline", "comm", "oom_score_adj", "cgroup", "maps"];
+        let files = || FILES.iter().map(|f| (f.to_string(), 8u8));
+        if g == "/proc" {
+            let mut pids: Vec<u64> = self.procs.iter().filter(|p| p.ended.is_none()).map(|p| p.pid).collect();
+            if self.ended.is_none() {
+                pids.push(self.pid);
+            }
+            pids.sort();
+            let mut v: Vec<(String, u8)> = vec![("self".into(), 10), ("thread-self".into(), 10)];
+            v.extend(["meminfo", "stat", "cpuinfo", "mounts", "cgroups"].iter().map(|f| (f.to_string(), 8)));
+            v.extend(pids.into_iter().map(|p| (p.to_string(), 4)));
+            return Some(v);
         }
+        let rest = g.strip_prefix("/proc/")?;
+        let (who, what) = rest.split_once('/').unwrap_or((rest, ""));
+        let k = self.proc_who(who, true)?;
+        let threads = match k {
+            None => &self.threads,
+            Some(k) => &self.procs[k].threads,
+        };
+        let live = || threads.iter().filter(|t| !matches!(t.state, TState::Dead));
         match what {
-            "task" => Some(self.threads.iter().filter(|t| !matches!(t.state, TState::Dead)).map(|t| (t.tid.to_string(), 4)).collect()),
-            "fd" => Some(self.vfs.open_fds().into_iter().map(|k| (k.to_string(), 10)).collect()),
-            _ => None,
+            "" => {
+                let mut v: Vec<(String, u8)> = files().chain([("task".to_string(), 4u8), ("attr".into(), 4), ("ns".into(), 4), ("exe".into(), 10)]).collect();
+                if k.is_none() {
+                    v.push(("fd".into(), 4));
+                }
+                Some(v)
+            }
+            "task" => Some(live().map(|t| (t.tid.to_string(), 4)).collect()),
+            "fd" if k.is_none() => Some(self.vfs.open_fds().into_iter().map(|k| (k.to_string(), 10)).collect()),
+            t => {
+                let tid: u64 = t.strip_prefix("task/")?.parse().ok()?;
+                live().any(|t| t.tid == tid).then(|| files().filter(|(f, _)| matches!(f.as_str(), "stat" | "status" | "comm")).collect())
+            }
         }
+    }
+
+    /// Whose `/proc/<who>` this is: `Some(None)` for this process,
+    /// `Some(Some(k))` for parked process `k`, None for no process. A
+    /// thread id counts as its process only with `tids`.
+    fn proc_who(&self, who: &str, tids: bool) -> Option<Option<usize>> {
+        if who == "self" || who == "thread-self" {
+            return Some(None);
+        }
+        let id: u64 = who.parse().ok()?;
+        if id == self.pid || (tids && self.threads.iter().any(|t| t.tid == id && !matches!(t.state, TState::Dead))) {
+            return Some(None);
+        }
+        let k = self.procs.iter().position(|p| p.pid == id || (tids && p.threads.iter().any(|t| t.tid == id && !matches!(t.state, TState::Dead))))?;
+        Some(Some(k))
+    }
+
+    /// `/proc/<pid>/task/<tid>/<file>` as `/proc/<tid>/<file>` (thread
+    /// files are the process's), when `tid` is one of `pid`'s threads.
+    fn proc_task_path(&self, g: &str) -> Option<String> {
+        let rest = g.strip_prefix("/proc/")?;
+        let (who, rest) = rest.split_once("/task/")?;
+        let (tid, file) = rest.split_once('/')?;
+        let k = self.proc_who(who, false)?;
+        let threads = match k {
+            None => &self.threads,
+            Some(k) => &self.procs[k].threads,
+        };
+        let id: u64 = tid.parse().ok()?;
+        threads.iter().any(|t| t.tid == id && !matches!(t.state, TState::Dead)).then(|| format!("/proc/{tid}/{file}"))
+    }
+
+    /// The kept `oom_score_adj` of the process `/proc/<who>/oom_score_adj`
+    /// names: emptied for a writer (the value it writes replaces the old),
+    /// tidied to one value for a reader.
+    fn oom_file(&mut self, g: &str, write: bool) -> Option<crate::memory::ShmRef> {
+        let g = self.proc_task_path(g).unwrap_or_else(|| g.to_string());
+        let who = g.strip_prefix("/proc/")?.strip_suffix("/oom_score_adj")?;
+        let pid = match self.proc_who(who, true)? {
+            None => self.pid,
+            Some(k) => self.procs[k].pid,
+        };
+        let s = self.oom_adj.entry(pid).or_insert_with(|| crate::memory::Shm::new(0, "oom_score_adj")).clone();
+        {
+            let mut o = s.borrow_mut();
+            let mut b = vec![0; o.len().min(64)];
+            let n = o.read_at(0, &mut b);
+            let text = String::from_utf8_lossy(&b[..n]);
+            let v: i32 = text.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let v = format!("{}\n", v.clamp(-1000, 1000));
+            o.set_len(0);
+            if !write {
+                o.write_at(0, v.as_bytes());
+                o.set_len(v.len());
+            }
+        }
+        Some(s)
+    }
+
+    /// Memory mappings in `/proc/<pid>/maps` form.
+    fn maps_text(mem: &crate::memory::Memory) -> Vec<u8> {
+        let mut s = String::new();
+        for m in mem.maps() {
+            let p = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
+            let (name, off) = m.file.map_or((String::new(), 0), |(n, o)| (n.to_string(), o));
+            s += &format!(
+                "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0 {}\n",
+                m.start,
+                m.end,
+                p(1, 'r'),
+                p(2, 'w'),
+                p(4, 'x'),
+                if m.shared { 's' } else { 'p' },
+                off,
+                if name.is_empty() { String::new() } else { format!("         {name}") }
+            );
+        }
+        s.into_bytes()
     }
 
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
@@ -3484,9 +3596,24 @@ impl Process {
         if g == "/proc/mounts" {
             return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
         }
+        if let Some(t) = self.proc_task_path(g) {
+            return self.proc_file(&t);
+        }
         let rest = g.strip_prefix("/proc/")?;
         let (who, what) = rest.split_once('/')?;
         let me = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(self.pid) || self.threads.iter().any(|t| t.tid.to_string() == who);
+        if what == "oom_score_adj" {
+            let pid = match self.proc_who(who, true)? {
+                None => self.pid,
+                Some(k) => self.procs[k].pid,
+            };
+            return Some(self.oom_adj.get(&pid).map_or(b"0\n".to_vec(), |s| {
+                let mut b = vec![0; s.borrow().len()];
+                let n = s.borrow().read_at(0, &mut b);
+                b.truncate(n);
+                b
+            }));
+        }
         if what == "cgroup" {
             let pid = if me { self.pid } else { who.parse::<u64>().ok().filter(|p| self.procs.iter().any(|q| q.ended.is_none() && q.pid == *p))? };
             return Some(self.vfs.cgroups.borrow().proc_cgroup(pid).into_bytes());
@@ -3508,29 +3635,12 @@ impl Process {
                 "status" => Some(info.status()),
                 "cmdline" => Some(format!("{}\0", p.exe).into_bytes()),
                 "comm" => Some(format!("{}\n", info.comm()).into_bytes()),
+                "maps" if p.ended.is_none() => Some(Self::maps_text(&p.m.mem)),
                 _ => None,
             };
         }
         match what {
-            "maps" => {
-                let mut s = String::new();
-                for m in self.m.mem.maps() {
-                    let p = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
-                    let (name, off) = m.file.map_or((String::new(), 0), |(n, o)| (n.to_string(), o));
-                    s += &format!(
-                        "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0 {}\n",
-                        m.start,
-                        m.end,
-                        p(1, 'r'),
-                        p(2, 'w'),
-                        p(4, 'x'),
-                        if m.shared { 's' } else { 'p' },
-                        off,
-                        if name.is_empty() { String::new() } else { format!("         {name}") }
-                    );
-                }
-                Some(s.into_bytes())
-            }
+            "maps" => Some(Self::maps_text(&self.m.mem)),
             "cmdline" => Some(format!("{}\0", self.exe).into_bytes()),
             "comm" => Some(format!("{}\n", self.exe.rsplit('/').next().unwrap_or("").chars().take(15).collect::<String>()).into_bytes()),
             "stat" | "status" => {
@@ -4776,5 +4886,51 @@ impl crate::binder::Mem for Process {
     }
     fn share(&self, fd: i64) -> Result<crate::vfs::Fd, i64> {
         self.vfs.share(fd)
+    }
+}
+
+#[cfg(test)]
+mod proc_tests {
+    use super::*;
+
+    fn two_procs() -> (Process, u64) {
+        let m = crate::boot_raw(0x40_0000, 1 << 20, &[0; 16]).unwrap();
+        let mut p = Process::from_machine(m, 0x40_0010);
+        p.exe = "/system/bin/app_process64".into();
+        let Flow::Ret(child) = p.fork([17, 0, 0, 0, 0, 0]) else { panic!("fork") };
+        (p, child as u64)
+    }
+
+    #[test]
+    fn other_processes_have_proc_directories() {
+        let (mut p, child) = two_procs();
+        let me = p.pid;
+        let names = |v: Option<Vec<(String, u8)>>| v.unwrap().into_iter().map(|e| e.0).collect::<Vec<_>>();
+        let all = names(p.proc_dir("/proc"));
+        assert!(all.contains(&me.to_string()) && all.contains(&child.to_string()));
+        assert!(names(p.proc_dir(&format!("/proc/{child}"))).contains(&"task".to_string()));
+        assert_eq!(names(p.proc_dir(&format!("/proc/{child}/task"))), vec![child.to_string()]);
+        assert!(names(p.proc_dir(&format!("/proc/{child}/task/{child}"))).contains(&"stat".to_string()));
+        assert!(p.proc_dir("/proc/9999").is_none() && p.proc_dir("/proc/9999/task").is_none());
+        let stat = p.proc_file(&format!("/proc/{child}/task/{child}/stat")).unwrap();
+        assert!(String::from_utf8(stat).unwrap().starts_with(&format!("{child} (app_process64) R {me} ")));
+        assert!(p.proc_file(&format!("/proc/{child}/maps")).is_some_and(|m| !m.is_empty()));
+        assert_eq!(p.proc_file(&format!("/proc/{child}/comm")).unwrap(), b"app_process64\n");
+        assert!(p.proc_file("/proc/9999/stat").is_none());
+
+        // oom_score_adj: kept per process, written by others.
+        assert_eq!(p.proc_file(&format!("/proc/{child}/oom_score_adj")).unwrap(), b"0\n");
+        let path = format!("/proc/{child}/oom_score_adj");
+        let o = p.oom_file(&path, true).unwrap();
+        let fd = p.vfs.open_shared(&path, o, 1).unwrap();
+        p.vfs.pwrite(fd, b"-1000\n", 0).unwrap();
+        assert_eq!(p.proc_file(&path).unwrap(), b"-1000\n");
+        let o = p.oom_file(&path, true).unwrap();
+        let fd = p.vfs.open_shared(&path, o, 1).unwrap();
+        p.vfs.pwrite(fd, b"900", 0).unwrap();
+        p.oom_file(&path, false).unwrap();
+        assert_eq!(p.proc_file(&path).unwrap(), b"900\n");
+        assert_eq!(p.proc_file("/proc/self/oom_score_adj").unwrap(), b"0\n");
+        assert!(p.oom_file("/proc/9999/oom_score_adj", false).is_none());
     }
 }
