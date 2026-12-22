@@ -217,6 +217,10 @@ pub enum Node {
     Bt(crate::bt::Ref),
     /// `/dev/input/event*`.
     Input(crate::input::Ref),
+    /// `/dev/block/loop<n>`, or `/dev/loop-control`.
+    Loop(Option<usize>),
+    /// The device mapper's control file (None), or `/dev/block/dm-<n>`.
+    Mapper(Option<usize>),
     Timer(Rc<RefCell<TimerFd>>),
     Signal(Rc<RefCell<crate::ipc::SignalFd>>),
     /// A BPF map, program or link (see [`crate::bpf`]).
@@ -436,6 +440,10 @@ pub struct Vfs {
     /// paths). A path under a mount point is walked as one under its
     /// source, so both name the same files (`/data/user/0` is `/data/data`).
     binds: Rc<RefCell<HashMap<String, String>>>,
+    pub loops: Rc<RefCell<crate::loopdev::Loops>>,
+    pub mapper: Rc<RefCell<crate::loopdev::Mapper>>,
+    /// Mounted loop devices, in order: device, mount point, file system.
+    pub loop_mounts: Rc<RefCell<Vec<(String, String, String)>>>,
     /// Host `stat` results (or errors: most lookups there are the linker
     /// probing for libraries that aren't) for paths on the read-only
     /// partitions, which never change; each Windows lookup costs ~100 µs.
@@ -848,6 +856,9 @@ impl Vfs {
                 // each of its files has one name.)
                 m.push(("/sys/kernel/tracing".to_string(), t));
             }
+            if let Ok(b) = TempDir::new("block") {
+                m.push(("/sys/block".to_string(), Rc::new(b)));
+            }
             // The unified cgroup hierarchy (the others live in /dev).
             if let Ok(cg) = TempDir::new("cgroup") {
                 m.push(("/sys/fs/cgroup".to_string(), Rc::new(cg)));
@@ -869,7 +880,7 @@ impl Vfs {
             m
         });
         let mounts = mounts.unwrap_or_default();
-        let binds = HashMap::from([("/sys/kernel/debug/tracing".to_string(), "/sys/kernel/tracing".to_string())]);
+        let binds = HashMap::from([("/sys/kernel/debug/tracing", "/sys/kernel/tracing"), ("/sys/class/block", "/sys/block")].map(|(a, b)| (a.to_string(), b.to_string())));
         Self {
             root,
             cwd: "/".into(),
@@ -885,6 +896,9 @@ impl Vfs {
             page_cache: Default::default(),
             link_cache: Default::default(),
             binds: Rc::new(RefCell::new(binds)),
+            loops: Default::default(),
+            mapper: Default::default(),
+            loop_mounts: Default::default(),
             ro_stats: Default::default(),
             stats: Default::default(),
             writers: Default::default(),
@@ -1169,6 +1183,100 @@ impl Vfs {
         Ok(())
     }
 
+    /// Loop device `k` was attached or let go: show it in /sys/block.
+    pub fn loop_changed(&mut self, k: usize) {
+        let dir = format!("/sys/block/loop{k}");
+        let file = self.loops.borrow().get(k).map(|b| b.file.clone());
+        for d in [dir.clone(), format!("{dir}/queue"), format!("{dir}/loop")] {
+            let _ = self.mkdir(&d);
+        }
+        let mut put = |name: &str, text: String| {
+            if let Ok(fd) = self.open(AT_FDCWD, &format!("{dir}/{name}"), 1 | O_CREAT | O_TRUNC) {
+                let _ = self.write(fd, text.as_bytes());
+                let _ = self.close(fd);
+            }
+        };
+        put("queue/read_ahead_kb", "128\n".into());
+        put("loop/backing_file", file.map_or(String::new(), |f| format!("{f}\n")));
+    }
+
+    /// The device mapper's files: its control, and the devices there are.
+    fn mapper_dev(&self, real: &str) -> Option<Option<usize>> {
+        if crate::loopdev::MAPPER.contains(&real) {
+            return Some(None);
+        }
+        let k = crate::loopdev::mapped(real)?;
+        self.mapper.borrow().get(k).map(|_| Some(k))
+    }
+
+    /// Mapped device `k` was made, started or removed. What the kernel and
+    /// ueventd would show of it: /sys/block, and links in /dev/block/mapper.
+    pub fn mapped_changed(&mut self, k: usize) {
+        let dir = format!("/sys/block/dm-{k}");
+        let dev = self.mapper.borrow().get(k).cloned();
+        let Some(d) = dev else {
+            let gone: Vec<String> = self.links.borrow().iter().filter(|(l, t)| l.starts_with("/dev/block/mapper/") && **t == format!("/dev/block/dm-{k}")).map(|(l, _)| l.clone()).collect();
+            for l in gone {
+                let _ = self.unlink(&l, false);
+            }
+            for f in ["dm/name", "dm/uuid"] {
+                let _ = self.unlink(&format!("{dir}/{f}"), false);
+            }
+            for s in 0..256 {
+                if self.unlink(&format!("{dir}/slaves/loop{s}"), true).is_err() && s > 0 && !self.stat_path(&format!("{dir}/slaves")).is_ok() {
+                    break;
+                }
+            }
+            for f in ["dm", "slaves", "queue", ""] {
+                let _ = self.unlink(format!("{dir}/{f}").trim_end_matches('/'), true);
+            }
+            return;
+        };
+        for d in ["/dev/block/mapper".to_string(), "/dev/block/mapper/by-uuid".into(), dir.clone(), format!("{dir}/dm"), format!("{dir}/slaves"), format!("{dir}/queue")] {
+            let _ = self.mkdir(&d);
+        }
+        for s in d.slaves() {
+            let _ = self.mkdir(&format!("{dir}/slaves/loop{s}"));
+        }
+        for (f, text) in [("dm/name", &d.name), ("dm/uuid", &d.uuid)] {
+            if let Ok(fd) = self.open(AT_FDCWD, &format!("{dir}/{f}"), 1 | O_CREAT | O_TRUNC) {
+                let _ = self.write(fd, format!("{text}\n").as_bytes());
+                let _ = self.close(fd);
+            }
+        }
+        let _ = self.symlink(&format!("/dev/block/dm-{k}"), &format!("/dev/block/mapper/{}", d.name));
+        if !d.uuid.is_empty() {
+            let _ = self.symlink(&format!("/dev/block/dm-{k}"), &format!("/dev/block/mapper/by-uuid/{}", d.uuid));
+        }
+    }
+
+    /// mount(2) of a loop device: an APEX at `/apex/<name>@<version>` is the
+    /// module unpacked at `/apex/<name>`.
+    pub fn mount_loop(&self, device: &str, target: &str, fs: &str) -> Result<(), i64> {
+        let target = normalize("/", target);
+        let name = target.rsplit('/').next().unwrap_or("").split('@').next().unwrap_or("");
+        let source = format!("/apex/{name}");
+        if name.is_empty() || !self.stat_path(&source).is_ok_and(|s| s.is_dir()) {
+            eprintln!("[loop] nothing unpacked for {target} (is {source} missing?)");
+            return Err(EINVAL);
+        }
+        self.bind_mount(&source, &target)?;
+        self.loop_mounts.borrow_mut().push((device.to_string(), target, fs.to_string()));
+        Ok(())
+    }
+
+    /// umount2(2) of such a mount; false if there is none at `target`.
+    pub fn umount_loop(&self, target: &str) -> bool {
+        let target = normalize("/", target);
+        let mut l = self.loop_mounts.borrow_mut();
+        let Some(i) = l.iter().rposition(|m| m.1 == target) else { return false };
+        l.remove(i);
+        if self.binds.borrow_mut().remove(&target).is_some() {
+            self.forget_walks();
+        }
+        true
+    }
+
     /// Host path for a guest path, symlinks resolved inside the guest.
     fn host(&self, gpath: &str, follow_last: bool) -> Result<PathBuf, i64> {
         self.map(&self.walk(gpath, follow_last)?)
@@ -1244,6 +1352,12 @@ impl Vfs {
         }
         if let Some(kind) = crate::input::kind(&gpath) {
             return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec }, 0);
+        }
+        if let Some(dev) = self.mapper_dev(&gpath) {
+            return self.install(Fd { node: Node::Mapper(dev), path: gpath, flags, cloexec }, 0);
+        }
+        if let Some(dev) = crate::loopdev::device(&gpath) {
+            return self.install(Fd { node: Node::Loop(dev), path: gpath, flags, cloexec }, 0);
         }
         if gpath == crate::bt::PATH {
             let node = Node::Bt(crate::bt::Controller::new());
@@ -1378,6 +1492,8 @@ impl Vfs {
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
             Node::Input(c) => Node::Input(c.clone()),
+            Node::Loop(k) => Node::Loop(*k),
+            Node::Mapper(k) => Node::Mapper(*k),
             Node::AddrSpace(s) => Node::AddrSpace(s.clone()),
             Node::Sync(t) => Node::Sync(*t),
             Node::Epoll(e) => Node::Epoll(e.clone()),
@@ -1446,6 +1562,9 @@ impl Vfs {
             page_cache: self.page_cache.clone(),
             link_cache: self.link_cache.clone(),
             binds: self.binds.clone(),
+            loops: self.loops.clone(),
+            mapper: self.mapper.clone(),
+            loop_mounts: self.loop_mounts.clone(),
             ro_stats: self.ro_stats.clone(),
             stats: self.stats.clone(),
             writers: self.writers.clone(),
@@ -1484,6 +1603,7 @@ impl Vfs {
             Node::Gpu(c) => Ready::Gpu(c.clone()),
             Node::Bt(c) => Ready::Bt(c.clone()),
             Node::Input(c) => Ready::Input(c.clone()),
+            Node::Loop(_) | Node::Mapper(_) => Ready::Always,
             Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
@@ -1595,6 +1715,7 @@ impl Vfs {
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
+            Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
             Node::Input(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) | Node::Image(s, pos) => {
@@ -1688,6 +1809,7 @@ impl Vfs {
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
             Node::Bt(c) => Ok(WriteTo::Done(c.borrow_mut().write(data) as i64)),
             Node::Input(_) => Ok(WriteTo::Done(data.len() as i64)), // (LEDs: there are none)
+            Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
@@ -1777,6 +1899,15 @@ impl Vfs {
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
         if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
+        }
+        if let Some(dev) = self.mapper_dev(&real) {
+            let (kind, rdev) = dev.map_or((S_IFCHR, 10 << 8 | 236), |k| (0o060000, 253 << 8 | k as u64));
+            return Ok(Stat { ino: ino(&real), mode: kind | 0o600, size: 0, mtime: 0, rdev, ..Default::default() });
+        }
+        if let Some(dev) = crate::loopdev::device(&real) {
+            // (Block devices have major number 7, the control is 10:237.)
+            let (kind, rdev) = dev.map_or((S_IFCHR, 10 << 8 | 237), |k| (0o060000, 7 << 8 | k as u64));
+            return Ok(Stat { ino: ino(&real), mode: kind | 0o600, size: 0, mtime: 0, rdev, ..Default::default() });
         }
         if self.socket_files.borrow().contains_key(&real) {
             self.host_stat(&real)?;

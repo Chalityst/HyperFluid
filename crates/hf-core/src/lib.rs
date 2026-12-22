@@ -33,6 +33,7 @@ pub mod jit;
 pub mod kconfig;
 pub mod linux;
 pub mod logd;
+pub mod loopdev;
 pub mod machine;
 pub mod memory;
 pub mod gles;

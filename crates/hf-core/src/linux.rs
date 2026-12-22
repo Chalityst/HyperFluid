@@ -2392,6 +2392,8 @@ impl Process {
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
+                n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
+                n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
                 // The Bluetooth controller's serial line: TCGETS, TCSETS(W, F),
                 // TCSBRK, TCXONC and TCFLSH. It is always raw.
@@ -2865,6 +2867,18 @@ impl Process {
                         if target.starts_with("/data") {
                             let _ = self.vfs.bind_mount(&src, &target);
                         }
+                        // apexd: /apex/<name>@<version> also at /apex/<name>,
+                        // where it is already.
+                        let m = self.vfs.loop_mounts.borrow().iter().find(|m| m.1 == src).cloned();
+                        if let Some((dev, _, fs)) = m {
+                            self.vfs.loop_mounts.borrow_mut().push((dev, target, fs));
+                        }
+                    }
+                } else if let (Ok(src), Ok(target)) = (self.read_cstr(a[0]), self.read_cstr(a[1])) {
+                    let src = if src.starts_with("/dev/") { self.vfs.walk(&src, true).unwrap_or(src) } else { src };
+                    if matches!(crate::loopdev::device(&src), Some(Some(_))) || crate::loopdev::mapped(&src).is_some() {
+                        let fs = self.read_cstr(a[2]).unwrap_or_default();
+                        return r(self.vfs.mount_loop(&src, &target, &fs).map(|_| 0));
                     }
                 }
                 if let Ok(target) = self.read_cstr(a[1]) {
@@ -2875,7 +2889,13 @@ impl Process {
                 }
                 Flow::Ret(0)
             }
-            nr::UMOUNT2 | nr::PIVOT_ROOT => Flow::Ret(0),
+            nr::UMOUNT2 => {
+                if let Ok(target) = self.read_cstr(a[0]) {
+                    self.vfs.umount_loop(&target);
+                }
+                Flow::Ret(0)
+            }
+            nr::PIVOT_ROOT => Flow::Ret(0),
             // Namespaces: there is one of each, so entering or leaving is a no-op.
             nr::UNSHARE | nr::SETNS => Flow::Ret(0),
             nr::WAITID => self.waitid(a),
@@ -3833,7 +3853,10 @@ impl Process {
             return Some(crate::kconfig::gzip(crate::kconfig::config(&String::from_utf8_lossy(&matrix), crate::vfs::KERNEL).as_bytes()));
         }
         if g == "/proc/mounts" {
-            return Some(MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n")).collect::<String>().into_bytes());
+            let fixed = MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n"));
+            let loops = self.vfs.loop_mounts.borrow();
+            let loops = loops.iter().map(|(dev, at, fs)| format!("{dev} {at} {fs} ro,dirsync,seclabel,nodev,noatime 0 0\n"));
+            return Some(fixed.chain(loops).collect::<String>().into_bytes());
         }
         if let Some(t) = self.proc_task_path(g) {
             return self.proc_file(&t);
@@ -3891,6 +3914,8 @@ impl Process {
             "mountinfo" => Some(
                 MOUNTS
                     .iter()
+                    .map(|&(dev, at, fs, opt)| (dev.to_string(), at.to_string(), fs.to_string(), opt))
+                    .chain(self.vfs.loop_mounts.borrow().iter().map(|(dev, at, fs)| (dev.clone(), at.clone(), fs.clone(), "ro,nodev,noatime")))
                     .enumerate()
                     .map(|(i, (dev, at, fs, opt))| format!("{} {} 0:{} / {at} {opt} - {fs} {dev} {opt}\n", 20 + i, if i == 0 { 1 } else { 20 }, i + 1))
                     .collect::<String>()
@@ -3973,6 +3998,50 @@ impl Process {
     }
 
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
+    fn loop_dev(&self, fd: i64) -> Option<Option<usize>> {
+        match self.vfs.fd(fd).ok()?.node {
+            crate::vfs::Node::Loop(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    fn mapper_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        if let crate::vfs::Node::Mapper(Some(k)) = self.vfs.fd(fd)?.node {
+            // The mapped device: its size, read-ahead, flushing.
+            let sectors: u64 = self.vfs.mapper.borrow().get(k).map_or(0, |d| d.table.iter().map(|t| t.1).sum());
+            return match cmd {
+                0x8008_1272 => self.write_bytes(arg, &(sectors * 512).to_le_bytes()).map(|_| 0), // BLKGETSIZE64
+                0x1261..=0x1263 | 0x125d => Ok(0),
+                0x1268 => self.write_bytes(arg, &512u32.to_le_bytes()).map(|_| 0), // BLKSSZGET
+                _ => Err(ENOTTY),
+            };
+        }
+        if cmd >> 8 & 0xff != 0xfd {
+            return Err(ENOTTY);
+        }
+        let size = self.read_u32(arg + 12)?;
+        let mut b = self.read_bytes(arg, size.min(1 << 20) as u64)?;
+        let changed = self.vfs.mapper.borrow_mut().ioctl(cmd & 0xff, &mut b)?;
+        self.write_bytes(arg, &b)?;
+        if let Some(k) = changed {
+            self.vfs.mapped_changed(k);
+        }
+        Ok(0)
+    }
+
+    fn loop_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let dev = self.loop_dev(fd).ok_or(ENOTTY)?;
+        let loops = self.vfs.loops.clone();
+        let file = |f: i64| Ok((self.vfs.fd(f)?.path.clone(), self.vfs.fstat(f)?.size));
+        let (r, effect) = loops.borrow_mut().ioctl(dev, cmd, arg, |n| self.read_bytes(arg, n), file)?;
+        match effect {
+            crate::loopdev::Effect::None => {}
+            crate::loopdev::Effect::Out(b) => self.write_bytes(arg, &b)?,
+            crate::loopdev::Effect::Changed => self.vfs.loop_changed(dev.unwrap()),
+        }
+        Ok(r)
+    }
+
     fn input_client(&self, fd: i64) -> Option<crate::input::Ref> {
         match &self.vfs.fd(fd).ok()?.node {
             crate::vfs::Node::Input(c) => Some(c.clone()),
