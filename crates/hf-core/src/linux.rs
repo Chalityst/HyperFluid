@@ -713,6 +713,9 @@ ro.hw_timeout_multiplier=5
 # the image's emulation GL driver, OpenGL ES 3.0.
 ro.hardware.egl=emulation
 ro.opengles.version=196608
+# This image starts its USB service only on an emulator (or with USB
+# features it doesn't declare); Settings crashes without it.
+ro.boot.qemu=1
 ro.boot.qemu.gltransport=pipe
 ";
 
@@ -828,7 +831,7 @@ impl Process {
                 let state = match &t.state {
                     TState::Dead => continue,
                     TState::Runnable => "runnable".into(),
-                    TState::Futex { addr, deadline, .. } => format!("futex {addr:#x} = {:x?} shared {} {}", m.mem.read(*addr, 2), m.mem.shared_key(*addr).is_some(), left(deadline)),
+                    TState::Futex { addr, deadline, .. } => format!("futex {addr:#x} = {:x?} next {:x?} shared {} {}", m.mem.read(*addr, 2), (1..9).map(|k| m.mem.read(addr + 4 * k, 2).unwrap_or(0)).collect::<Vec<_>>(), m.mem.shared_key(*addr).is_some(), left(deadline)),
                     TState::Blocked(Block::Io(w)) => wait(w),
                     TState::Blocked(Block::Poll { waits, deadline }) => format!("poll {:?} {}", waits.iter().map(wait).collect::<Vec<_>>(), left(deadline)),
                     TState::Blocked(Block::Sleep(d)) => format!("sleep {}", left(&Some(*d))),
@@ -3990,6 +3993,9 @@ impl Process {
         }
         self.input_due = host + 4_000_000;
         crate::hostgl::pump();
+        if crate::input::take_dump() {
+            self.stall_dump();
+        }
         if !crate::input::pending() {
             return false;
         }

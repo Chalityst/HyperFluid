@@ -93,6 +93,7 @@ thread_local! {
     static POSTED: RefCell<VecDeque<Host>> = const { RefCell::new(VecDeque::new()) };
     static CLIENTS: RefCell<Vec<Weak<RefCell<Client>>>> = const { RefCell::new(Vec::new()) };
     static STATE: RefCell<State> = RefCell::default();
+    static DUMP: Cell<bool> = const { Cell::new(false) };
     /// The window is on show (or `HF_INPUT=1`).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -118,6 +119,15 @@ pub fn window(shown: bool) {
 /// Is there anyone to interact with?
 pub fn active() -> bool {
     ACTIVE.with(Cell::get)
+}
+
+/// Ask for a list of what every thread waits for (Ctrl+F12 in the window).
+pub fn ask_dump() {
+    let _ = DUMP.try_with(|d| d.set(true));
+}
+
+pub fn take_dump() -> bool {
+    DUMP.with(|d| d.replace(false))
 }
 
 pub fn post(e: Host) {

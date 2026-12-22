@@ -612,7 +612,12 @@ impl Ctx {
             Work::DeadBinder(c) | Work::ClearDeathDone(c) => {
                 word(if matches!(w, Work::DeadBinder(_)) { br::DEAD_BINDER } else { br::CLEAR_DEATH_NOTIFICATION_DONE });
                 head.extend(c.to_le_bytes());
-                Item { head, mem: None, txn: false }
+                // A death ends the read, as on Linux: its recipient may make
+                // calls. With a new call after it in the same buffer, the
+                // thread would handle that inside its own call, and answer
+                // or be answered for the wrong one (system_server once held
+                // a lock forever, waiting for a reply it had already had).
+                Item { head, mem: None, txn: matches!(w, Work::DeadBinder(_)) }
             }
             Work::Txn(t) | Work::Reply(t) => {
                 let reply = t.target_ptr == u64::MAX;
@@ -1308,6 +1313,37 @@ mod tests {
         assert_eq!(cmds(&ctx, sm.proc, 1), [br::TRANSACTION_COMPLETE]);
         ctx.thread_exit(client.proc, 2);
         assert_eq!(cmds(&ctx, sm.proc, 1), [br::DEAD_REPLY]);
+    }
+
+    /// Nothing follows a death notice in a read: the process's next call
+    /// waits for another one, and may go to another thread.
+    #[test]
+    fn a_death_notice_ends_the_read() {
+        let hub = Hub::default();
+        let (sm, dying, client) = (open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap());
+        let ctx = sm.ctx.clone();
+        ctx.set_buffer(sm.proc, 0x10000, 0x10000).unwrap();
+        ctx.set_context_mgr(sm.proc, 0, 0, 0).unwrap();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        let mem = Flat(m);
+        for t in [1, 2] {
+            ctx.write(sm.proc, t, bc::ENTER_LOOPER, &[], &mem).unwrap();
+        }
+        ctx.write(dying.proc, 5, bc::TRANSACTION, &txn(0, 7, TF_ONE_WAY, (0, 24), (100, 8)), &mem).unwrap();
+        ctx.read(sm.proc, 1, 1024).unwrap();
+        ctx.write(sm.proc, 1, bc::ACQUIRE, &1u32.to_le_bytes(), &mem).unwrap();
+        let mut d = 1u32.to_le_bytes().to_vec();
+        d.extend(0xdeadu64.to_le_bytes());
+        ctx.write(sm.proc, 1, bc::REQUEST_DEATH_NOTIFICATION, &d, &mem).unwrap();
+        drop(dying);
+        ctx.write(client.proc, 6, bc::TRANSACTION, &txn(0, 9, 0, (0, 4), (0, 0)), &mem).unwrap();
+        let mut ok = true;
+        let i = ctx.read_in(sm.proc, 1, 1024, &mut ok).unwrap();
+        assert_eq!(u32_at(&i.head, 0), br::DEAD_BINDER);
+        assert!(i.txn, "the read ends here");
+        assert_eq!(u32_at(&ctx.read(sm.proc, 2, 1024).unwrap().head, 0), br::TRANSACTION);
     }
 
     #[test]

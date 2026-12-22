@@ -552,6 +552,15 @@ pub(crate) fn call(h: &mut Host, cur: Cur, name: &'static str, spec: &str, a: &m
             }
         }
         "glEGLImageTargetTexture2DOES" | "glEGLImageTargetRenderbufferStorageOES" => return (Vec::new(), 0),
+        // Saved programs don't work: the guest's encoder learns a program's
+        // uniforms and attributes only when it links one itself, and with
+        // a loaded one draws nothing. There are no binary formats, so apps
+        // compile their shaders (and Android's renderer ignores the
+        // programs it saved before).
+        "glGetIntegerv" if v(a, 0) == 0x87FE => return (vec![vec![0; 4]], 0), // GL_NUM_PROGRAM_BINARY_FORMATS
+        "glGetIntegerv" if v(a, 0) == 0x87FF => return (vec![vec![0; 4]], 0), // GL_PROGRAM_BINARY_FORMATS
+        "glGetProgramiv" if v(a, 1) == 0x8741 => return (vec![vec![0; 4]], 0), // GL_PROGRAM_BINARY_LENGTH
+        "glProgramBinary" => return (Vec::new(), 0), // (the program stays unlinked)
         "glFinishRoundTrip" => {
             let g = h.gles.gl.as_mut().unwrap();
             gl(g, "glFinish", &[]);

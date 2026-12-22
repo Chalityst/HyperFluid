@@ -95,6 +95,7 @@ mod win {
         fn GetSystemMetrics(index: i32) -> i32;
         fn LoadCursorW(inst: Handle, name: usize) -> Handle;
         fn SetCapture(h: Handle) -> Handle;
+        fn GetKeyState(key: i32) -> i16;
         fn ReleaseCapture() -> i32;
         fn ScreenToClient(h: Handle, p: *mut [i32; 2]) -> i32;
         fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const Handle, ms: u32, wake: u32, flags: u32) -> u32;
@@ -167,6 +168,8 @@ mod win {
                 let (x, y) = place(p);
                 input::post(Host::Wheel((w >> 16) as i16 as f32 / 120.0, x, y));
             }
+            0x0100 if w == 0x7b && unsafe { GetKeyState(0x11) } < 0 => input::ask_dump(), // Ctrl+F12
+            0x8000 => input::ask_dump(), // WM_APP, for scripts
             // Alt+F4 closes the window; every other key is the guest's.
             0x0104 if w == 0x73 => return unsafe { DefWindowProcW(h, m, w, l) },
             0x0100 | 0x0101 | 0x0104 | 0x0105 => {
