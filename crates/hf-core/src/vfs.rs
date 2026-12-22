@@ -45,6 +45,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ETIMEDOUT: i64 = 110;
     pub const EMSGSIZE: i64 = 90;
+    pub const EPROTO: i64 = 71;
     pub const EPROTOTYPE: i64 = 91;
     pub const ESOCKTNOSUPPORT: i64 = 94;
     pub const EOPNOTSUPP: i64 = 95;
@@ -507,6 +508,7 @@ pub struct Vfs {
     /// BPF objects pinned in the BPF filesystem, by guest path (each also
     /// has an empty host file there, for listings, stat and chmod).
     bpf_pins: Rc<RefCell<HashMap<String, crate::bpf::Obj>>>,
+    kernel: Rc<std::cell::OnceCell<crate::kconfig::Kernel>>,
     /// Which cgroup each process is in (see [`crate::cgroup`]).
     pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
     /// Netfilter's tables (see [`crate::netfilter`]).
@@ -712,13 +714,9 @@ const TRACEFS: &[(&str, &str)] = &[
     ("events/raw_syscalls/sys_exit/filter", "none"),
 ];
 
-/// The kernel release HyperFluid reports: one Android 14 accepts (it checks
-/// for 5.10, 5.15 or 6.1, and warns the user of anything else).
 /// The paths of TCP sockets' descriptors.
 const TCP4: &str = "socket:tcp4";
 const TCP6: &str = "socket:tcp6";
-
-pub const KERNEL: &str = "5.15.148-hyperfluid";
 
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/kptr_restrict", "0"),
@@ -727,7 +725,7 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/perf_event_paranoid", "2"),
     ("kernel/panic_on_oops", "1"),
     ("kernel/hostname", "localhost"),
-    ("kernel/osrelease", KERNEL),
+    ("kernel/osrelease", crate::kconfig::RELEASE),
     ("kernel/pid_max", "32768"),
     ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-hyperfluid01"),
     ("kernel/random/entropy_avail", "256"),
@@ -932,6 +930,7 @@ impl Vfs {
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
+            kernel: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
             gpu: Default::default(),
@@ -942,6 +941,17 @@ impl Vfs {
                 l
             })),
         }
+    }
+
+    /// The kernel HyperFluid is to this image.
+    pub fn kernel(&self) -> &crate::kconfig::Kernel {
+        self.kernel.get_or_init(|| {
+            let k = crate::kconfig::Kernel::of_image(|p| Some(String::from_utf8_lossy(&self.read_file(p).ok()?).into_owned()));
+            if let Some((_, sys)) = self.mounts.iter().find(|(at, _)| at == "/proc/sys").filter(|_| k.release != crate::kconfig::RELEASE) {
+                let _ = fs::write(sys.0.join("kernel/osrelease"), format!("{}\n", k.release));
+            }
+            k
+        })
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -1613,6 +1623,7 @@ impl Vfs {
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
+            kernel: self.kernel.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
             gpu: self.gpu.clone(),
@@ -1635,6 +1646,11 @@ impl Vfs {
             Node::Pipe(e) => e.ready(),
             Node::Sock(s) => s.ready(),
             Node::Event(e) => Ready::Event(e.clone()),
+            // A ring buffer no program writes to never has anything.
+            Node::Bpf(crate::bpf::Obj::Map(m)) if m.borrow().ring.is_some() => {
+                thread_local!(static NEVER: Rc<RefCell<EventFd>> = EventFd::new(0, false));
+                Ready::Event(NEVER.with(Rc::clone))
+            }
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
@@ -2244,6 +2260,20 @@ impl Vfs {
         }
     }
 
+    /// binderfs, just mounted at `gpath`: the driver's features.
+    pub fn binderfs_mounted(&self, gpath: &str) {
+        let Ok(host) = self.host(gpath, true) else { return };
+        let dir = host.join("features");
+        if fs::create_dir(&dir).is_ok() {
+            for f in crate::binder::FEATURES {
+                let _ = fs::write(dir.join(f), "1\n");
+            }
+        }
+        if let Ok(real) = self.walk(gpath, true) {
+            self.changed(&real, true);
+        }
+    }
+
     /// Open a cgroup's `cgroup.procs`/`tasks` for writing by process `pid`.
     pub fn open_cgroup_procs(&mut self, gpath: &str, root: &'static str, dir: &str, pid: u64, flags: u64) -> Result<i64, i64> {
         let node = Node::CgroupProcs(root, dir.to_string(), pid);
@@ -2332,7 +2362,7 @@ impl Vfs {
             crate::bpf::Obj::Map(_) => "anon_inode:bpf-map",
             crate::bpf::Obj::Prog(_) => "anon_inode:bpf-prog",
             crate::bpf::Obj::Link(_) => "anon_inode:bpf_link",
-            crate::bpf::Obj::Btf(..) => "anon_inode:btf",
+            crate::bpf::Obj::Btf(_) => "anon_inode:btf",
         };
         self.install_node(Node::Bpf(obj), name, if cloexec { O_CLOEXEC } else { 0 })
     }
@@ -2673,6 +2703,7 @@ impl Vfs {
     pub fn shm(&self, fd: i64) -> Result<ShmRef, i64> {
         match &self.fd(fd)?.node {
             Node::Shm(s, _) => Ok(s.clone()),
+            Node::Bpf(crate::bpf::Obj::Map(m)) => m.borrow().mapped().ok_or(EINVAL),
             _ => Err(EINVAL),
         }
     }
@@ -2748,7 +2779,10 @@ impl Vfs {
     }
 
     pub fn is_shm(&self, fd: i64) -> bool {
-        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Shm(..)))
+        self.fd(fd).is_ok_and(|f| match &f.node {
+            Node::Bpf(crate::bpf::Obj::Map(m)) => m.borrow().mapped().is_some(),
+            n => matches!(n, Node::Shm(..)),
+        })
     }
 
     /// `F_ADD_SEALS` / `F_GET_SEALS`.

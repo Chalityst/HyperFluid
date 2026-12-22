@@ -721,6 +721,16 @@ fn sdk_level(build_prop: &str) -> Option<u32> {
     build_prop.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk="))?.trim().parse().ok()
 }
 
+/// `/proc/bootconfig`: the board, whose init script (`init.ranchu.rc`)
+/// starts the services that match it, and what that script reads.
+const BOOTCONFIG: &str = "\
+androidboot.hardware = \"ranchu\"
+androidboot.qemu = \"1\"
+androidboot.serialno = \"HYPERFLUID0001\"
+androidboot.opengles.version = \"196608\"
+androidboot.dalvik.vm.heapsize = \"512m\"
+";
+
 const ODM_PROPS: &str = "\
 # HyperFluid board properties.
 # /data is a plain host directory: no file-based encryption to unlock
@@ -2909,6 +2919,9 @@ impl Process {
                 }
                 if let Ok(target) = self.read_cstr(a[1]) {
                     self.vfs.cgroup_mounted(&target);
+                    if self.read_cstr(a[2]).is_ok_and(|t| t == "binder") {
+                        self.vfs.binderfs_mounted(&target);
+                    }
                     if self.read_cstr(a[2]).is_ok_and(|t| t == "tmpfs") && target.starts_with("/data/") {
                         self.tmpfs_over.entry(self.pid).or_default().push(target.trim_end_matches('/').to_string());
                     }
@@ -3325,7 +3338,8 @@ impl Process {
             nr::UNAME => {
                 let mut buf = vec![0u8; 65 * 6];
                 let machine = if self.x64() { "x86_64" } else { "aarch64" };
-                for (i, f) in ["Linux", "hyperfluid", crate::vfs::KERNEL, "#1 SMP", machine, ""].iter().enumerate() {
+                let release = self.vfs.kernel().release.clone();
+                for (i, f) in ["Linux", "hyperfluid", &release, "#1 SMP", machine, ""].iter().enumerate() {
                     buf[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
                 }
                 r(self.write_bytes(a[0], &buf).map(|_| 0))
@@ -3496,7 +3510,7 @@ impl Process {
 
     /// `bpf(cmd, attr, size)`: maps, programs and pins (see [`crate::bpf`]).
     fn bpf(&mut self, cmd: u64, attr: u64, size: u64) -> Result<i64, i64> {
-        use crate::bpf::{Map, Obj, Prog};
+        use crate::bpf::{Btf, Kind, Map, Obj, Prog};
         const MAP_CREATE: u64 = 0;
         const MAP_LOOKUP_ELEM: u64 = 1;
         const MAP_UPDATE_ELEM: u64 = 2;
@@ -3507,7 +3521,17 @@ impl Process {
         const OBJ_GET: u64 = 7;
         const PROG_ATTACH: u64 = 8;
         const PROG_DETACH: u64 = 9;
+        const PROG_GET_NEXT_ID: u64 = 11;
+        const MAP_GET_NEXT_ID: u64 = 12;
+        const PROG_GET_FD_BY_ID: u64 = 13;
+        const MAP_GET_FD_BY_ID: u64 = 14;
         const OBJ_GET_INFO_BY_FD: u64 = 15;
+        const BTF_LOAD: u64 = 18;
+        const BTF_GET_FD_BY_ID: u64 = 19;
+        const MAP_LOOKUP_AND_DELETE_ELEM: u64 = 21;
+        const BTF_GET_NEXT_ID: u64 = 23;
+        const ITER_CREATE: u64 = 33;
+        const PROG_BIND_MAP: u64 = 35;
         const PROG_QUERY: u64 = 16;
         const RAW_TRACEPOINT_OPEN: u64 = 17;
         const MAP_FREEZE: u64 = 22;
@@ -3530,26 +3554,40 @@ impl Process {
         match cmd {
             MAP_CREATE => {
                 let m = Map::new(u32_at(0), u32_at(4), u32_at(8), u32_at(12), u32_at(16), name_at(28))?;
-                let o = Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m)));
-                o.publish();
-                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
+                self.vfs.bpf_fd(Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m))).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
-            18 => {
-                // BPF_BTF_LOAD
+            PROG_GET_NEXT_ID | MAP_GET_NEXT_ID | BTF_GET_NEXT_ID => {
+                let kind = match cmd {
+                    PROG_GET_NEXT_ID => Kind::Prog,
+                    MAP_GET_NEXT_ID => Kind::Map,
+                    _ => Kind::Btf,
+                };
+                let next = crate::bpf::next_id_of(kind, u32_at(0))?;
+                self.write_bytes(attr + 4, &next.to_le_bytes()).map(|_| 0)
+            }
+            PROG_GET_FD_BY_ID | MAP_GET_FD_BY_ID | BTF_GET_FD_BY_ID => {
+                let kind = match cmd {
+                    PROG_GET_FD_BY_ID => Kind::Prog,
+                    MAP_GET_FD_BY_ID => Kind::Map,
+                    _ => Kind::Btf,
+                };
+                self.vfs.bpf_fd(Obj::by_id(kind, u32_at(0))?, BPF_F_CLOEXEC_ALWAYS)
+            }
+            BTF_LOAD => {
                 let size = u32_at(16) as u64;
                 if size > 16 << 20 {
                     return Err(E2BIG);
                 }
-                let o = crate::bpf::load_btf(self.read_bytes(u64_at(0), size)?)?;
-                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
+                let b = Btf::new(self.read_bytes(u64_at(0), size)?)?;
+                self.vfs.bpf_fd(Obj::Btf(std::rc::Rc::new(b)).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
-            // BPF_{PROG,MAP}_GET_NEXT_ID, _GET_FD_BY_ID
-            11 | 12 => {
-                let id = crate::bpf::id_after(cmd == 12, u32_at(0)).ok_or(ENOENT)?;
-                self.write_bytes(attr + 4, &id.to_le_bytes()).map(|_| 0)
-            }
-            13 | 14 => self.vfs.bpf_fd(crate::bpf::by_id(cmd == 14, u32_at(0)).ok_or(ENOENT)?, BPF_F_CLOEXEC_ALWAYS),
-            MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY => {
+            // An iterator's output, which its program would write: none.
+            ITER_CREATE => match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
+                Obj::Link(_) => self.vfs.open_bytes("anon_inode:bpf_iter", b"", O_CLOEXEC),
+                _ => Err(EINVAL),
+            },
+            PROG_BIND_MAP => Ok(0),
+            MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY | MAP_LOOKUP_AND_DELETE_ELEM => {
                 let m = map(self, u32_at(0))?;
                 let (ks, vs) = {
                     let m = m.borrow();
@@ -3559,6 +3597,12 @@ impl Process {
                 match cmd {
                     MAP_LOOKUP_ELEM => {
                         let v = m.borrow().lookup(&key(self)?)?;
+                        self.write_bytes(u64_at(16), &v)?;
+                    }
+                    MAP_LOOKUP_AND_DELETE_ELEM => {
+                        let k = key(self)?;
+                        let v = m.borrow().lookup(&k)?;
+                        m.borrow_mut().delete(&k)?;
                         self.write_bytes(u64_at(16), &v)?;
                     }
                     MAP_UPDATE_ELEM => {
@@ -3581,9 +3625,7 @@ impl Process {
                 }
                 let insns = self.read_bytes(u64_at(8), n * 8)?;
                 let p = Prog::new(u32_at(0), &insns, name_at(48));
-                let o = Obj::Prog(std::rc::Rc::new(p));
-                o.publish();
-                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
+                self.vfs.bpf_fd(Obj::Prog(std::rc::Rc::new(p)).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
             OBJ_PIN => {
                 let path = self.read_cstr(u64_at(0))?;
@@ -3597,12 +3639,14 @@ impl Process {
                 let info = match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
                     Obj::Map(m) => m.borrow().info(),
                     Obj::Prog(p) | Obj::Link(p) => p.info(),
-                    // struct bpf_btf_info: btf, btf_size, id
-                    Obj::Btf(id, data) => {
-                        let mut i = vec![0u8; 16];
-                        i[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-                        i[12..16].copy_from_slice(&id.to_le_bytes());
-                        i
+                    Obj::Btf(b) => {
+                        // Its data goes where the caller's struct points.
+                        let ask = self.read_bytes(u64_at(8), 12)?;
+                        let (to, room) = (u64::from_le_bytes(ask[..8].try_into().unwrap()), u32::from_le_bytes(ask[8..].try_into().unwrap()));
+                        self.write_bytes(to, &b.data[..b.data.len().min(if to == 0 { 0 } else { room as usize })])?;
+                        let mut info = b.info();
+                        info[..8].copy_from_slice(&to.to_le_bytes());
+                        info
                     }
                 };
                 let n = (u32_at(4) as usize).min(info.len());
@@ -3648,6 +3692,7 @@ impl Process {
                     _ => Err(EINVAL),
                 }
             }
+            // (LINK_CREATE also takes a map to attach: struct_ops, not had.)
             MAP_FREEZE => {
                 map(self, u32_at(0))?.borrow_mut().freeze();
                 Ok(0)
@@ -3671,7 +3716,37 @@ impl Process {
             BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
             BINDER_VERSION => r(self.write_bytes(arg, &PROTOCOL_VERSION.to_le_bytes())),
             BINDER_SET_MAX_THREADS => r(self.read_u32(arg).map(|n| ctx.set_max_threads(me, n))),
-            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => Flow::Ret(0),
+            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => r(self.read_u32(arg).map(|n| ctx.set_spam_detection(me, n != 0))),
+            BINDER_GET_EXTENDED_ERROR => {
+                let (id, cmd, why) = ctx.take_error(me, tid);
+                let b: Vec<u8> = [id, cmd, why as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+                r(self.write_bytes(arg, &b))
+            }
+            BINDER_FREEZE => self.binder_freeze(arg),
+            BINDER_GET_FROZEN_INFO => r((|| {
+                let pid = self.read_u32(arg)? as u64;
+                let infos: Vec<(u32, u32)> = self.binder_devices().iter().filter_map(|c| c.frozen_info(pid)).collect();
+                let (sync, asy) = infos.into_iter().reduce(|a, b| (a.0 | b.0, a.1 | b.1)).ok_or(EINVAL)?;
+                self.write_bytes(arg + 4, &sync.to_le_bytes())?;
+                self.write_bytes(arg + 8, &asy.to_le_bytes())
+            })()),
+            BINDER_GET_NODE_DEBUG_INFO => r((|| {
+                let after = u64::from_le_bytes(self.read_bytes(arg, 8)?.try_into().unwrap());
+                let (ptr, cookie, strong, weak) = ctx.next_node(me, after).unwrap_or_default();
+                let mut b = ptr.to_le_bytes().to_vec();
+                b.extend(cookie.to_le_bytes());
+                b.extend((strong as u32).to_le_bytes());
+                b.extend((weak as u32).to_le_bytes());
+                self.write_bytes(arg, &b)
+            })()),
+            BINDER_GET_NODE_INFO_FOR_REF => r((|| {
+                let b = self.read_bytes(arg, 24)?;
+                if b[4..].iter().any(|&b| b != 0) {
+                    return Err(EINVAL);
+                }
+                let n = ctx.strong_count(me, u32::from_le_bytes(b[..4].try_into().unwrap()))?;
+                self.write_bytes(arg + 4, &n.to_le_bytes())
+            })()),
             BINDER_SET_CONTEXT_MGR => r(ctx.set_context_mgr(me, 0, 0, 0)),
             BINDER_SET_CONTEXT_MGR_EXT => r((|| {
                 // struct flat_binder_object: type, flags, binder, cookie
@@ -3685,6 +3760,49 @@ impl Process {
             }
             _ => Flow::Ret(-EINVAL),
         }
+    }
+
+    /// Every binder device in use (a process is frozen on all of them).
+    fn binder_devices(&self) -> Vec<std::rc::Rc<crate::binder::Ctx>> {
+        self.vfs.binder.borrow().values().cloned().collect()
+    }
+
+    /// `BINDER_FREEZE` {pid, enable, timeout_ms}: ActivityManager does it
+    /// before it stops a cached app, and to let it go on. A process with
+    /// calls still to finish gets `timeout_ms` for them.
+    fn binder_freeze(&mut self, arg: u64) -> Flow {
+        let (pid, enable, ms) = match self.read_bytes(arg, 12) {
+            Ok(b) => {
+                let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+                (w(0), w(4) != 0, w(8))
+            }
+            Err(e) => return Flow::Ret(-e),
+        };
+        let devs = self.binder_devices();
+        let waited = std::mem::take(&mut self.threads[self.cur].timed_out);
+        let mut any = false;
+        for d in &devs {
+            any |= match (enable, waited) {
+                (false, _) => d.frozen(pid, false),
+                (true, false) => d.freeze(pid),
+                (true, true) => true,
+            };
+        }
+        if !any {
+            return Flow::Ret(-EINVAL);
+        }
+        if enable && devs.iter().any(|d| d.busy(pid)) {
+            if ms > 0 && !waited {
+                let deadline = self.clock.get() + ms * 1_000_000;
+                return self.block(Block::Poll { waits: Vec::new(), deadline: Some(deadline) });
+            }
+            devs.iter().for_each(|d| d.freeze_failed(pid));
+            return Flow::Ret(-EAGAIN);
+        }
+        if enable {
+            devs.iter().for_each(|d| _ = d.frozen(pid, true));
+        }
+        Flow::Ret(0)
     }
 
     /// `BINDER_WRITE_READ`: run the commands in the write buffer, then fill
@@ -3875,7 +3993,21 @@ impl Process {
         s.into_bytes()
     }
 
+    /// The image's Android API level.
+    fn sdk(&self) -> Option<u32> {
+        sdk_level(&String::from_utf8_lossy(&self.vfs.read_file("/system/build.prop").ok()?))
+    }
+
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
+        if g == "/proc/cmdline" {
+            return Some(b"console=ttyS0 bootconfig\n".to_vec());
+        }
+        if g == "/proc/bootconfig" {
+            // What a boot loader tells Android. (Android 14 has always run
+            // here without its board's init script; later ones need it.)
+            let new = self.sdk().is_some_and(|v| v > 34);
+            return Some(if new { BOOTCONFIG.into() } else { Vec::new() });
+        }
         if let Some(extra) = extended_file(g).filter(|_| self.vfs.root.is_some()) {
             // The image's own file (if any), then HyperFluid's lines.
             let mut b = self.vfs.read_file(g).unwrap_or_default();
@@ -3884,8 +4016,7 @@ impl Process {
             }
             b.extend_from_slice(extra.as_bytes());
             if g == ODM_BUILD_PROP {
-                let system = self.vfs.read_file("/system/build.prop").unwrap_or_default();
-                if sdk_level(&String::from_utf8_lossy(&system)).is_none_or(|v| v <= 34) {
+                if self.sdk().is_none_or(|v| v <= 34) {
                     b.extend_from_slice(ODM_PROPS_FLAT_APEX.as_bytes());
                 }
                 let image = self.vfs.read_file(PRODUCT_BUILD_PROP).unwrap_or_default();
@@ -3971,8 +4102,8 @@ impl Process {
             return Some(s.into_bytes());
         }
         if g == "/proc/config.gz" {
-            let matrix = self.vfs.read_file(crate::kconfig::MATRIX).ok()?;
-            return Some(crate::kconfig::gzip(crate::kconfig::config(&String::from_utf8_lossy(&matrix), crate::vfs::KERNEL).as_bytes()));
+            let k = Some(self.vfs.kernel()).filter(|k| !k.matrix.is_empty())?;
+            return Some(crate::kconfig::gzip(crate::kconfig::config(&k.matrix, &k.release).as_bytes()));
         }
         if g == "/proc/mounts" {
             let fixed = MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n"));
@@ -4428,6 +4559,13 @@ impl Process {
         const CMP_REQUEUE: u64 = 4;
         const WAIT_BITSET: u64 = 9;
         const WAKE_BITSET: u64 = 10;
+        const LOCK_PI: u64 = 6;
+        const UNLOCK_PI: u64 = 7;
+        const TRYLOCK_PI: u64 = 8;
+        const LOCK_PI2: u64 = 13;
+        const WAITERS: u32 = 1 << 31;
+        const TID_MASK: u32 = 0x3fff_ffff;
+        const EDEADLK: i64 = 35;
         let (addr, op, val) = (a[0], a[1] & 0x7f, a[2]);
         match op {
             WAIT | WAIT_BITSET => {
@@ -4471,6 +4609,52 @@ impl Process {
                     }
                 }
                 Flow::Ret(woken + moved as i64)
+            }
+            // Priority-inheritance locks: the word holds the owner's tid (and
+            // whether anyone waits). There are no priorities to inherit
+            // here, but the kernel does hand the lock over.
+            LOCK_PI | LOCK_PI2 | TRYLOCK_PI => {
+                let (cur, me) = match self.read_u32(addr) {
+                    Ok(v) => (v, self.tid() as u32),
+                    Err(e) => return Flow::Ret(-e),
+                };
+                let set = |s: &mut Self, v: u32| s.write_bytes(addr, &v.to_le_bytes());
+                if cur & TID_MASK == 0 {
+                    return Flow::Ret(set(self, me | cur & WAITERS).map_or_else(|e| -e, |_| 0));
+                }
+                if cur & TID_MASK == me {
+                    return Flow::Ret(-EDEADLK);
+                }
+                if op == TRYLOCK_PI {
+                    return Flow::Ret(-EAGAIN);
+                }
+                // An absolute time: CLOCK_REALTIME, or the flag's choice.
+                let clock = if op == LOCK_PI || a[1] & 256 != 0 { 0 } else { 1 };
+                let deadline = match self.read_timespec(a[3]) {
+                    Ok(t) => t.map(|ns| ns.saturating_sub(self.clock_ns(clock) - self.clock.get())),
+                    Err(e) => return Flow::Ret(-e),
+                };
+                if let Err(e) = set(self, cur | WAITERS) {
+                    return Flow::Ret(-e);
+                }
+                self.park(TState::Futex { addr, bitset: u32::MAX, deadline })
+            }
+            UNLOCK_PI => {
+                match self.read_u32(addr) {
+                    Ok(v) if v & TID_MASK != self.tid() as u32 => return Flow::Ret(-EPERM),
+                    Err(e) => return Flow::Ret(-e),
+                    _ => {}
+                }
+                let waiting = |t: &Thread| matches!(t.state, TState::Futex { addr: w, .. } if w == addr);
+                let mut next = self.threads.iter().filter(|t| waiting(t)).map(|t| t.tid as u32);
+                let word = next.next().map_or(0, |tid| tid | if next.next().is_some() { WAITERS } else { 0 });
+                if let Err(e) = self.write_bytes(addr, &word.to_le_bytes()) {
+                    return Flow::Ret(-e);
+                }
+                if word != 0 {
+                    self.futex_wake(addr, 1, u32::MAX);
+                }
+                Flow::Ret(0)
             }
             _ => Flow::Ret(-ENOSYS),
         }

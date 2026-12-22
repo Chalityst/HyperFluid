@@ -1,6 +1,6 @@
 //! `/proc/config.gz`: the kernel configuration Android asks for.
 //!
-//! At each boot Android 14 checks that the kernel suits the image: its
+//! At each boot Android checks that the kernel suits the image: its
 //! release, and the options listed for that release in the image's
 //! compatibility matrix. HyperFluid is no Linux build and has no options.
 //! What they stand for it either does itself or an app finds missing when
@@ -9,8 +9,57 @@
 
 use std::collections::BTreeMap;
 
-/// The framework's requirements at the image's level.
-pub const MATRIX: &str = "/system/etc/vintf/compatibility_matrix.7.xml";
+/// The kernel the image is made for.
+pub struct Kernel {
+    /// Its release, as `uname` reports it.
+    pub release: String,
+    /// The API level of the image (0: not Android).
+    pub sdk: u32,
+    /// The text of the compatibility matrices that apply to it.
+    pub matrix: String,
+}
+
+/// The release of choice: Android 14 accepts it, and so does 17 for a vendor
+/// partition of level 8 (its network BPF loader wants 5.15.136 or later).
+pub const RELEASE: &str = "5.15.148-hyperfluid";
+
+impl Kernel {
+    /// Choose from the image's files; `read` returns a file's text.
+    pub fn of_image(read: impl Fn(&str) -> Option<String>) -> Kernel {
+        let matrix = |level: &str| read(&format!("/system/etc/vintf/compatibility_matrix.{level}.xml"));
+        let props = read("/system/build.prop").unwrap_or_default();
+        let sdk = props.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk=")?.trim().parse().ok()).unwrap_or(0);
+        // Level 7 (Android 13) is what Android 14 was brought up on. Later
+        // images also state the level their vendor partition is made for.
+        let mut text = matrix("7").unwrap_or_default();
+        let mut release = RELEASE.to_string();
+        if sdk > 34 {
+            let manifest = read("/vendor/etc/vintf/manifest.xml").unwrap_or_default();
+            let target = between(&manifest, "target-level=\"", "\"").map_or("7", |(l, _)| l);
+            if let Some(own) = matrix(target).filter(|_| target != "7") {
+                if !versions(&own).iter().any(|v| v.starts_with("5.15.")) {
+                    // The oldest kernel that level still takes.
+                    let number = |v: &String| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+                    if let Some(v) = versions(&own).into_iter().min_by_key(number) {
+                        release = format!("{v}-hyperfluid");
+                    }
+                }
+                text.push_str(&own);
+            }
+        }
+        Kernel { release, sdk, matrix: text }
+    }
+}
+
+/// The kernel versions a matrix lists.
+fn versions(mut s: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    while let Some((version, rest)) = between(s, "<kernel version=\"", "\"") {
+        v.push(version.to_string());
+        s = rest;
+    }
+    v
+}
 
 /// The text between `open` and `close`, and what follows.
 fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
@@ -108,6 +157,28 @@ mod tests {
         let got = config(&m, "5.15.148-hyperfluid");
         assert_eq!(got, "CONFIG_AIO=y\n# CONFIG_BAD is not set\nCONFIG_BITS=18\nCONFIG_DEV=\"a,b\"\nCONFIG_SMAP=y\nCONFIG_X86=y\nCONFIG_X86_64=y\n");
         assert_eq!(config("", "5.15.0"), "CONFIG_X86=y\nCONFIG_X86_64=y\n");
+    }
+
+    #[test]
+    fn the_image_chooses_its_kernel() {
+        let image = |sdk: u32, target: &'static str| {
+            Kernel::of_image(move |p| match p {
+                "/system/build.prop" => Some(format!("ro.x=1\nro.build.version.sdk={sdk}\n")),
+                "/vendor/etc/vintf/manifest.xml" => Some(format!("<manifest version=\"1.0\" type=\"device\" target-level=\"{target}\">")),
+                "/system/etc/vintf/compatibility_matrix.7.xml" => Some("<kernel version=\"5.10.107\" level=\"7\"/>".into()),
+                "/system/etc/vintf/compatibility_matrix.8.xml" => Some("<kernel version=\"5.15.0\" level=\"8\"/><kernel version=\"6.1.0\" level=\"8\"/>".into()),
+                "/system/etc/vintf/compatibility_matrix.202504.xml" => Some("<kernel version=\"6.12.0\" level=\"202504\"/>".into()),
+                _ => None,
+            })
+        };
+        let k = image(34, "8");
+        assert_eq!((k.release.as_str(), k.sdk), (RELEASE, 34));
+        assert!(!k.matrix.contains("level=\"8\""));
+        let k = image(37, "8");
+        assert_eq!((k.release.as_str(), k.sdk), (RELEASE, 37));
+        assert!(k.matrix.contains("level=\"7\"") && k.matrix.contains("level=\"8\""));
+        assert_eq!(image(37, "202504").release, "6.12.0-hyperfluid");
+        assert_eq!(Kernel::of_image(|_| None).release, RELEASE);
     }
 
     #[test]

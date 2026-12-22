@@ -11,7 +11,7 @@
 use crate::memory::{Shm, ShmRef};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 const EINVAL: i64 = 22;
 const ENOENT: i64 = 2;
@@ -30,10 +30,16 @@ pub const MAP_PERCPU_ARRAY: u32 = 6;
 pub const MAP_CGROUP_ARRAY: u32 = 8;
 pub const MAP_LRU_HASH: u32 = 9;
 pub const MAP_LRU_PERCPU_HASH: u32 = 10;
+pub const MAP_LPM_TRIE: u32 = 11;
 pub const MAP_ARRAY_OF_MAPS: u32 = 12;
 pub const MAP_DEVMAP: u32 = 14;
 pub const MAP_DEVMAP_HASH: u32 = 25;
 pub const MAP_RINGBUF: u32 = 27;
+/// Values kept with the kernel's own objects (sockets, inodes, tasks,
+/// cgroups), one per object: `max_entries` is 0.
+const MAP_STORAGE: [u32; 6] = [19, 21, 24, 28, 29, 32];
+/// Queues, stacks and bloom filters: maps without keys.
+const MAP_KEYLESS: [u32; 3] = [22, 23, 30];
 
 // Update flags.
 const BPF_NOEXIST: u64 = 1;
@@ -43,6 +49,9 @@ const BPF_EXIST: u64 = 2;
 const BPF_F_RDONLY: u32 = 1 << 3;
 /// Programs can't write the map (the kernel sets it on device maps).
 const BPF_F_RDONLY_PROG: u32 = 1 << 7;
+
+/// An array userspace may map (`BPF_F_MMAPABLE`).
+const BPF_F_MMAPABLE: u32 = 1 << 10;
 
 /// CPUs a per-CPU value has a slot for (HyperFluid runs one).
 pub const NR_CPUS: usize = 1;
@@ -69,17 +78,16 @@ pub struct Map {
     pub id: u32,
     frozen: bool,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// A ring buffer's pages: consumer page, producer page, then the data.
+    /// A ring buffer's pages: consumer page, producer page, then the data
+    /// (twice, as Linux maps it: a record that wraps reads on).
     pub ring: Option<ShmRef>,
+    /// A mappable array's values, 8 bytes aligned.
+    pages: Option<ShmRef>,
 }
 
 impl Map {
     pub fn new(ty: u32, key_size: u32, value_size: u32, max_entries: u32, flags: u32, name: [u8; 16]) -> Result<Map, i64> {
-        // Storage attached to an object (cgroup, socket, inode, task) has no
-        // size of its own; queues, stacks and bloom filters have no keys.
-        let storage = matches!(ty, 19 | 21 | 24 | 28 | 29 | 32);
-        let keyless = matches!(ty, 22 | 23 | 30);
-        if (max_entries == 0) != storage {
+        if (max_entries == 0) != MAP_STORAGE.contains(&ty) {
             return Err(EINVAL);
         }
         let ring = if ty == MAP_RINGBUF {
@@ -87,9 +95,9 @@ impl Map {
             if key_size != 0 || value_size != 0 || !n.is_power_of_two() || !n.is_multiple_of(PAGE) {
                 return Err(EINVAL);
             }
-            Some(Shm::new(2 * PAGE + n, "bpf_ringbuf"))
+            Some(Shm::new(2 * PAGE + 2 * n, "bpf_ringbuf"))
         } else {
-            if value_size == 0 || (key_size == 0) != keyless || key_size > 512 || value_size > 1 << 20 {
+            if value_size == 0 || (key_size == 0) != MAP_KEYLESS.contains(&ty) || key_size > 512 || value_size > 1 << 20 {
                 return Err(EINVAL);
             }
             if Self::is_array_type(ty) && key_size != 4 {
@@ -98,7 +106,25 @@ impl Map {
             None
         };
         let flags = if matches!(ty, MAP_DEVMAP | MAP_DEVMAP_HASH) { flags | BPF_F_RDONLY_PROG } else { flags };
-        Ok(Map { ty, key_size, value_size, max_entries, flags, name, id: next_id(), frozen: false, data: BTreeMap::new(), ring })
+        let mut m = Map { ty, key_size, value_size, max_entries, flags, name, id: next_id(), frozen: false, data: BTreeMap::new(), ring, pages: None };
+        if flags & BPF_F_MMAPABLE != 0 {
+            if ty != MAP_ARRAY {
+                return Err(EINVAL);
+            }
+            let len = m.stride().checked_mul(max_entries as usize).filter(|&n| n <= 1 << 30).ok_or(E2BIG)?;
+            m.pages = Some(Shm::new(len.next_multiple_of(PAGE), "bpf_map"));
+        }
+        Ok(m)
+    }
+
+    /// What `mmap` of the map shows, if it can be mapped.
+    pub fn mapped(&self) -> Option<ShmRef> {
+        self.ring.clone().or_else(|| self.pages.clone())
+    }
+
+    /// Bytes from one value of a mappable array to the next.
+    fn stride(&self) -> usize {
+        (self.value_size as usize).next_multiple_of(8)
     }
 
     fn is_array_type(ty: u32) -> bool {
@@ -133,10 +159,30 @@ impl Map {
             return Err(EINVAL);
         }
         if self.is_array() {
-            self.index(key).ok_or(ENOENT)?;
+            let i = self.index(key).ok_or(ENOENT)?;
+            if let Some(p) = &self.pages {
+                let mut v = vec![0; self.value_size as usize];
+                p.borrow().read_at(i as usize * self.stride(), &mut v);
+                return Ok(v);
+            }
             return Ok(self.data.get(key).cloned().unwrap_or_else(|| vec![0; self.user_value_size()]));
         }
+        if self.ty == MAP_LPM_TRIE {
+            return self.longest_prefix(key).ok_or(ENOENT);
+        }
         self.data.get(key).cloned().ok_or(ENOENT)
+    }
+
+    /// A longest-prefix-match lookup. Keys are a prefix length in bits
+    /// (u32), then the data, most significant bit first.
+    fn longest_prefix(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let bits = |k: &[u8]| (u32::from_le_bytes(k[..4].try_into().unwrap()) as usize).min(8 * (k.len() - 4));
+        let matches = |k: &[u8]| {
+            let n = bits(k);
+            let (whole, rest) = (4 + n / 8, n % 8);
+            n <= bits(key) && k[4..whole] == key[4..whole] && (rest == 0 || (k[whole] ^ key[whole]) >> (8 - rest) == 0)
+        };
+        self.data.iter().filter(|(k, _)| matches(k)).max_by_key(|(k, _)| bits(k)).map(|(_, v)| v.clone())
     }
 
     pub fn update(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<(), i64> {
@@ -147,9 +193,13 @@ impl Map {
             return Err(EPERM);
         }
         if self.is_array() {
-            self.index(key).ok_or(E2BIG)?;
+            let i = self.index(key).ok_or(E2BIG)?;
             if flags & 0xff == BPF_NOEXIST {
                 return Err(EEXIST); // array slots always exist
+            }
+            if let Some(p) = &self.pages {
+                p.borrow_mut().write_at(i as usize * self.stride(), value);
+                return Ok(());
             }
         } else {
             let exists = self.data.contains_key(key);
@@ -158,7 +208,7 @@ impl Map {
                 BPF_EXIST if !exists => return Err(ENOENT),
                 _ => {}
             }
-            if !exists && self.data.len() >= self.max_entries as usize {
+            if !exists && self.data.len() >= self.max_entries as usize && !MAP_STORAGE.contains(&self.ty) {
                 if matches!(self.ty, MAP_LRU_HASH | MAP_LRU_PERCPU_HASH) {
                     // (Recency isn't tracked: the smallest key goes.)
                     let k = self.data.keys().next().cloned().unwrap();
@@ -285,6 +335,30 @@ pub fn attached(target: &str, ty: u32) -> Vec<u32> {
     ATTACHED.with_borrow(|a| a.get(&(target.to_string(), ty)).map_or(vec![], |v| v.iter().map(|p| p.id).collect()))
 }
 
+/// Type information a loader hands over (`BPF_BTF_LOAD`): kept, not used.
+pub struct Btf {
+    pub id: u32,
+    pub data: Vec<u8>,
+}
+
+impl Btf {
+    pub fn new(data: Vec<u8>) -> Result<Btf, i64> {
+        // struct btf_header: magic, version, flags, hdr_len, ...
+        if data.len() < 24 || data[..3] != [0x9f, 0xeb, 1] {
+            return Err(EINVAL);
+        }
+        Ok(Btf { id: next_id(), data })
+    }
+
+    /// `struct bpf_btf_info`, its data pointer left 0.
+    pub fn info(&self) -> Vec<u8> {
+        let mut b = vec![0u8; 32];
+        b[8..12].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&self.id.to_le_bytes());
+        b
+    }
+}
+
 /// What a BPF file descriptor (or a pin in `/sys/fs/bpf`) holds.
 #[derive(Clone)]
 pub enum Obj {
@@ -292,58 +366,65 @@ pub enum Obj {
     Prog(Rc<Prog>),
     /// A link or raw tracepoint: attaches a program (to nothing, here).
     Link(Rc<Prog>),
-    /// Type information (BTF): its id and its bytes.
-    Btf(u32, Rc<Vec<u8>>),
+    Btf(Rc<Btf>),
 }
 
-/// `BPF_BTF_LOAD`: kept as it is, after a look at the header.
-pub fn load_btf(data: Vec<u8>) -> Result<Obj, i64> {
-    if data.len() < 24 || data[..2] != [0x9f, 0xeb] {
-        return Err(EINVAL);
+/// The kinds of object that `BPF_*_GET_NEXT_ID` list.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Prog,
+    Map,
+    Btf,
+}
+
+enum Known {
+    Map(Weak<RefCell<Map>>),
+    Prog(Weak<Prog>),
+    Btf(Weak<Btf>),
+}
+
+impl Known {
+    fn get(&self) -> Option<Obj> {
+        match self {
+            Known::Map(m) => m.upgrade().map(Obj::Map),
+            Known::Prog(p) => p.upgrade().map(Obj::Prog),
+            Known::Btf(b) => b.upgrade().map(Obj::Btf),
+        }
     }
-    Ok(Obj::Btf(next_id(), Rc::new(data)))
 }
 
 thread_local! {
-    /// Every program and map there is, for the lookups by id.
-    static ALL: std::cell::RefCell<Vec<(u32, bool, std::rc::Weak<dyn std::any::Any>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Every object made, by kind and id, while it is alive.
+    static KNOWN: RefCell<BTreeMap<(Kind, u32), Known>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 impl Obj {
-    /// Its id, and whether it is a map (the rest have none).
-    fn id(&self) -> Option<(u32, bool)> {
-        match self {
-            Obj::Prog(p) => Some((p.id, false)),
-            Obj::Map(m) => Some((m.borrow().id, true)),
-            Obj::Btf(..) | Obj::Link(_) => None,
-        }
-    }
-
-    /// Make it known by its id, for as long as anything holds it.
-    pub fn publish(&self) {
-        let Some((id, map)) = self.id() else { return };
-        let weak: std::rc::Weak<dyn std::any::Any> = match self {
-            Obj::Prog(p) => { let w = std::rc::Rc::downgrade(p); w }
-            Obj::Map(m) => { let w = std::rc::Rc::downgrade(m); w }
-            Obj::Btf(..) | Obj::Link(_) => return,
+    /// A new object, listed from now on.
+    pub fn listed(self) -> Obj {
+        let (key, known) = match &self {
+            Obj::Map(m) => ((Kind::Map, m.borrow().id), Known::Map(Rc::downgrade(m))),
+            Obj::Prog(p) => ((Kind::Prog, p.id), Known::Prog(Rc::downgrade(p))),
+            Obj::Btf(b) => ((Kind::Btf, b.id), Known::Btf(Rc::downgrade(b))),
+            Obj::Link(_) => return self,
         };
-        ALL.with(|a| {
-            let mut a = a.borrow_mut();
-            a.retain(|e| e.2.strong_count() > 0);
-            a.push((id, map, weak));
-        });
+        KNOWN.with(|k| k.borrow_mut().insert(key, known));
+        self
+    }
+
+    pub fn by_id(kind: Kind, id: u32) -> Result<Obj, i64> {
+        KNOWN.with(|k| k.borrow().get(&(kind, id)).and_then(Known::get)).ok_or(ENOENT)
     }
 }
 
-/// BPF_{PROG,MAP}_GET_NEXT_ID: the next id after `id`.
-pub fn id_after(map: bool, id: u32) -> Option<u32> {
-    ALL.with(|a| a.borrow().iter().filter(|e| e.1 == map && e.0 > id && e.2.strong_count() > 0).map(|e| e.0).min())
-}
-
-/// BPF_{PROG,MAP}_GET_FD_BY_ID.
-pub fn by_id(map: bool, id: u32) -> Option<Obj> {
-    let o = ALL.with(|a| a.borrow().iter().find(|e| e.1 == map && e.0 == id).and_then(|e| e.2.upgrade()))?;
-    if map { o.downcast().ok().map(Obj::Map) } else { o.downcast().ok().map(Obj::Prog) }
+/// The id after `id`: ENOENT past the last, which netbpfload insists on (it
+/// stops the boot at any other error).
+pub fn next_id_of(kind: Kind, id: u32) -> Result<u32, i64> {
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        k.retain(|_, v| v.get().is_some());
+        let next = k.range((std::ops::Bound::Excluded((kind, id)), std::ops::Bound::Included((kind, u32::MAX)))).next();
+        next.map(|(&(_, id), _)| id).ok_or(ENOENT)
+    })
 }
 
 #[cfg(test)]
@@ -388,6 +469,55 @@ mod tests {
         assert_eq!(m.next_key(Some(&k2)), Err(ENOENT));
         m.delete(&k1).unwrap();
         assert_eq!(m.next_key(Some(&k1)).unwrap(), k2, "a missing key restarts");
+    }
+
+    #[test]
+    fn longest_prefix_wins() {
+        // netd's local network rules: LPM tries with BPF_F_NO_PREALLOC.
+        let mut m = Map::new(MAP_LPM_TRIE, 8, 1, 9, 1, [0; 16]).unwrap();
+        let key = |bits: u32, a: [u8; 4]| [bits.to_le_bytes(), a].concat();
+        m.update(&key(8, [10, 0, 0, 0]), &[1], 0).unwrap();
+        m.update(&key(12, [10, 16, 0, 0]), &[2], 0).unwrap();
+        assert_eq!(m.lookup(&key(32, [10, 1, 2, 3])).unwrap(), [1]);
+        assert_eq!(m.lookup(&key(32, [10, 31, 2, 3])).unwrap(), [2]);
+        assert_eq!(m.lookup(&key(32, [10, 32, 2, 3])).unwrap(), [1]);
+        assert_eq!(m.lookup(&key(32, [11, 0, 0, 1])), Err(ENOENT));
+        assert_eq!(m.lookup(&key(4, [10, 0, 0, 0])), Err(ENOENT));
+        m.delete(&key(12, [10, 16, 0, 0])).unwrap();
+        assert_eq!(m.lookup(&key(32, [10, 31, 2, 3])).unwrap(), [1]);
+    }
+
+    #[test]
+    fn storage_and_mappable_maps() {
+        // The two of netd.o that differ: sk_storage and configuration_map.
+        assert!(Map::new(24, 4, 8, 0, 513, [0; 16]).is_ok());
+        assert_eq!(Map::new(24, 4, 8, 1, 513, [0; 16]).err(), Some(EINVAL));
+        assert_eq!(Map::new(1, 4, 8, 0, 0, [0; 16]).err(), Some(EINVAL));
+        let mut m = Map::new(MAP_ARRAY, 4, 4, 2, BPF_F_MMAPABLE, [0; 16]).unwrap();
+        let (one, pages) = (1u32.to_le_bytes(), m.mapped().unwrap());
+        m.update(&one, &[7; 4], 0).unwrap();
+        pages.borrow_mut().write_at(9, &[8]);
+        assert_eq!(m.lookup(&one).unwrap(), [7, 8, 7, 7]);
+        assert_eq!(pages.borrow().len(), PAGE);
+        assert!(Map::new(MAP_ARRAY, 4, 4, 2, 0, [0; 16]).unwrap().mapped().is_none());
+    }
+
+    #[test]
+    fn objects_are_listed_while_they_live() {
+        assert_eq!(next_id_of(Kind::Map, 0), Err(ENOENT));
+        let map = |n| Obj::Map(Rc::new(RefCell::new(Map::new(1, 4, 4, n, 0, [0; 16]).unwrap()))).listed();
+        let (a, b) = (map(1), map(2));
+        let p = Obj::Prog(Rc::new(Prog::new(1, &[0; 8], [0; 16]))).listed();
+        let first = next_id_of(Kind::Map, 0).unwrap();
+        let second = next_id_of(Kind::Map, first).unwrap();
+        assert_eq!(next_id_of(Kind::Map, second), Err(ENOENT));
+        assert!(matches!(Obj::by_id(Kind::Map, second), Ok(Obj::Map(m)) if m.borrow().max_entries == 2));
+        assert!(Obj::by_id(Kind::Prog, second).is_err());
+        drop(a);
+        assert_eq!(next_id_of(Kind::Map, 0), Ok(second));
+        assert!(next_id_of(Kind::Prog, 0).is_ok());
+        drop((b, p));
+        assert_eq!(next_id_of(Kind::Prog, 0), Err(ENOENT));
     }
 
     #[test]
