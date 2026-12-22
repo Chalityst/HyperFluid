@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The shell takes the place of the launcher's recents and taskbar. -->
+    <string name="config_recentsComponentName">com.hyperfluid.shell/com.hyperfluid.shell.HomeActivity</string>
+    <!-- Services allowed to see notifications from the start (the taskbar's count). -->
+    <string name="config_defaultListenerAccessPackages">com.hyperfluid.shell</string>
+</resources>

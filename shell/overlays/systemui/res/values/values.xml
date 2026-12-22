@@ -1,0 +1,31 @@
+<resources>
+    <!-- Colours made from the wallpaper: off, or they would cover ours. -->
+    <bool name="flag_monet">false</bool>
+    <!-- Quick settings: round tiles (four wide on a phone already). -->
+    <dimen name="common_tile_default_active_tile_corner_radius">36dp</dimen>
+    <dimen name="common_tile_default_active_icon_corner_radius">28dp</dimen>
+    <dimen name="qs_tile_margin_horizontal">10dp</dimen>
+    <dimen name="qs_corner_radius">26dp</dimen>
+    <!-- The brightness and volume sliders there: a capsule. -->
+    <dimen name="overlay_qs_layout_brightness_track_height">44dp</dimen>
+    <dimen name="overlay_qs_layout_brightness_rounded_corner">22dp</dimen>
+    <dimen name="overlay_qs_layout_brightness_thumb_height">44dp</dimen>
+    <!-- Notifications and the panel they are on. -->
+    <dimen name="notification_corner_radius">26dp</dimen>
+    <dimen name="notification_corner_radius_small">6dp</dimen>
+    <dimen name="notification_scrim_corner_radius">26dp</dimen>
+    <dimen name="overlay_panel_shape_radius">32dp</dimen>
+    <color name="materialColorSurfaceContainerHigh">#FFFFFF</color>
+    <color name="shade_panel_fallback">#F4F4F7</color>
+    <!-- The volume panel. -->
+    <dimen name="volume_dialog_background_corner_radius">32dp</dimen>
+    <dimen name="volume_dialog_horizontal_background_corner_radius">32dp</dimen>
+    <dimen name="volume_dialog_floating_slider_background_corner_radius">26dp</dimen>
+    <!-- The status bar, clear of a phone's round corners. -->
+    <dimen name="status_bar_padding_start">14dp</dimen>
+    <dimen name="status_bar_padding_end">14dp</dimen>
+    <!-- Windows in desktop mode. -->
+    <dimen name="freeform_decor_caption_height">40dp</dimen>
+    <dimen name="desktop_windowing_freeform_rounded_corner_radius">18dp</dimen>
+    <dimen name="desktop_mode_layout_menu_corner_radius">20dp</dimen>
+</resources>

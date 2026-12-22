@@ -1,0 +1,15 @@
+<resources>
+    <color name="background_color">#F4F4F7</color>
+    <color name="agenda_general_background_color">#F4F4F7</color>
+    <color name="agenda_past_days_bar_background_color">#ECECF0</color>
+    <color name="calendar_date_banner_background">#F4F4F7</color>
+    <color name="calendar_hour_background">#F4F4F7</color>
+    <color name="calendar_grid_area_selected">#E62F6BFF</color>
+    <color name="calendar_grid_line_inner_horizontal_color">#DCDCE2</color>
+    <color name="calendar_grid_line_inner_vertical_color">#DCDCE2</color>
+    <color name="month_bgcolor">#F4F4F7</color>
+    <color name="month_other_bgcolor">#ECECF0</color>
+    <color name="month_grid_lines">#DCDCE2</color>
+    <color name="month_selected_week_bgcolor">#D8E4FF</color>
+    <color name="day_past_background_color">#ECECF0</color>
+</resources>

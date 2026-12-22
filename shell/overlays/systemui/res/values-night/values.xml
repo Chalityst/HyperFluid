@@ -1,0 +1,4 @@
+<resources>
+    <color name="materialColorSurfaceContainerHigh">#1F1F23</color>
+    <color name="shade_panel_fallback">#000000</color>
+</resources>
