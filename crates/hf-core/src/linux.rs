@@ -676,6 +676,7 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
 }
 
 const ENETUNREACH: i64 = 101;
+const FINIT_MODULE: u64 = 273;
 const EADDRNOTAVAIL: i64 = 99;
 /// The namespaces the system starts with (their inode number).
 const FIRST_NS: u64 = 4_026_531_840;
@@ -2938,6 +2939,8 @@ impl Process {
             // Namespaces share one view of the system, but a mount namespace
             // has an identity: Android's init tells by it whether it has left
             // the one it started in.
+            // Loading a kernel module: every driver Android has here is built in.
+            FINIT_MODULE => r(self.vfs.fd(fd).map(|_| 0)),
             nr::UNSHARE => {
                 if a[0] & CLONE_NEWNS != 0 {
                     self.new_mnt_ns(self.pid);
@@ -3999,6 +4002,17 @@ impl Process {
     }
 
     fn proc_file(&self, g: &str) -> Option<Vec<u8>> {
+        if g == "/vendor/etc/fstab.ranchu" && self.sdk().is_some_and(|v| v > 34) {
+            // The board's partitions: here they are directories, in place
+            // already (see INIT_RC_EXTRA for what mounting /data would do).
+            return Some(b"# HyperFluid: everything is mounted.\n".to_vec());
+        }
+        if g == "/proc/filesystems" {
+            let nodev = ["sysfs", "tmpfs", "bdev", "proc", "cgroup", "cgroup2", "devtmpfs", "binder", "configfs", "debugfs", "tracefs", "securityfs", "selinuxfs", "bpf", "pipefs", "ramfs", "devpts", "overlay", "functionfs", "incremental-fs", "fuse", "fusectl"];
+            let mut s: String = nodev.iter().map(|f| format!("nodev\t{f}\n")).collect();
+            s += "\text4\n\text3\n\text2\n\tvfat\n\texfat\n\tf2fs\n\terofs\n";
+            return Some(s.into_bytes());
+        }
         if g == "/proc/cmdline" {
             return Some(b"console=ttyS0 bootconfig\n".to_vec());
         }
