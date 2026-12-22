@@ -462,6 +462,86 @@ const SYS_CPU: &[(&str, &str)] = &[
     ("cpufreq/policy0/scaling_governor", "performance"),
 ];
 
+/// A minimal tracefs, mounted at `/sys/kernel/tracing` and
+/// `/sys/kernel/debug/tracing`: the atrace HAL aborts unless the event root
+/// stats, and init, atrace and perfetto write these control files. Writes
+/// are kept (as plain files) but nothing is ever traced; `trace_marker` is
+/// a null device (see [`device`]), and tracing stays off.
+const TRACEFS: &[(&str, &str)] = &[
+    ("tracing_on", "0"),
+    ("buffer_size_kb", "1408"),
+    ("buffer_total_size_kb", "1408"),
+    ("trace_clock", "[local] global counter uptime perf mono mono_raw boot"),
+    ("current_tracer", "nop"),
+    ("available_tracers", "nop"),
+    ("set_event", ""),
+    ("set_ftrace_filter", ""),
+    ("saved_cmdlines_size", "128"),
+    ("saved_cmdlines", ""),
+    ("synthetic_events", ""),
+    ("trace", ""),
+    ("trace_options", ""),
+    ("options/overwrite", "1"),
+    ("options/print-tgid", "0"),
+    ("options/record-tgid", "0"),
+    ("per_cpu/cpu0/trace", ""),
+    ("per_cpu/cpu0/trace_pipe_raw", ""),
+    ("per_cpu/cpu0/stats", ""),
+    ("events/enable", "0"),
+    ("events/header_page", ""),
+    ("events/header_event", ""),
+    ("events/sched/sched_switch/enable", "0"),
+    ("events/sched/sched_wakeup/enable", "0"),
+    ("events/sched/sched_waking/enable", "0"),
+    ("events/sched/sched_wakeup_new/enable", "0"),
+    ("events/sched/sched_blocked_reason/enable", "0"),
+    ("events/sched/sched_cpu_hotplug/enable", "0"),
+    ("events/sched/sched_pi_setprio/enable", "0"),
+    ("events/sched/sched_process_exit/enable", "0"),
+    ("events/sched/sched_process_free/enable", "0"),
+    ("events/power/cpu_frequency/enable", "0"),
+    ("events/power/cpu_idle/enable", "0"),
+    ("events/power/clock_enable/enable", "0"),
+    ("events/power/clock_disable/enable", "0"),
+    ("events/power/clock_set_rate/enable", "0"),
+    ("events/power/suspend_resume/enable", "0"),
+    ("events/power/gpu_frequency/enable", "0"),
+    ("events/binder/binder_transaction/enable", "0"),
+    ("events/binder/binder_transaction_received/enable", "0"),
+    ("events/binder/binder_transaction_alloc_buf/enable", "0"),
+    ("events/binder/binder_set_priority/enable", "0"),
+    ("events/binder/binder_lock/enable", "0"),
+    ("events/binder/binder_locked/enable", "0"),
+    ("events/binder/binder_unlock/enable", "0"),
+    ("events/cgroup/enable", "0"),
+    ("events/irq/enable", "0"),
+    ("events/ipi/enable", "0"),
+    ("events/workqueue/enable", "0"),
+    ("events/regulator/enable", "0"),
+    ("events/kmem/rss_stat/enable", "0"),
+    ("events/kmem/ion_heap_grow/enable", "0"),
+    ("events/kmem/ion_heap_shrink/enable", "0"),
+    ("events/task/task_newtask/enable", "0"),
+    ("events/task/task_rename/enable", "0"),
+    ("events/oom/oom_score_adj_update/enable", "0"),
+    ("events/oom/mark_victim/enable", "0"),
+    ("events/vmscan/mm_vmscan_direct_reclaim_begin/enable", "0"),
+    ("events/vmscan/mm_vmscan_direct_reclaim_end/enable", "0"),
+    ("events/vmscan/mm_vmscan_kswapd_wake/enable", "0"),
+    ("events/vmscan/mm_vmscan_kswapd_sleep/enable", "0"),
+    ("events/block/block_rq_issue/enable", "0"),
+    ("events/block/block_rq_complete/enable", "0"),
+    ("events/ext4/ext4_sync_file_enter/enable", "0"),
+    ("events/ext4/ext4_sync_file_exit/enable", "0"),
+    ("events/filemap/enable", "0"),
+    ("events/dma_fence/enable", "0"),
+    ("events/gpu_mem/gpu_mem_total/enable", "0"),
+    ("events/thermal/thermal_temperature/enable", "0"),
+    ("events/thermal/cdev_update/enable", "0"),
+    ("events/raw_syscalls/sys_enter/filter", "none"),
+    ("events/raw_syscalls/sys_exit/filter", "none"),
+];
+
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/kptr_restrict", "0"),
     ("kernel/dmesg_restrict", "0"),
@@ -599,6 +679,17 @@ impl Vfs {
                     let _ = fs::write(p, format!("{value}\n"));
                 }
                 m.push(("/sys/devices/system/cpu".to_string(), Rc::new(cpu)));
+            }
+            if let Ok(t) = TempDir::new("tracefs") {
+                for (path, value) in TRACEFS {
+                    let p = t.0.join(path);
+                    let _ = fs::create_dir_all(p.parent().unwrap());
+                    let _ = fs::write(p, if value.is_empty() { String::new() } else { format!("{value}\n") });
+                }
+                let _ = fs::create_dir(t.0.join("instances"));
+                let t = Rc::new(t);
+                m.push(("/sys/kernel/tracing".to_string(), t.clone()));
+                m.push(("/sys/kernel/debug/tracing".to_string(), t));
             }
             // The unified cgroup hierarchy (the others live in /dev).
             if let Ok(cg) = TempDir::new("cgroup") {
@@ -2231,5 +2322,29 @@ mod tests {
         let b = v.bpf_fd(map, false).unwrap();
         v.bpf_pin(b, "/sys/fs/bpf/m").unwrap();
         assert!(v.stat_path("/sys/fs/bpf/m").is_ok());
+    }
+
+    /// tracefs is there (the atrace HAL aborts without its event root),
+    /// tracing is off, control writes read back, and trace_marker drops
+    /// what is written to it.
+    #[test]
+    fn tracefs_is_mounted() {
+        let dir = TempDir::new("tracefs-test").unwrap();
+        let mut v = Vfs::new(Some(dir.0.clone()));
+        for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+            for d in ["", "/events", "/events/sched/sched_switch", "/options", "/instances"] {
+                assert!(v.stat_path(&format!("{root}{d}")).unwrap().is_dir(), "{root}{d}");
+            }
+            assert_eq!(v.read_file(&format!("{root}/tracing_on")).unwrap(), b"0\n");
+            let m = v.open(AT_FDCWD, &format!("{root}/trace_marker"), 1).unwrap();
+            assert!(v.write(m, b"B|1|x").is_ok());
+            v.close(m).unwrap();
+        }
+        let fd = v.open(AT_FDCWD, "/sys/kernel/tracing/events/sched/sched_switch/enable", 1 | O_TRUNC).unwrap();
+        assert!(v.write(fd, b"1").is_ok());
+        v.close(fd).unwrap();
+        assert_eq!(v.read_file("/sys/kernel/debug/tracing/events/sched/sched_switch/enable").unwrap(), b"1");
+        v.mkdir("/sys/kernel/tracing/instances/wifi").unwrap();
+        assert!(v.stat_path("/sys/kernel/debug/tracing/instances/wifi").unwrap().is_dir());
     }
 }
