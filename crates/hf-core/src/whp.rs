@@ -496,6 +496,45 @@ pub fn self_test() -> Result<String, String> {
     }
     let each = t2.elapsed().as_secs_f64() / n as f64;
     report += &format!("syscall round trip: {:.2} us ({} exits)\n", each * 1e6, n);
+    // 4: what each part costs (the #UD leaves rip at the syscall).
+    let time = |f: &mut dyn FnMut() -> Result<(), String>| -> Result<f64, String> {
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f()?;
+        }
+        Ok(t.elapsed().as_secs_f64() / n as f64 * 1e6)
+    };
+    let gprs: Vec<u32> = (0..16).chain([reg::RIP, reg::RFLAGS]).collect();
+    let vals: Vec<(u32, Value)> = gprs.iter().map(|&r| (r, vm.get(&[r]).unwrap()[0])).collect();
+    let run = time(&mut || vm.run().map(|_| ()))?;
+    let set1 = time(&mut || vm.set(&vals[0..1]))?;
+    let set4 = time(&mut || vm.set(&vals[0..4]))?;
+    let set18 = time(&mut || vm.set(&vals))?;
+    let get1 = time(&mut || vm.get(&gprs[0..1]).map(|_| ()))?;
+    let get18 = time(&mut || vm.get(&gprs).map(|_| ()))?;
+    let cr3 = time(&mut || vm.set(&[(reg::CR3, Value::u64(0))]))?;
+    let run_cr3 = time(&mut || vm.set(&[(reg::CR3, Value::u64(0))]).and_then(|_| vm.run().map(|_| ())))?;
+    let xmm: Vec<(u32, Value)> = (0..16).map(|i| (0x1000 + i, Value([i as u64, 0]))).collect();
+    let set_xmm = time(&mut || vm.set(&xmm))?;
+    let get_xmm = time(&mut || vm.get(&xmm.iter().map(|x| x.0).collect::<Vec<_>>()).map(|_| ()))?;
+    // In the guest instead: fxsave [0x600000]; fxrstor [0x600200]; jmp [0x600400]
+    let tramp = [0x0f, 0xae, 0x04, 0x25, 0x00, 0x00, 0x60, 0x00, 0x0f, 0xae, 0x0c, 0x25, 0x00, 0x02, 0x60, 0x00, 0xff, 0x24, 0x25, 0x00, 0x04, 0x60, 0x00];
+    let (tr, fp) = (code as usize + 0x100, 0x14000usize);
+    m[tr..tr + tramp.len()].copy_from_slice(&tramp);
+    m[fp + 0x200 + 24..fp + 0x200 + 28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    m[fp + 0x400..fp + 0x408].copy_from_slice(&0x40000cu64.to_le_bytes());
+    pt.map(m, 0x600000, fp as u64, PTE_U | PTE_W | PTE_NX)?;
+    let via = time(&mut || {
+        vm.set(&[(reg::RIP, Value::u64(0x400100))])?;
+        match vm.run()? {
+            Exit::Exception { vector: UD, rip: 0x40000c, .. } => Ok(()),
+            e => Err(format!("trampoline: {e:?}")),
+        }
+    })?;
+    let direct = time(&mut || vm.set(&xmm).and_then(|_| vm.run().map(|_| ())))?;
+    report += &format!("get 16 XMM {get_xmm:.2} us; switch vector registers in the guest {via:.2} us, by setting them {direct:.2} us\n");
+    report += &format!("set CR3 {cr3:.2} us, CR3 then run {run_cr3:.2} us; set 16 XMM {set_xmm:.2} us\n");
+    report += &format!("run alone {run:.2} us; set 1/4/18 registers {set1:.2}/{set4:.2}/{set18:.2} us; get 1/18 {get1:.2}/{get18:.2} us\n");
     report += &format!("total {:.1} ms\n", t.elapsed().as_secs_f64() * 1e3);
     Ok(report)
 }

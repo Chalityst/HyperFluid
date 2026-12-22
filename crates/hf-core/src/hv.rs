@@ -12,6 +12,13 @@
 //!   space's page tables ([`crate::gpt`]) fill from page faults.
 //! - `syscall` raises #UD (EFER.SCE is clear) and comes back as
 //!   [`Exit::Svc`], with rip past the instruction.
+//! - Vector registers: reading or writing XMM registers through the
+//!   hypervisor costs about 10 us each way, so a thread switch doesn't. The
+//!   outgoing thread's are left in the processor ([`park_fp`]), and the
+//!   next run starts in a code page of HyperFluid's, mapped at the top of
+//!   every address space (which Linux programs never use): `fxsave` there
+//!   sets them aside, `fxrstor` loads the incoming thread's, and a jump
+//!   goes on to its code. `HF_FXSWAP=0` uses the hypervisor calls instead.
 //! - Time slices: a watchdog thread cancels runs that go on too long, and
 //!   guest time counts as instructions at the scheduler's rate.
 
@@ -56,6 +63,83 @@ mod imp {
         /// of a tick (ns * 2^32).
         tsc_offset: u64,
         tick: u64,
+        /// The code and data pages of the vector register switch (host
+        /// address, guest-physical address).
+        swap: Option<((*mut u8, u64), (*mut u8, u64))>,
+        /// The parked thread whose vector registers the processor holds
+        /// (0: none).
+        held_fp: u64,
+        /// Its registers are being set aside by the current run.
+        saving: u64,
+        /// Set-aside vector registers (fxsave images), by park number.
+        parked: std::collections::HashMap<u64, Box<[u8; 512]>>,
+        next_park: u64,
+    }
+
+    /// Where the switch's code and data pages are (`jmp [disp32]` and the
+    /// other instructions sign-extend a 32-bit address: the top 2 GiB).
+    const SWAP_CODE: u64 = 0xffff_ffff_ff00_0000;
+    const SWAP_DATA: u64 = SWAP_CODE + 0x1000;
+    /// In the data page: the outgoing image, the incoming one, the target.
+    const OUT: usize = 0;
+    const IN: usize = 0x200;
+    const TARGET: usize = 0x400;
+
+    fn in_swap(rip: u64) -> bool {
+        rip & !0xfff == SWAP_CODE
+    }
+
+    /// The switch's code: at 0 `fxsave [OUT]`, at 8 `fxrstor [IN]`, at 16
+    /// `jmp [TARGET]`.
+    fn swap_code() -> Vec<u8> {
+        let d = |at: usize| ((SWAP_DATA as u32).wrapping_add(at as u32)).to_le_bytes();
+        let mut c = vec![0x0f, 0xae, 0x04, 0x25];
+        c.extend(d(OUT));
+        c.extend([0x0f, 0xae, 0x0c, 0x25]);
+        c.extend(d(IN));
+        c.extend([0xff, 0x24, 0x25]);
+        c.extend(d(TARGET));
+        c
+    }
+
+    /// The fxsave image of `cpu`'s vector registers (x87 state at reset).
+    fn fx_image(cpu: &Cpu) -> Box<[u8; 512]> {
+        let mut b = Box::new([0u8; 512]);
+        b[0..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        let mxcsr = if cpu.fpcr == 0 { 0x1f80 } else { cpu.fpcr as u32 };
+        b[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        for i in 0..16 {
+            b[160 + i * 16..176 + i * 16].copy_from_slice(&cpu.vr[i].to_le_bytes());
+        }
+        b
+    }
+
+    fn fx_decode(b: &[u8; 512], cpu: &mut Cpu) {
+        cpu.fpcr = u32::from_le_bytes(b[24..28].try_into().unwrap()) as u64;
+        for i in 0..16 {
+            cpu.vr[i] = u128::from_le_bytes(b[160 + i * 16..176 + i * 16].try_into().unwrap());
+        }
+    }
+
+    /// Leave `cpu`'s vector registers in the processor until it is
+    /// replaced, and set aside then.
+    pub fn park_fp(cpu: &mut Cpu) {
+        let parked = ENGINE.with(|e| {
+            let mut e = e.borrow_mut();
+            let Some(Ok(e)) = e.as_mut() else { return false };
+            if e.swap.is_none() || e.held_fp != 0 {
+                return false;
+            }
+            e.next_park += 1;
+            e.held_fp = e.next_park;
+            cpu.fp_parked = e.next_park;
+            true
+        });
+        if parked {
+            cpu.fp_in_vm = false;
+        } else {
+            sync_fp(cpu);
+        }
     }
 
     fn tsc() -> u64 {
@@ -115,7 +199,14 @@ mod imp {
             let g = vm.get(&[0x2000])?[0].0[0]; // WHvX64RegisterTsc
             best = best.min((tsc() - a, g.wrapping_sub(a)));
         }
-        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, tsc_offset: best.1, tick: tick() })
+        let swap = (std::env::var("HF_FXSWAP").as_deref() != Ok("0")).then(|| {
+            let (code, data) = (crate::frames::alloc(true), crate::frames::alloc(true));
+            let c = swap_code();
+            // SAFETY: a fresh frame of 4 KiB.
+            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), code.0, c.len()) };
+            (code, data)
+        });
+        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, tsc_offset: best.1, tick: tick(), swap, held_fp: 0, saving: 0, parked: Default::default(), next_park: 0 })
     }
 
     impl Drop for Engine {
@@ -127,8 +218,30 @@ mod imp {
     /// Set the registers of `cpu` that differ from what the processor holds.
     /// `flush`: write CR3 even if unchanged, to flush the TLB after page
     /// table entries were cleared or downgraded.
-    fn load(e: &mut Engine, cpu: &Cpu, cr3: u64, flush: bool) -> Result<(), String> {
+    fn load(e: &mut Engine, cpu: &mut Cpu, cr3: u64, flush: bool) -> Result<(), String> {
         let mut regs = image(cpu, cr3);
+        if let (Some((_, data)), false) = (e.swap, cpu.fp_in_vm) {
+            if cpu.fp_parked != 0 && cpu.fp_parked == e.held_fp {
+                e.held_fp = 0; // (still in the processor)
+            } else {
+                let img = match cpu.fp_parked {
+                    0 => fx_image(cpu),
+                    k => e.parked.remove(&k).unwrap_or_else(|| {
+                        eprintln!("[hv] lost the vector registers of park {k}");
+                        fx_image(cpu)
+                    }),
+                };
+                // SAFETY: the data frame is 4 KiB and only HyperFluid's.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(img.as_ptr(), data.0.add(IN), 512);
+                    std::ptr::copy_nonoverlapping(cpu.pc.to_le_bytes().as_ptr(), data.0.add(TARGET), 8);
+                }
+                regs[16].1 = Value::u64(if e.held_fp != 0 { SWAP_CODE } else { SWAP_CODE + 8 });
+                e.saving = std::mem::take(&mut e.held_fp);
+            }
+            cpu.fp_parked = 0;
+            cpu.fp_in_vm = true;
+        }
         if cpu.fp_in_vm {
             // The processor holds this thread's vector registers already.
             if let Some(h) = &e.held {
@@ -193,6 +306,17 @@ mod imp {
         ENGINE.with(|e| {
             let mut e = e.borrow_mut();
             let Some(Ok(e)) = e.as_mut() else { return };
+            let k = std::mem::take(&mut cpu.fp_parked);
+            if k != 0 {
+                if k != e.held_fp {
+                    match e.parked.remove(&k) {
+                        Some(img) => fx_decode(&img, cpu),
+                        None => eprintln!("[hv] lost the vector registers of park {k}"),
+                    }
+                    return;
+                }
+                e.held_fp = 0; // (still in the processor: read them)
+            }
             let mut names: Vec<u32> = (0..16).map(|i| XMM0 + i).collect();
             names.push(MXCSR_REG);
             let v = e.vm.get(&names).expect("reading the vector registers");
@@ -246,7 +370,18 @@ mod imp {
         let st = super::stats::on();
         let tl = std::time::Instant::now();
         let flush = m.mem.gpt.borrow().as_ref().is_some_and(|g| g.stale);
-        load(e, &m.cpu, cr3, flush).map_err(fail)?;
+        if let Some((code, data)) = e.swap {
+            // (Entries may have been cleared or made read-only.)
+            use crate::gpt::{NX, P, U, W};
+            let mut g = m.mem.gpt.borrow_mut();
+            let g = g.as_mut().unwrap();
+            for (va, leaf) in [(SWAP_CODE, code.1 | P | U), (SWAP_DATA, data.1 | P | U | W | NX)] {
+                if g.get(va) != leaf {
+                    g.set(va, leaf);
+                }
+            }
+        }
+        load(e, &mut m.cpu, cr3, flush).map_err(fail)?;
         if st {
             super::stats::add(&super::stats::RUNS, 1);
             super::stats::add(&super::stats::LOAD_NS, tl.elapsed().as_nanos() as u64);
@@ -277,6 +412,23 @@ mod imp {
                 super::stats::add(&super::stats::VM_NS, tv.elapsed().as_nanos() as u64);
             }
             let exit = exit.map_err(fail)?;
+            let rip = match exit {
+                VmExit::Exception { rip, .. } | VmExit::Memory { rip, .. } | VmExit::Other { rip, .. } => rip,
+                VmExit::Canceled => e.vm.get(&[reg::RIP]).map_err(fail)?[0].0[0],
+            };
+            if in_swap(rip) {
+                if matches!(exit, VmExit::Canceled) {
+                    continue; // (let the switch finish)
+                }
+                return Err(fail(format!("{exit:?} in the vector register switch")));
+            }
+            if e.saving != 0 {
+                let mut img = Box::new([0u8; 512]);
+                // SAFETY: as in `load`.
+                unsafe { std::ptr::copy_nonoverlapping(e.swap.unwrap().1 .0.add(OUT), img.as_mut_ptr(), 512) };
+                let k = std::mem::take(&mut e.saving);
+                e.parked.insert(k, img);
+            }
             match exit {
                 VmExit::Exception { vector: PF, error, param, .. } => {
                     // Error code: bit 1 write, bit 4 instruction fetch.
@@ -336,10 +488,13 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{run, sync_fp};
+pub use imp::{park_fp, run, sync_fp};
 
 #[cfg(not(windows))]
 pub fn sync_fp(_: &mut crate::machine::Cpu) {}
+
+#[cfg(not(windows))]
+pub fn park_fp(_: &mut crate::machine::Cpu) {}
 
 #[cfg(not(windows))]
 pub fn run(_: &mut Machine, _: u64) -> Result<Exit, Fault> {

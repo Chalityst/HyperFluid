@@ -813,7 +813,7 @@ impl Process {
         let p = &mut self.procs[k];
         std::mem::swap(&mut self.pid, &mut p.pid);
         std::mem::swap(&mut self.ppid, &mut p.ppid);
-        self.m.sync_fp();
+        self.m.park_fp();
         std::mem::swap(&mut self.m, &mut p.m);
         std::mem::swap(&mut self.vfs, &mut p.vfs);
         std::mem::swap(&mut self.threads, &mut p.threads);
@@ -1096,7 +1096,7 @@ impl Process {
         if j == self.cur {
             return;
         }
-        self.m.sync_fp();
+        self.m.park_fp();
         std::mem::swap(&mut self.m.cpu, &mut self.threads[self.cur].cpu);
         std::mem::swap(&mut self.m.cpu, &mut self.threads[j].cpu);
         if let Some(t) = self.threads[self.cur].fds.as_mut() {

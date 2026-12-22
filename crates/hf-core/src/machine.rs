@@ -38,6 +38,10 @@ pub struct Cpu {
     /// hypervisor's processor (reading them on every exit is costly).
     /// [`Machine::sync_fp`] fetches them.
     pub fp_in_vm: bool,
+    /// x86-64: not 0 when `vr` and `fpcr` are stale and the true values
+    /// were set aside by the hypervisor layer under this number (see
+    /// [`crate::hv`]).
+    pub fp_parked: u64,
 }
 
 impl Cpu {
@@ -184,8 +188,16 @@ impl Machine {
     /// hypervisor until needed): before the registers are copied, saved
     /// in a signal frame, or replaced by another thread's.
     pub fn sync_fp(&mut self) {
-        if self.cpu.fp_in_vm {
+        if self.cpu.fp_in_vm || self.cpu.fp_parked != 0 {
             crate::hv::sync_fp(&mut self.cpu);
+        }
+    }
+
+    /// Before `cpu` is replaced by another thread's: as [`Self::sync_fp`],
+    /// but the values may stay set aside until the thread runs again.
+    pub fn park_fp(&mut self) {
+        if self.cpu.fp_in_vm {
+            crate::hv::park_fp(&mut self.cpu);
         }
     }
 

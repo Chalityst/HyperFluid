@@ -1,0 +1,114 @@
+//! x86-64 programs on the hypervisor (Windows only), hand-assembled.
+
+#![cfg(windows)]
+
+use hf_core::linux::{Outcome, Process};
+use hf_core::machine::Arch;
+use hf_core::boot_raw;
+
+const BASE: u64 = 0x40_0000;
+const FLAG: u64 = BASE + 0x8000;
+
+/// A few x86-64 instructions, with forward jumps patched by label.
+#[derive(Default)]
+struct Code {
+    b: Vec<u8>,
+    labels: Vec<(String, usize)>,
+    fixups: Vec<(usize, String)>,
+}
+
+impl Code {
+    fn raw(&mut self, b: &[u8]) -> &mut Self {
+        self.b.extend_from_slice(b);
+        self
+    }
+    fn label(&mut self, l: &str) -> &mut Self {
+        self.labels.push((l.into(), self.b.len()));
+        self
+    }
+    /// A rel32 jump (`op` is its opcode bytes) to `l`.
+    fn jump(&mut self, op: &[u8], l: &str) -> &mut Self {
+        self.raw(op);
+        self.fixups.push((self.b.len(), l.into()));
+        self.raw(&[0; 4])
+    }
+    fn mov_imm(&mut self, reg: u8, v: u64) -> &mut Self {
+        self.raw(&[0x48 | (reg >> 3), 0xb8 + (reg & 7)]).raw(&v.to_le_bytes())
+    }
+    fn syscall(&mut self, nr: u32) -> &mut Self {
+        self.raw(&[0xb8]).raw(&nr.to_le_bytes()).raw(&[0x0f, 0x05])
+    }
+    fn bytes(mut self) -> Vec<u8> {
+        for (at, l) in &self.fixups {
+            let to = self.labels.iter().find(|x| &x.0 == l).unwrap().1;
+            let rel = (to as i64 - (*at as i64 + 4)) as i32;
+            self.b[*at..*at + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        self.b
+    }
+}
+
+/// Two threads fill xmm0..15 (both halves) and MXCSR with values of their
+/// own, then yield to each other and check them after every switch.
+#[test]
+fn threads_keep_their_vector_registers_across_switches() {
+    let mut c = Code::default();
+    const RAX: u8 = 0;
+    const RBX: u8 = 3;
+    const RBP: u8 = 5;
+    // clone(CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM, stack)
+    c.raw(&[0x48, 0xc7, 0xc7]).raw(&0x50f00u32.to_le_bytes()); // mov rdi, flags
+    c.mov_imm(6, BASE + 0xf0000); // rsi: the child's stack
+    c.raw(&[0x31, 0xd2, 0x4d, 0x31, 0xd2, 0x4d, 0x31, 0xc0]); // xor edx; xor r10; xor r8
+    c.syscall(56);
+    c.raw(&[0x48, 0x85, 0xc0]).jump(&[0x0f, 0x84], "child"); // test rax, rax; jz
+    c.mov_imm(RBP, 0x1111_0000_0000_0000).raw(&[0x4d, 0x31, 0xed]).jump(&[0xe9], "common"); // r13 = 0
+    c.label("child").mov_imm(RBP, 0x2222_0000_0000_0000).raw(&[0x41, 0xbd, 1, 0, 0, 0]); // r13d = 1
+    c.label("common");
+    // MXCSR: round down (parent) or up (child), from rbp's top bits.
+    c.raw(&[0x48, 0x89, 0xe8, 0x48, 0xc1, 0xe8, 0x3c]); // mov rax, rbp; shr rax, 60 (1 or 2)
+    c.raw(&[0x48, 0xc1, 0xe0, 0x0d, 0x48, 0x0d]).raw(&0x1f80u32.to_le_bytes()); // shl rax, 13; or rax, 0x1f80
+    c.raw(&[0x50, 0x0f, 0xae, 0x14, 0x24, 0x58]); // push rax; ldmxcsr [rsp]; pop rax
+    for n in 0..16u8 {
+        let rex = 0x48 | if n >= 8 { 4 } else { 0 };
+        // rax = rbp + n; xmmN.low = rax; rax = !rax; xmm15 high half via pinsrq.
+        c.raw(&[0x48, 0x89, 0xe8, 0x48, 0x83, 0xc0, n]);
+        c.raw(&[0x66, rex, 0x0f, 0x6e, 0xc0 | (n & 7) << 3]); // movq xmmN, rax
+        c.raw(&[0x48, 0xf7, 0xd0]); // not rax
+        c.raw(&[0x66, rex, 0x0f, 0x3a, 0x22, 0xc0 | (n & 7) << 3, 1]); // pinsrq xmmN, rax, 1
+    }
+    c.raw(&[0x41, 0xbc]).raw(&2000u32.to_le_bytes()); // r12d = 2000
+    c.label("loop").syscall(24); // sched_yield
+    for n in 0..16u8 {
+        let rex = 0x48 | if n >= 8 { 4 } else { 0 };
+        c.raw(&[0x48, 0x89, 0xeb, 0x48, 0x83, 0xc3, n]); // rbx = rbp + n
+        c.raw(&[0x66, rex, 0x0f, 0x7e, 0xc0 | (n & 7) << 3]); // movq rax, xmmN
+        c.raw(&[0x48, 0x39, 0xd8]).jump(&[0x0f, 0x85], "fail"); // cmp rax, rbx; jne
+        c.raw(&[0x48, 0xf7, 0xd3]); // not rbx
+        c.raw(&[0x66, rex, 0x0f, 0x3a, 0x16, 0xc0 | (n & 7) << 3, 1]); // pextrq rax, xmmN, 1
+        c.raw(&[0x48, 0x39, 0xd8]).jump(&[0x0f, 0x85], "fail");
+    }
+    c.raw(&[0x50, 0x0f, 0xae, 0x1c, 0x24, 0x58]); // push rax; stmxcsr [rsp]; pop rax
+    c.raw(&[0x48, 0x89, 0xeb, 0x48, 0xc1, 0xeb, 0x3c, 0x48, 0xc1, 0xe3, 0x0d, 0x48, 0x81, 0xcb]).raw(&0x1f80u32.to_le_bytes());
+    c.raw(&[0x48, 0x25]).raw(&0xffffu32.to_le_bytes()); // and rax, 0xffff (drop the sticky flags' top)
+    c.raw(&[0x48, 0x83, 0xe0, 0xc0u8]); // and rax, ~0x3f (the exception flags)
+    c.raw(&[0x48, 0x39, 0xd8]).jump(&[0x0f, 0x85], "fail");
+    c.raw(&[0x41, 0xff, 0xcc]).jump(&[0x0f, 0x85], "loop"); // dec r12d; jnz
+    c.raw(&[0x4d, 0x85, 0xed]).jump(&[0x0f, 0x85], "done"); // test r13, r13; jnz
+    // The parent waits for the child's flag, then exits 0.
+    c.label("wait").syscall(24);
+    c.raw(&[0x48, 0x8b, 0x04, 0x25]).raw(&(FLAG as u32).to_le_bytes()); // mov rax, [FLAG]
+    c.raw(&[0x48, 0x85, 0xc0]).jump(&[0x0f, 0x84], "wait");
+    c.raw(&[0x31, 0xff]).syscall(231); // exit_group(0)
+    c.label("done").raw(&[0x48, 0xc7, 0x04, 0x25]).raw(&(FLAG as u32).to_le_bytes()).raw(&1u32.to_le_bytes());
+    c.raw(&[0x31, 0xff]).syscall(60); // exit(0)
+    c.label("fail").raw(&[0xbf, 1, 0, 0, 0]).syscall(231); // exit_group(1)
+    let _ = (RAX, RBX);
+    let code = c.bytes();
+    let mut m = boot_raw(BASE, 1 << 20, &code).unwrap();
+    m.cpu.arch = Arch::X64;
+    m.cpu.set_sp((BASE + 0xe0000) & !0xf);
+    let mut p = Process::from_machine(m, BASE + code.len() as u64);
+    let r = p.run(&mut Vec::new(), 1_000_000_000).expect("guest faulted");
+    assert!(matches!(r, Outcome::Exited(0)), "{r:?}");
+}
