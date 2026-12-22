@@ -521,6 +521,14 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// The host's clock starts here, and when to look at the window next.
+    started: std::time::Instant,
+    input_due: u64,
+    /// While the clock keeps time with the host's: a host time and the
+    /// guest's at that moment.
+    pace: Option<(u64, u64)>,
+    /// Android's boot animation has ended: the home screen is up.
+    boot_done: bool,
     /// POSIX timers (`timer_create`) of each process, by pid; a timer's id
     /// is its index.
     ptimers: std::collections::HashMap<u64, Vec<Option<PTimer>>>,
@@ -747,6 +755,10 @@ impl Process {
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
             ptimers: Default::default(),
+            started: std::time::Instant::now(),
+            input_due: 0,
+            pace: None,
+            boot_done: false,
             timer_sigs: Default::default(),
             exe: String::new(),
             last_exit: 0,
@@ -804,6 +816,7 @@ impl Process {
                 Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
                 Ready::Gpu(_) => "gpu".into(),
                 Ready::Bt(_) => "bluetooth".into(),
+                Ready::Input(_) => "input".into(),
             };
             format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
         };
@@ -1596,6 +1609,9 @@ impl Process {
     fn reschedule(&mut self) -> bool {
         self.slice_used = 0;
         loop {
+            if self.host_input() {
+                self.halt = Some(Flow::Exit(0)); // the window was closed
+            }
             self.fire_alarms();
             if self.halt.is_some() {
                 return true; // the run loop ends the run
@@ -1609,10 +1625,9 @@ impl Process {
             if self.pick_next() {
                 return true;
             }
-            // Everything waits: jump the clock to the next deadline.
-            match self.next_deadline() {
-                Some(d) if d > self.clock.get() => self.clock.set(d),
-                _ => return false,
+            let next = self.next_deadline();
+            if !self.idle(next) {
+                return false;
             }
         }
     }
@@ -1665,6 +1680,7 @@ impl Process {
     /// any other becomes a zombie until its parent reaps it with `wait4`.
     fn exit_process(&mut self, how: Term) -> Flow {
         self.drop_timers(self.pid);
+        self.boot_done |= self.exe.ends_with("/bootanimation");
         if self.pid == PID {
             return match how {
                 Term::Code(c) => Flow::Exit(c),
@@ -2365,6 +2381,7 @@ impl Process {
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
+                n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
                 // The Bluetooth controller's serial line: TCGETS, TCSETS(W, F),
                 // TCSBRK, TCXONC and TCFLSH. It is always raw.
                 0x5401 if self.is_bt(fd) => self.write_bytes(a[2], &[0; 36]).map(|_| 0),
@@ -3203,7 +3220,7 @@ impl Process {
             nr::UNAME => {
                 let mut buf = vec![0u8; 65 * 6];
                 let machine = if self.x64() { "x86_64" } else { "aarch64" };
-                for (i, f) in ["Linux", "hyperfluid", "6.6.0-hyperfluid", "#1 SMP", machine, ""].iter().enumerate() {
+                for (i, f) in ["Linux", "hyperfluid", crate::vfs::KERNEL, "#1 SMP", machine, ""].iter().enumerate() {
                     buf[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
                 }
                 r(self.write_bytes(a[0], &buf).map(|_| 0))
@@ -3940,6 +3957,83 @@ impl Process {
     }
 
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
+    fn input_client(&self, fd: i64) -> Option<crate::input::Ref> {
+        match &self.vfs.fd(fd).ok()?.node {
+            crate::vfs::Node::Input(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// EVIOC*: returns how many bytes it filled in, like the kernel.
+    fn input_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let c = self.input_client(fd).ok_or(ENOTTY)?;
+        let r = c.borrow_mut().ioctl(cmd, |n| self.read_bytes(arg, n))?;
+        match r {
+            crate::input::Reply::Data(d) => {
+                self.write_bytes(arg, &d)?;
+                // (The fixed-size ones return 0.)
+                Ok(if matches!(cmd & 0xff, 0x01..=0x03 | 0x0a | 0x40..=0x7f) { 0 } else { d.len() as i64 })
+            }
+            crate::input::Reply::Done => Ok(0),
+        }
+    }
+
+    /// Give the guest what happened in the display window (looked at every
+    /// few ms). True if the window was closed.
+    fn host_input(&mut self) -> bool {
+        if !crate::input::active() {
+            return false;
+        }
+        let host = self.started.elapsed().as_nanos() as u64;
+        if host < self.input_due {
+            return false;
+        }
+        self.input_due = host + 4_000_000;
+        crate::hostgl::pump();
+        if !crate::input::pending() {
+            return false;
+        }
+        crate::input::deliver(crate::input::Now { mono: self.clock_ns(1), real: self.clock_ns(0), host })
+    }
+
+    /// Nothing can run before `next`. Off screen, and while Android boots,
+    /// the clock just jumps there. On screen it keeps time with the host's:
+    /// wait, unless the guest is behind (it doesn't count the time its
+    /// system calls take). False if nothing would ever run again.
+    fn idle(&mut self, next: Option<u64>) -> bool {
+        let now = self.clock.get();
+        if !crate::input::active() || !self.boot_done {
+            return match next {
+                Some(d) if d > now => {
+                    self.clock.set(d);
+                    true
+                }
+                _ => false,
+            };
+        }
+        let host = self.started.elapsed().as_nanos() as u64;
+        // The guest's time that belongs to the host's now. It catches up at
+        // most a tenth of a second at once: more would show as a rush.
+        let (h0, g0) = *self.pace.get_or_insert((host, now));
+        let mut due = g0 + (host - h0);
+        if due > now + 100_000_000 {
+            self.pace = Some((host, now));
+            due = now;
+        }
+        let to = next.unwrap_or(u64::MAX).max(now);
+        if due < to {
+            // (A wheel's drag goes on every few ms.)
+            let most = if crate::input::pending() { 4_000_000 } else { 100_000_000 };
+            crate::hostgl::wait((to - due).min(most));
+            self.input_due = 0;
+            let (h0, g0) = self.pace.unwrap();
+            due = g0 + (self.started.elapsed().as_nanos() as u64 - h0);
+        }
+        // Within a ms of it counts as there (the wait is no finer).
+        self.clock.set(if due + 1_000_000 >= to { to } else { due.max(now) });
+        true
+    }
+
     fn is_bt(&self, fd: i64) -> bool {
         self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Bt(_)))
     }

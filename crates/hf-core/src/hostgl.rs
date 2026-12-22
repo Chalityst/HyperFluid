@@ -13,7 +13,7 @@
 //! renderer answers without drawing.
 
 #[cfg(windows)]
-pub use win::{call, Gl};
+pub use win::{call, pump, wait, Gl};
 
 #[cfg(not(windows))]
 pub struct Gl;
@@ -25,8 +25,17 @@ impl Gl {
     }
 }
 
+#[cfg(not(windows))]
+pub fn pump() {}
+
+#[cfg(not(windows))]
+pub fn wait(ns: u64) {
+    std::thread::sleep(std::time::Duration::from_nanos(ns));
+}
+
 #[cfg(windows)]
 mod win {
+    use crate::input::{self, Host};
     use std::collections::HashMap;
     use std::ffi::c_void;
 
@@ -84,11 +93,93 @@ mod win {
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
+        fn LoadCursorW(inst: Handle, name: usize) -> Handle;
+        fn SetCapture(h: Handle) -> Handle;
+        fn ReleaseCapture() -> i32;
+        fn ScreenToClient(h: Handle, p: *mut [i32; 2]) -> i32;
+        fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const Handle, ms: u32, wake: u32, flags: u32) -> u32;
         fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
     }
 
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(ms: u32) -> u32;
+    }
+
+    /// Give the display window's messages to [`wndproc`].
+    pub fn pump() {
+        let mut m = Msg::default();
+        unsafe {
+            while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, 1) != 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+
+    /// Wait for `ns` (less what is under a ms), or until the window has a
+    /// message.
+    pub fn wait(ns: u64) {
+        static FINE: std::sync::Once = std::sync::Once::new();
+        // (Waits are 16 ms steps otherwise: too coarse for 60 frames a second.)
+        FINE.call_once(|| unsafe {
+            timeBeginPeriod(1);
+        });
+        let ms = (ns / 1_000_000).min(1000) as u32;
+        if ms > 0 {
+            unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, 0x04ff, 4) }; // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+        }
+    }
+
     unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
-        unsafe { DefWindowProcW(h, m, w, l) }
+        // A point in the window as fractions of the display.
+        let place = |p: [i32; 2]| {
+            let mut r = Rect::default();
+            unsafe { GetClientRect(h, &mut r) };
+            (p[0] as f32 / (r.r - r.l).max(1) as f32, p[1] as f32 / (r.b - r.t).max(1) as f32)
+        };
+        let point = [l as i16 as i32, (l >> 16) as i16 as i32];
+        match m {
+            0x0201 | 0x0203 => {
+                // WM_LBUTTONDOWN, and the second click of a double one
+                unsafe { SetCapture(h) };
+                let (x, y) = place(point);
+                input::post(Host::Down(x, y));
+            }
+            0x0200 if w & 1 != 0 => {
+                // WM_MOUSEMOVE with the left button down
+                let (x, y) = place(point);
+                input::post(Host::Move(x, y));
+            }
+            0x0200 => {}
+            0x0202 => {
+                unsafe { ReleaseCapture() };
+                input::post(Host::Up);
+            }
+            0x0204 => input::post(input::BACK), // the right button
+            0x0205 => input::post(input::BACK_UP),
+            0x0207 => input::post(input::HOME), // the middle one
+            0x0208 => input::post(input::HOME_UP),
+            0x020a => {
+                // WM_MOUSEWHEEL, at a point on the screen
+                let mut p = point;
+                unsafe { ScreenToClient(h, &mut p) };
+                let (x, y) = place(p);
+                input::post(Host::Wheel((w >> 16) as i16 as f32 / 120.0, x, y));
+            }
+            // Alt+F4 closes the window; every other key is the guest's.
+            0x0104 if w == 0x73 => return unsafe { DefWindowProcW(h, m, w, l) },
+            0x0100 | 0x0101 | 0x0104 | 0x0105 => {
+                // WM_(SYS)KEYDOWN, WM_(SYS)KEYUP
+                if let Some(k) = input::key_code((l >> 16) as u8, l >> 24 & 1 != 0) {
+                    input::post(Host::Key(k, m & 1 == 0));
+                }
+            }
+            0x0008 => input::post(Host::Release), // WM_KILLFOCUS
+            0x0010 => input::post(Host::Close),   // WM_CLOSE: the run ends
+            _ => return unsafe { DefWindowProcW(h, m, w, l) },
+        }
+        0
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -218,7 +309,8 @@ mod win {
                 // desktop's height; it scales when resized.
                 let inst = GetModuleHandleW(std::ptr::null());
                 let cls = wide("HyperFluidDisplay");
-                let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: std::ptr::null_mut(), background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
+                let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: LoadCursorW(std::ptr::null_mut(), 32512), // the arrow
+                    background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
                 RegisterClassW(&wc);
                 let d = crate::device::current();
                 let h = (d.height / 2).min((GetSystemMetrics(1).max(640) * 3 / 4) as u32); // SM_CYSCREEN
@@ -312,20 +404,11 @@ mod win {
                     ShowWindow(self.hwnd, 5);
                     self.shown = true;
                 }
+                input::window(self.shown);
                 (self.egl.swap_buffers)(self.dpy, self.window);
             }
             self.make_current(self.root);
-            self.pump();
-        }
-
-        pub fn pump(&self) {
-            let mut m = Msg::default();
-            unsafe {
-                while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, 1) != 0 {
-                    TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
-            }
+            pump();
         }
 
         /// The window's drawable size.

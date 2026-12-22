@@ -215,6 +215,8 @@ pub enum Node {
     Event(Rc<RefCell<EventFd>>),
     /// `/dev/hvc5`, the virtual Bluetooth controller.
     Bt(crate::bt::Ref),
+    /// `/dev/input/event*`.
+    Input(crate::input::Ref),
     Timer(Rc<RefCell<TimerFd>>),
     Signal(Rc<RefCell<crate::ipc::SignalFd>>),
     /// A BPF map, program or link (see [`crate::bpf`]).
@@ -685,6 +687,10 @@ const TRACEFS: &[(&str, &str)] = &[
     ("events/raw_syscalls/sys_exit/filter", "none"),
 ];
 
+/// The kernel release HyperFluid reports: one Android 14 accepts (it checks
+/// for 5.10, 5.15 or 6.1, and warns the user of anything else).
+pub const KERNEL: &str = "5.15.148-hyperfluid";
+
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/kptr_restrict", "0"),
     ("kernel/dmesg_restrict", "0"),
@@ -692,7 +698,7 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/perf_event_paranoid", "2"),
     ("kernel/panic_on_oops", "1"),
     ("kernel/hostname", "localhost"),
-    ("kernel/osrelease", "6.6.0-hyperfluid"),
+    ("kernel/osrelease", KERNEL),
     ("kernel/pid_max", "32768"),
     ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-hyperfluid01"),
     ("kernel/random/entropy_avail", "256"),
@@ -803,8 +809,11 @@ impl Vfs {
         let logd = root.as_ref().map(|_| crate::logd::Logd::start(&sockets));
         let mounts = root.as_ref().and_then(|_| TempDir::new("dev").ok()).map(|d| {
             // What init's first stage creates in /dev.
-            for sub in ["socket", "pts", "block"] {
+            for sub in ["socket", "pts", "block", "input"] {
                 let _ = fs::create_dir(d.0.join(sub));
+            }
+            for f in crate::input::FILES {
+                let _ = fs::write(d.0.join("input").join(f), ""); // (for listings)
             }
             let mut m = vec![("/dev".to_string(), Rc::new(d))];
             if let Ok(sys) = TempDir::new("sysctl") {
@@ -1228,6 +1237,9 @@ impl Vfs {
             let node = Node::AddrSpace(Default::default());
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
+        if let Some(kind) = crate::input::kind(&gpath) {
+            return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec }, 0);
+        }
         if gpath == crate::bt::PATH {
             let node = Node::Bt(crate::bt::Controller::new());
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
@@ -1352,6 +1364,7 @@ impl Vfs {
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
+            Node::Input(c) => Node::Input(c.clone()),
             Node::AddrSpace(s) => Node::AddrSpace(s.clone()),
             Node::Sync(t) => Node::Sync(*t),
             Node::Epoll(e) => Node::Epoll(e.clone()),
@@ -1456,6 +1469,7 @@ impl Vfs {
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
             Node::Bt(c) => Ready::Bt(c.clone()),
+            Node::Input(c) => Ready::Input(c.clone()),
             Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
@@ -1567,6 +1581,7 @@ impl Vfs {
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
+            Node::Input(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) | Node::Image(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
@@ -1658,6 +1673,7 @@ impl Vfs {
             }
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
             Node::Bt(c) => Ok(WriteTo::Done(c.borrow_mut().write(data) as i64)),
+            Node::Input(_) => Ok(WriteTo::Done(data.len() as i64)), // (LEDs: there are none)
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
@@ -1745,7 +1761,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH {
+        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if self.socket_files.borrow().contains_key(&real) {
