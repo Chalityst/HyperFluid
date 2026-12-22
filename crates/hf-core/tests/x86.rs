@@ -9,6 +9,17 @@ use hf_core::boot_raw;
 const BASE: u64 = 0x40_0000;
 const FLAG: u64 = BASE + 0x8000;
 
+/// One virtual machine at a time.
+static VM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` on a thread of its own, whose virtual machine is gone when it ends.
+fn alone(f: fn()) {
+    let _vm = VM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = std::thread::spawn(f).join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
 /// A few x86-64 instructions, with forward jumps patched by label.
 #[derive(Default)]
 struct Code {
@@ -52,6 +63,10 @@ impl Code {
 /// own, then yield to each other and check them after every switch.
 #[test]
 fn threads_keep_their_vector_registers_across_switches() {
+    alone(switch_vector_registers);
+}
+
+fn switch_vector_registers() {
     let mut c = Code::default();
     const RAX: u8 = 0;
     const RBX: u8 = 3;
@@ -111,4 +126,64 @@ fn threads_keep_their_vector_registers_across_switches() {
     let mut p = Process::from_machine(m, BASE + code.len() as u64);
     let r = p.run(&mut Vec::new(), 1_000_000_000).expect("guest faulted");
     assert!(matches!(r, Outcome::Exited(0)), "{r:?}");
+}
+
+/// Fill memory, then fork over and over; parent and child each rewrite all
+/// of it and check that they see only their own writes. (A page table entry
+/// changed without the TLB flush it needs shows up as a wrong value here.)
+#[test]
+fn forks_see_only_their_own_writes() {
+    alone(fork_and_rewrite);
+}
+
+fn fork_and_rewrite() {
+    const PAGES: u32 = 200;
+    let data = BASE + 0x1_0000;
+    let mut c = Code::default();
+    // rbx: the value all pages hold; r12d: rounds left.
+    c.mov_imm(3, 1).raw(&[0x41, 0xbc]).raw(&50u32.to_le_bytes());
+    // [every page] = rbx
+    let fill = |c: &mut Code, l: &str| {
+        c.mov_imm(7, data).raw(&[0xb9]).raw(&PAGES.to_le_bytes()); // rdi, ecx
+        c.label(l).raw(&[0x48, 0x89, 0x1f]); // mov [rdi], rbx
+        c.raw(&[0x48, 0x81, 0xc7]).raw(&4096u32.to_le_bytes()); // add rdi, 4096
+        c.raw(&[0xff, 0xc9]).jump(&[0x0f, 0x85], l); // dec ecx; jnz
+    };
+    let check = |c: &mut Code, l: &str| {
+        c.mov_imm(7, data).raw(&[0xb9]).raw(&PAGES.to_le_bytes());
+        c.label(l).raw(&[0x48, 0x39, 0x1f]).jump(&[0x0f, 0x85], "fail"); // cmp [rdi], rbx; jne
+        c.raw(&[0x48, 0x81, 0xc7]).raw(&4096u32.to_le_bytes());
+        c.raw(&[0xff, 0xc9]).jump(&[0x0f, 0x85], l);
+    };
+    fill(&mut c, "first");
+    c.label("round").syscall(57); // fork
+    c.raw(&[0x48, 0x85, 0xc0]).jump(&[0x0f, 0x84], "child");
+    check(&mut c, "p1");
+    c.raw(&[0x48, 0xff, 0xc3]); // inc rbx
+    fill(&mut c, "p2");
+    c.syscall(24); // sched_yield: let the child run
+    check(&mut c, "p3");
+    // wait4(-1, FLAG, 0, 0), and its status must be 0.
+    c.raw(&[0x48, 0xc7, 0xc7, 0xff, 0xff, 0xff, 0xff]).mov_imm(6, FLAG).raw(&[0x31, 0xd2, 0x4d, 0x31, 0xd2]).syscall(61);
+    c.raw(&[0x8b, 0x04, 0x25]).raw(&(FLAG as u32).to_le_bytes()); // mov eax, [FLAG]
+    c.raw(&[0x85, 0xc0]).jump(&[0x0f, 0x85], "fail");
+    check(&mut c, "p4");
+    c.raw(&[0x41, 0xff, 0xcc]).jump(&[0x0f, 0x85], "round"); // dec r12d; jnz
+    c.raw(&[0x31, 0xff]).syscall(231);
+    c.label("child");
+    check(&mut c, "c1");
+    c.raw(&[0x48, 0x81, 0xc3]).raw(&1000u32.to_le_bytes()); // add rbx, 1000
+    fill(&mut c, "c2");
+    c.syscall(24);
+    check(&mut c, "c3");
+    c.raw(&[0x31, 0xff]).syscall(231);
+    c.label("fail").raw(&[0xbf, 1, 0, 0, 0]).syscall(231);
+    let code = c.bytes();
+    let mut m = boot_raw(BASE, 1 << 20, &code).unwrap();
+    m.cpu.arch = Arch::X64;
+    m.cpu.set_sp((BASE + 0xff000) & !0xf);
+    let mut p = Process::from_machine(m, BASE + code.len() as u64);
+    let r = p.run(&mut Vec::new(), 10_000_000_000).expect("guest faulted");
+    assert!(matches!(r, Outcome::Exited(0)), "{r:?}");
+    eprint!("{}", hf_core::hv::stats::report());
 }

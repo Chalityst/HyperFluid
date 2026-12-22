@@ -317,6 +317,44 @@ fn fault_around() -> u64 {
     *N.get_or_init(|| std::env::var("HF_FAULT_AROUND").ok().and_then(|v| v.parse().ok()).unwrap_or(16).clamp(1, 512))
 }
 
+/// Pages of anonymous memory allocated ahead of a write fault, at most,
+/// while faults run upwards: a run starts with the rest of the fault-around
+/// window and doubles with each fault. `HF_FAULT_AHEAD=0`: never past the
+/// window.
+fn fault_ahead() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("HF_FAULT_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(64).min(512))
+}
+
+/// Copy-on-write pages copied ahead of a write fault, at most, while writes
+/// run upwards (a run starts with [`COW_START`] and doubles).
+/// `HF_COW_AHEAD=0`: only the page written.
+fn cow_ahead() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("HF_COW_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(32).min(512))
+}
+
+const COW_START: u64 = 4;
+
+/// Whether `fork` copies the guest page tables. `HF_FORK_PTES=0`: the child
+/// starts with none, and faults on every page.
+fn fork_ptes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_FORK_PTES").map_or(true, |v| v != "0"))
+}
+
+/// Runs of upward write faults followed at once (threads fill memory side
+/// by side).
+const RUNS: usize = 8;
+
+/// A run of write faults: the page the next one is expected on, and how
+/// many pages the last one covered.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    next: u64,
+    n: u64,
+}
+
 #[derive(Clone)]
 struct Pte {
     page: PageRef,
@@ -330,8 +368,11 @@ struct Pte {
 impl Pte {
     /// The guest page table entry that stands for this page.
     fn leaf(&self) -> u64 {
-        use crate::gpt::{NX, P, U, W};
+        use crate::gpt::{NX, P, SHARED, U, W};
         let mut e = self.page.gpa | P | U;
+        if self.shared {
+            e |= SHARED;
+        }
         if self.prot & PROT_W != 0 && !self.cow {
             e |= W;
         }
@@ -411,6 +452,8 @@ pub struct Memory {
     pub(crate) rtlb: Box<[Cell<TlbEntry>; TLB]>,
     pub(crate) wtlb: Box<[Cell<TlbEntry>; TLB]>,
     ftlb: Box<[Cell<FetchEntry>; FTLB]>,
+    /// Recent runs of guest write faults, newest first.
+    runs: Cell<[Run; RUNS]>,
 }
 
 impl Memory {
@@ -435,6 +478,7 @@ impl Memory {
             rtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
             wtlb: Box::new(std::array::from_fn(|_| Cell::new(EMPTY))),
             ftlb: Box::new(std::array::from_fn(|_| Cell::new(NO_FETCH))),
+            runs: Cell::default(),
         }
     }
 
@@ -664,7 +708,11 @@ impl Memory {
         }
         self.flush();
         if let Some(g) = self.gpt.borrow_mut().as_mut() {
-            g.protect_all();
+            g.protect_all(fork_ptes());
+            if fork_ptes() {
+                // The child holds the same pages, so the same entries stand.
+                *child.gpt.borrow_mut() = Some(g.duplicate());
+            }
         }
         child
     }
@@ -757,6 +805,7 @@ impl Memory {
         } else {
             Access::Read
         };
+        let stale = self.gpt.borrow().as_ref().is_some_and(|g| g.stale);
         if self.translate(vpn, access, false).is_none() {
             return false;
         }
@@ -771,7 +820,17 @@ impl Memory {
                 }
             }
         };
-        self.gpt.borrow_mut().get_or_insert_with(Gpt::new).set(vpn << PAGE_SHIFT, leaf);
+        {
+            let mut g = self.gpt.borrow_mut();
+            let new = g.is_none();
+            let g = g.get_or_insert_with(Gpt::new);
+            g.set(vpn << PAGE_SHIFT, leaf);
+            if !new && !crate::gpt::always_flush() {
+                // Only this page's entry changed, and the fault itself made
+                // the processor drop it from the TLB (`whp::self_test` checks).
+                g.stale = stale;
+            }
+        }
         if fault_around() > 1 {
             self.map_around(vpn, write, fault_around());
         }
@@ -780,8 +839,9 @@ impl Memory {
 
     /// After a fault on page `vpn`, enter its neighbours in the guest page
     /// tables too: those of the same mapping, in the aligned window of `n`
-    /// pages, that need no copying or reading. Where anonymous memory is
-    /// being filled upwards, the pages ahead are allocated as well.
+    /// pages, that need no copying or reading. Where memory is being
+    /// written upwards, the pages ahead are allocated (or copied, if they
+    /// are copy-on-write) as well, more of them the longer it goes on.
     fn map_around(&self, vpn: u64, write: bool, n: u64) {
         let mut s = self.space.borrow_mut();
         let mut g = self.gpt.borrow_mut();
@@ -791,15 +851,40 @@ impl Memory {
         let first = window.max(start >> PAGE_SHIFT);
         let last = (window + n).min(end >> PAGE_SHIFT);
         let filling = write && vpn > start >> PAGE_SHIFT && s.ptes.contains_key(&(vpn - 1));
+        // Does this fault continue a run, or (its lower neighbour having been
+        // written) start one?
+        let private = !matches!(backing, Backing::Shm(..));
+        let mut runs = self.runs.get();
+        let slot = if write && private { runs.iter().position(|r| r.next == vpn) } else { None };
+        let grown = slot.map(|i| runs[i].n * 2);
+        let mut fill_end = if filling { last } else { vpn };
+        let mut copy_end = vpn;
+        if let Some(k) = grown {
+            // (Ending on a window's edge.)
+            let end = vpn + k.min(fault_ahead());
+            fill_end = fill_end.max(end - end % n);
+            copy_end = vpn + k.min(cow_ahead());
+        } else if filling && s.ptes.get(&(vpn - 1)).is_some_and(|p| !p.shared && !p.cow && p.prot & PROT_W != 0) {
+            copy_end = vpn + COW_START.min(cow_ahead());
+        }
+        let ahead = if matches!(backing, Backing::Anon) { fill_end.max(copy_end) } else { copy_end };
+        let last = last.max(ahead.min(end >> PAGE_SHIFT));
+        // Where the pages the guest can now write without a fault end.
+        let mut next = vpn + 1;
+        let (mut filled, mut copied) = (false, false);
         for p in (first..last).filter(|&p| p != vpn) {
             let old = g.get(p << PAGE_SHIFT);
             if old & crate::gpt::P != 0 && (old & crate::gpt::W != 0 || !write) {
+                next += (p == next) as u64;
                 continue;
             }
             if !s.ptes.contains_key(&p) {
                 let at = || (((p << PAGE_SHIFT) - start) >> PAGE_SHIFT) as usize;
                 let pte = match &backing {
-                    Backing::Anon if filling && p > vpn && prot & PROT_W != 0 => Pte { page: Page::new(), prot, cow: false, shared: false },
+                    Backing::Anon if p > vpn && p < fill_end && prot & PROT_W != 0 => {
+                        filled = true;
+                        Pte { page: Page::new(), prot, cow: false, shared: false }
+                    }
                     Backing::Anon => continue,
                     Backing::Shm(o, off) => {
                         let Some(page) = o.borrow_mut().at_hand((off >> PAGE_SHIFT) as usize + at()) else { continue };
@@ -818,11 +903,27 @@ impl Memory {
             if write && pte.cow && pte.prot & PROT_W != 0 && Rc::strong_count(&pte.page) == 1 {
                 pte.cow = false; // the other side of the fork is gone: ours alone
             }
+            if pte.cow && p > vpn && p < copy_end && pte.prot & PROT_W != 0 {
+                pte.page = pte.page.copy();
+                pte.cow = false;
+                copied = true;
+                // The host may have cached the page it was.
+                self.rtlb[p as usize % TLB].set(EMPTY);
+                self.wtlb[p as usize % TLB].set(EMPTY);
+                self.ftlb[p as usize % FTLB].set(NO_FETCH);
+            }
             let leaf = pte.leaf();
+            next += (p == next && leaf & crate::gpt::W != 0) as u64;
             // (no access at all: leave it to fault)
-            if pte.prot != 0 && leaf != old {
+            if pte.prot != 0 && leaf != old & !crate::gpt::A {
                 g.set(p << PAGE_SHIFT, leaf);
             }
+        }
+        if filled || copied {
+            let k = grown.map_or(if copied { COW_START } else { n }, |k| k.min(fault_ahead().max(cow_ahead()).max(1)));
+            runs[..=slot.unwrap_or(RUNS - 1)].rotate_right(1);
+            runs[0] = Run { next, n: k };
+            self.runs.set(runs);
         }
     }
 
@@ -1036,6 +1137,169 @@ mod tests {
         assert!(m.protect(at(34), 4096, 0));
         assert!(m.guest_fault(at(36), true, false));
         assert_eq!(entry(&m, 34), 0);
+    }
+
+    /// Access page `at` as the guest would: through its page tables,
+    /// faulting if they don't allow it. Returns its byte 0's address, and
+    /// counts the fault.
+    fn guest(m: &Memory, at: u64, write: bool, faults: &mut u32) -> *mut u8 {
+        use crate::gpt::{P, W};
+        let need = if write { P | W } else { P };
+        let entry = || m.gpt.borrow().as_ref().map_or(0, |g| g.get(at));
+        if entry() & need != need {
+            *faults += 1;
+            assert!(m.guest_fault(at, write, false), "{at:#x}");
+        }
+        assert_eq!(entry() & need, need);
+        m.gpt.borrow_mut().as_mut().unwrap().mark_used(at);
+        crate::frames::host(entry() & 0x000f_ffff_ffff_f000)
+    }
+
+    /// A child starts with its parent's page table entries, read-only where
+    /// pages are private.
+    #[test]
+    fn fork_copies_page_tables() {
+        let m = Memory::empty(0x1_0000, 1 << 40);
+        let at = |i: u64| 0x10_0000_0000 + i * 4096;
+        m.map_anon(at(0), 64 * 4096, PROT_R | PROT_W);
+        m.map_shared(at(64), 16 * 4096, PROT_R | PROT_W, Shm::new(16 * 4096, "s"), 0);
+        m.map_anon(at(1000), 4096, PROT_R | PROT_W);
+        let mut n = 0;
+        for i in (0..80).chain([1000]) {
+            unsafe { *guest(&m, at(i), true, &mut n) = i as u8 };
+        }
+        m.unmap(at(1000), 4096);
+        m.gpt.borrow_mut().as_mut().unwrap().stale = false;
+        let c = m.fork();
+        assert!(m.gpt.borrow().as_ref().unwrap().stale, "writable entries went");
+        assert!(c.gpt.borrow().as_ref().unwrap().stale, "its root may be a reused frame");
+        // Reading what the parent had takes no fault, nor writing what's shared.
+        let mut n = 0;
+        for i in 0..80 {
+            assert_eq!(unsafe { *guest(&c, at(i), false, &mut n) }, i as u8);
+        }
+        for i in 64..80 {
+            unsafe { *guest(&c, at(i), true, &mut n) = 200 };
+            assert_eq!(unsafe { *guest(&m, at(i), true, &mut n) }, 200);
+        }
+        assert_eq!(n, 0);
+        assert!(!c.guest_fault(at(1000), false, false), "unmapped before the fork");
+        // Private pages are copied when written, by either side.
+        unsafe { *guest(&c, at(5), true, &mut n) = 100 };
+        unsafe { *guest(&m, at(9), true, &mut n) = 101 };
+        assert_eq!(n, 2);
+        assert_eq!(unsafe { (*guest(&m, at(5), false, &mut n), *guest(&c, at(9), false, &mut n)) }, (5, 9));
+        // Each side's tables are its own.
+        c.unmap(at(0), 4096);
+        assert!(!c.guest_fault(at(0), false, false));
+        assert_eq!(unsafe { *guest(&m, at(0), false, &mut n) }, 0);
+        drop(m);
+        assert_eq!(unsafe { *guest(&c, at(9), false, &mut n) }, 9);
+        assert_eq!(n, 2);
+    }
+
+    /// The TLB is flushed when it may hold an entry that changed, and only then.
+    #[test]
+    fn flushes_only_used_entries() {
+        let m = Memory::empty(0x1_0000, 1 << 40);
+        let at = |i: u64| 0x10_0000_0000 + i * 4096;
+        let stale = || std::mem::take(&mut m.gpt.borrow_mut().as_mut().unwrap().stale);
+        m.map_anon(at(0), 16 * 4096, PROT_R | PROT_W);
+        let mut n = 0;
+        // Zeros, then written: the fault dropped the old entry.
+        guest(&m, at(0), false, &mut n);
+        stale();
+        guest(&m, at(0), true, &mut n);
+        assert!(!stale());
+        // The host writing a page the guest has read as zeros: no fault did.
+        guest(&m, at(5), false, &mut n);
+        m.translate(at(5) >> 12, Access::Write, false).unwrap();
+        assert!(stale());
+        // Entered beside a fault, never used: may go without a flush.
+        guest(&m, at(1), true, &mut n);
+        assert!(m.gpt.borrow().as_ref().unwrap().get(at(2)) != 0);
+        m.unmap(at(2), 4096);
+        assert!(!stale());
+        // Used, then given back its write permission: still used.
+        guest(&m, at(3), true, &mut n);
+        let c = m.fork();
+        assert!(stale());
+        drop(c);
+        guest(&m, at(4), true, &mut n);
+        assert!(m.gpt.borrow().as_ref().unwrap().get(at(3)) & crate::gpt::W != 0);
+        stale();
+        m.unmap(at(3), 4096);
+        assert!(stale());
+    }
+
+    /// Memory filled upwards takes fewer faults the longer it goes on, and
+    /// stays inside its mapping.
+    #[test]
+    fn faults_run_ahead_of_writes() {
+        let m = Memory::empty(0x1_0000, 1 << 40);
+        let at = |i: u64| 0x10_0000_0000 + i * 4096;
+        // Two runs side by side; pages 512.. are a guard.
+        m.map_anon(at(0), 1024 * 4096, PROT_R | PROT_W);
+        m.map_anon(at(2048), 512 * 4096, PROT_R | PROT_W);
+        assert!(m.protect(at(512), 4096, 0));
+        let mut n = 0;
+        for i in 0..512 {
+            for base in [0, 2048] {
+                let p = guest(&m, at(base + i), true, &mut n);
+                assert_eq!(unsafe { std::ptr::replace(p, i as u8) }, 0);
+            }
+        }
+        assert!(n <= 2 * 12, "{n} faults (a window each: 66)");
+        assert_eq!(m.resident_pages(), 1024);
+        assert!(!m.guest_fault(at(512), true, false), "the guard holds");
+        assert!((0..512).all(|i| m.read(at(i), 0) == Ok(i as u64 & 0xff)));
+        // Writes far apart allocate nothing else.
+        for i in 0..10 {
+            guest(&m, at(520 + 32 * i), true, &mut n);
+        }
+        assert_eq!(m.resident_pages(), 1034);
+    }
+
+    /// Copy-on-write pages written upwards are copied ahead; others aren't.
+    #[test]
+    fn copies_run_ahead_of_writes() {
+        let m = Memory::empty(0x1_0000, 1 << 40);
+        let at = |i: u64| 0x10_0000_0000 + i * 4096;
+        let obj = Shm::new(0, "f");
+        for i in 0..128 {
+            obj.borrow_mut().write_at(i * 4096, &[i as u8; 4096]);
+        }
+        m.map_file(at(0), 128 * 4096, PROT_R | PROT_W, obj.clone(), 0);
+        assert!(m.protect(at(100), 28 * 4096, PROT_R));
+        let mut n = 0;
+        for i in 0..100 {
+            assert_eq!(m.read(at(i), 0), Ok(i)); // (the host caches the file's page)
+            unsafe {
+                let p = guest(&m, at(i), true, &mut n);
+                assert_eq!(*p.add(1), i as u8);
+                *p = 255;
+            }
+            assert_eq!(m.read(at(i), 0), Ok(255));
+        }
+        assert!(n <= 8, "{n} faults (one a page: 100)");
+        let mut b = [0];
+        for i in 0..128 {
+            obj.borrow().read_at(i * 4096, &mut b);
+            assert_eq!(b[0], i as u8, "the file is as it was");
+        }
+        assert!(!m.guest_fault(at(100), true, false), "read-only");
+        // After fork: one write copies one page.
+        let c = m.fork();
+        let own = |i: u64| Rc::strong_count(&c.page(i + (at(0) >> 12))) == 2;
+        n = 0;
+        guest(&c, at(50), true, &mut n);
+        assert!(own(50) && !own(49) && !own(51));
+        // A second next to it starts a run.
+        guest(&c, at(51), true, &mut n);
+        assert!(own(54) && !own(55));
+        unsafe { *guest(&c, at(52), true, &mut n) = 1 };
+        assert_eq!(n, 2);
+        assert_eq!(m.read(at(52), 0), Ok(255));
     }
 
     #[test]

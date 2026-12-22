@@ -3,9 +3,12 @@
 //!
 //! They are a cache of [`crate::memory::Memory`]'s own page table: filled
 //! on guest page faults (the page and its neighbours), cleared wherever the memory
-//! model changes a translation (unmap, mprotect, copy-on-write, fork). A
-//! cleared or downgraded entry sets [`Gpt::stale`]: the hypervisor's TLB
-//! must be flushed before the guest runs again.
+//! model changes a translation (unmap, mprotect, copy-on-write). `fork`
+//! makes private pages read-only and gives the child a copy. A
+//! cleared or changed entry sets [`Gpt::stale`]: the hypervisor's TLB
+//! must be flushed before the guest runs again. (Setting CR3 costs about as
+//! much as a page fault.) An entry the processor never used needs no flush:
+//! it sets [`A`] in an entry before the TLB may hold it.
 
 use crate::frames;
 
@@ -13,6 +16,11 @@ pub const P: u64 = 1;
 pub const W: u64 = 2;
 pub const U: u64 = 4;
 pub const NX: u64 = 1 << 63;
+/// Accessed: set by the processor when it first uses the entry.
+pub const A: u64 = 1 << 5;
+/// (Ignored by the processor.) A page of a shared mapping: `fork` leaves it
+/// writable.
+pub const SHARED: u64 = 1 << 9;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
 pub struct Gpt {
@@ -20,8 +28,20 @@ pub struct Gpt {
     root: (*mut u8, u64),
     /// Every table, for freeing.
     tables: Vec<(*mut u8, u64)>,
-    /// Entries were removed or lost permissions since the last flush.
+    /// Entries the TLB may hold were removed or changed since the last flush.
     pub stale: bool,
+}
+
+/// `HF_FAULT_FLUSH=1`: flush the TLB after any present entry changes, used
+/// or not, and after faults that replace their own page.
+pub fn always_flush() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HF_FAULT_FLUSH").is_ok_and(|v| v == "1"))
+}
+
+/// Might the TLB hold this present entry?
+fn used(e: u64) -> bool {
+    e & A != 0 || always_flush()
 }
 
 fn entry(t: *mut u8, i: u64) -> *mut u64 {
@@ -37,7 +57,9 @@ impl Default for Gpt {
 impl Gpt {
     pub fn new() -> Gpt {
         let root = frames::alloc(true);
-        Gpt { root, tables: vec![root], stale: false }
+        // (Stale: the frame may have been the root of tables now gone, whose
+        // translations the TLB still holds.)
+        Gpt { root, tables: vec![root], stale: true }
     }
 
     /// The value for CR3.
@@ -63,7 +85,11 @@ impl Gpt {
         }
         let e = entry(t, (va >> 12) & 0x1ff);
         let old = unsafe { *e };
-        if old & P != 0 && (old & ADDR != leaf & ADDR || (old & W != 0 && leaf & W == 0) || (old & NX == 0 && leaf & NX != 0)) {
+        // The same page: the TLB may go on holding it.
+        let leaf = if old & P != 0 && old & ADDR == leaf & ADDR { leaf | old & A } else { leaf };
+        if old & P != 0 && used(old) && (old ^ leaf) & (ADDR | W | NX) != 0 {
+            // (Even if the page only gained permissions: the guest would
+            // still fault on what the TLB holds.)
             self.stale = true;
         }
         unsafe { *e = leaf };
@@ -88,24 +114,71 @@ impl Gpt {
         if start >= end {
             return;
         }
-        if Self::walk(self.root.0, 3, 0, start, end, &mut |e| unsafe { *e = 0 }) {
-            self.stale = true;
-        }
+        let mut any = false;
+        Self::walk(self.root.0, 3, 0, start, end, &mut |e| unsafe {
+            any |= used(*e);
+            *e = 0;
+        });
+        self.stale |= any;
     }
 
-    /// Make every entry read-only (after `fork`, private pages are
-    /// copy-on-write).
-    pub fn protect_all(&mut self) {
-        if Self::walk(self.root.0, 3, 0, 0, 1 << 48, &mut |e| unsafe { *e &= !W }) {
-            self.stale = true;
+    /// Make entries read-only (after `fork`, private pages are
+    /// copy-on-write), except shared pages' if `keep_shared`.
+    pub fn protect_all(&mut self, keep_shared: bool) {
+        let mut any = false;
+        Self::walk(self.root.0, 3, 0, 0, 1 << 48, &mut |e| unsafe {
+            if *e & W != 0 && !(keep_shared && *e & SHARED != 0) {
+                *e &= !W;
+                any |= used(*e);
+            }
+        });
+        self.stale |= any;
+    }
+
+    /// Tables with the same entries, for a `fork`'s child (which holds the
+    /// same pages), none of them used yet.
+    pub fn duplicate(&self) -> Gpt {
+        let mut g = Gpt::new();
+        let root = g.root.0;
+        Self::copy_table(self.root.0, root, 3, &mut g.tables);
+        g
+    }
+
+    /// Copy table `from` (at `level`) and all below it to `to`; true if it
+    /// has any leaf entry.
+    fn copy_table(from: *mut u8, to: *mut u8, level: u32, tables: &mut Vec<(*mut u8, u64)>) -> bool {
+        if level == 0 {
+            let mut any = 0;
+            for i in 0..512 {
+                let v = unsafe { *entry(from, i) } & !A;
+                unsafe { *entry(to, i) = v };
+                any |= v;
+            }
+            return any != 0;
         }
+        let mut any = false;
+        for i in 0..512 {
+            let v = unsafe { *entry(from, i) };
+            let mut new = 0;
+            if v & P != 0 {
+                let t = frames::alloc(level > 1); // (last-level tables are overwritten whole)
+                if Self::copy_table(frames::host(v & ADDR), t.0, level - 1, tables) {
+                    tables.push(t);
+                    new = t.1 | P | W | U;
+                    any = true;
+                } else {
+                    frames::free(t.0, t.1); // everything in it was unmapped
+                }
+            }
+            unsafe { *entry(to, i) = new };
+        }
+        any
     }
 
     /// Apply `f` to present leaf entries in `[start, end)` under table `t`
-    /// (at `level`, covering addresses from `base`); true if any.
-    fn walk(t: *mut u8, level: u32, base: u64, start: u64, end: u64, f: &mut dyn FnMut(*mut u64)) -> bool {
+    /// (at `level`, covering addresses from `base`).
+    fn walk(t: *mut u8, level: u32, base: u64, start: u64, end: u64, f: &mut dyn FnMut(*mut u64)) {
         let span = 1u64 << (12 + 9 * level);
-        let mut any = false;
         let first = start.saturating_sub(base) / span;
         let last = ((end - 1).saturating_sub(base) / span).min(511);
         for i in first..=last {
@@ -120,12 +193,22 @@ impl Gpt {
             }
             if level == 0 {
                 f(e);
-                any = true;
             } else {
-                any |= Self::walk(frames::host(v & ADDR), level - 1, at, start, end, f);
+                Self::walk(frames::host(v & ADDR), level - 1, at, start, end, f);
             }
         }
-        any
+    }
+
+    /// What the processor does when it uses the entry for `va`.
+    #[cfg(test)]
+    pub fn mark_used(&mut self, va: u64) {
+        let leaf = self.get(va);
+        assert!(leaf & P != 0);
+        let mut t = self.root.0;
+        for level in (1..4).rev() {
+            t = frames::host(unsafe { *entry(t, (va >> (12 + 9 * level)) & 0x1ff) } & ADDR);
+        }
+        unsafe { *entry(t, (va >> 12) & 0x1ff) = leaf | A };
     }
 }
 
