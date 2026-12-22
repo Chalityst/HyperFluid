@@ -505,6 +505,7 @@ pub struct Vfs {
     /// BPF objects pinned in the BPF filesystem, by guest path (each also
     /// has an empty host file there, for listings, stat and chmod).
     bpf_pins: Rc<RefCell<HashMap<String, crate::bpf::Obj>>>,
+    kernel: Rc<std::cell::OnceCell<crate::kconfig::Kernel>>,
     /// Which cgroup each process is in (see [`crate::cgroup`]).
     pub cgroups: Rc<RefCell<crate::cgroup::Members>>,
     /// Netfilter's tables (see [`crate::netfilter`]).
@@ -700,10 +701,6 @@ const TRACEFS: &[(&str, &str)] = &[
     ("events/raw_syscalls/sys_exit/filter", "none"),
 ];
 
-/// The kernel release HyperFluid reports: one Android 14 accepts (it checks
-/// for 5.10, 5.15 or 6.1, and warns the user of anything else).
-pub const KERNEL: &str = "5.15.148-hyperfluid";
-
 const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/kptr_restrict", "0"),
     ("kernel/dmesg_restrict", "0"),
@@ -711,7 +708,7 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("kernel/perf_event_paranoid", "2"),
     ("kernel/panic_on_oops", "1"),
     ("kernel/hostname", "localhost"),
-    ("kernel/osrelease", KERNEL),
+    ("kernel/osrelease", crate::kconfig::RELEASE),
     ("kernel/pid_max", "32768"),
     ("kernel/random/boot_id", "6b5c1a3e-0000-4000-8000-hyperfluid01"),
     ("kernel/random/entropy_avail", "256"),
@@ -915,6 +912,7 @@ impl Vfs {
             xattrs: Default::default(),
             meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
             bpf_pins: Default::default(),
+            kernel: Default::default(),
             cgroups: Default::default(),
             netfilter: Default::default(),
             gpu: Default::default(),
@@ -925,6 +923,17 @@ impl Vfs {
                 l
             })),
         }
+    }
+
+    /// The kernel HyperFluid is to this image.
+    pub fn kernel(&self) -> &crate::kconfig::Kernel {
+        self.kernel.get_or_init(|| {
+            let k = crate::kconfig::Kernel::of_image(|p| Some(String::from_utf8_lossy(&self.read_file(p).ok()?).into_owned()));
+            if let Some((_, sys)) = self.mounts.iter().find(|(at, _)| at == "/proc/sys").filter(|_| k.release != crate::kconfig::RELEASE) {
+                let _ = fs::write(sys.0.join("kernel/osrelease"), format!("{}\n", k.release));
+            }
+            k
+        })
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -1577,6 +1586,7 @@ impl Vfs {
             xattrs: self.xattrs.clone(),
             meta: self.meta.clone(),
             bpf_pins: self.bpf_pins.clone(),
+            kernel: self.kernel.clone(),
             cgroups: self.cgroups.clone(),
             netfilter: self.netfilter.clone(),
             gpu: self.gpu.clone(),

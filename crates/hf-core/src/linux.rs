@@ -3255,7 +3255,8 @@ impl Process {
             nr::UNAME => {
                 let mut buf = vec![0u8; 65 * 6];
                 let machine = if self.x64() { "x86_64" } else { "aarch64" };
-                for (i, f) in ["Linux", "hyperfluid", crate::vfs::KERNEL, "#1 SMP", machine, ""].iter().enumerate() {
+                let release = self.vfs.kernel().release.clone();
+                for (i, f) in ["Linux", "hyperfluid", &release, "#1 SMP", machine, ""].iter().enumerate() {
                     buf[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
                 }
                 r(self.write_bytes(a[0], &buf).map(|_| 0))
@@ -3978,8 +3979,8 @@ impl Process {
             return Some(s.into_bytes());
         }
         if g == "/proc/config.gz" {
-            let matrix = self.vfs.read_file(crate::kconfig::MATRIX).ok()?;
-            return Some(crate::kconfig::gzip(crate::kconfig::config(&String::from_utf8_lossy(&matrix), crate::vfs::KERNEL).as_bytes()));
+            let k = Some(self.vfs.kernel()).filter(|k| !k.matrix.is_empty())?;
+            return Some(crate::kconfig::gzip(crate::kconfig::config(&k.matrix, &k.release).as_bytes()));
         }
         if g == "/proc/mounts" {
             let fixed = MOUNTS.iter().map(|(dev, at, fs, opt)| format!("{dev} {at} {fs} {opt} 0 0\n"));
