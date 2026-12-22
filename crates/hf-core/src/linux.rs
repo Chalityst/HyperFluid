@@ -3176,7 +3176,7 @@ impl Process {
                 if a[0] != 1 {
                     return Err(EAFNOSUPPORT);
                 }
-                let (x, y) = self.vfs.socketpair(a[1])?;
+                let (x, y) = self.vfs.socketpair(a[1], self.ucred())?;
                 let mut b = (x as u32).to_le_bytes().to_vec();
                 b.extend((y as u32).to_le_bytes());
                 self.write_bytes(a[3], &b).map(|_| 0)
@@ -3215,8 +3215,8 @@ impl Process {
                 if self.vfs.tcp_family(fd).is_some() {
                     self.vfs.tcp_autobind(fd)?;
                 }
-                let reg = self.vfs.sockets.clone();
-                self.vfs.sock(fd)?.listen(&reg).map(|_| 0)
+                let (reg, me) = (self.vfs.sockets.clone(), self.ucred());
+                self.vfs.sock(fd)?.listen(&reg, me).map(|_| 0)
             })()),
             nr::CONNECT => r((|| {
                 let name = if self.vfs.tcp_family(fd).is_some() {
@@ -3229,8 +3229,8 @@ impl Process {
                 } else {
                     self.read_sockaddr(a[1], a[2])?
                 };
-                let reg = self.vfs.sockets.clone();
-                self.vfs.sock(fd)?.connect(&reg, &name).map(|_| 0)
+                let (reg, me) = (self.vfs.sockets.clone(), self.ucred());
+                self.vfs.sock(fd)?.connect(&reg, &name, me).map(|_| 0)
             })()),
             nr::ACCEPT | nr::ACCEPT4 => match self.vfs.accept(fd, if n == nr::ACCEPT4 { a[3] } else { 0 }) {
                 Ok((new, peer)) => r(self.write_sock_name(fd, a[1], a[2], peer.as_deref()).map(|_| new)),
@@ -5354,6 +5354,10 @@ impl Process {
         }
     }
 
+    fn ucred(&self) -> crate::ipc::Peer {
+        [self.pid as u32, self.cred.uid[1], self.cred.gid[1]]
+    }
+
     fn peer_name(&mut self, fd: i64) -> Option<String> {
         match self.vfs.sock(fd).ok()? {
             crate::ipc::Sock::Connected { peer, .. } => peer.clone(),
@@ -5485,7 +5489,7 @@ impl Process {
         let tcp = self.vfs.tcp_family(fd);
         let netlink = self.vfs.netlink_of(fd);
         let s = self.vfs.sock(fd)?;
-        let (stype, listening) = (s.stype(), matches!(s, crate::ipc::Sock::Listening(_)));
+        let (stype, listening, peer) = (s.stype(), matches!(s, crate::ipc::Sock::Listening(_)), s.peer_cred().filter(|_| tcp.is_none()));
         let val: Vec<u8> = match (a[1], a[2]) {
             (1, 3) => (stype as i32).to_le_bytes().to_vec(),                        // SO_TYPE
             (1, 7) | (1, 8) => (crate::ipc::PIPE_CAP as i32).to_le_bytes().to_vec(), // SO_SNDBUF, SO_RCVBUF
@@ -5496,10 +5500,9 @@ impl Process {
             (1, 57) => self.sock_cookie(fd).to_vec(),                               // SO_COOKIE
             (1, 30) => (listening as i32).to_le_bytes().to_vec(),                   // SO_ACCEPTCONN
             (1, 17) => {
-                // SO_PEERCRED: { pid, uid, gid } (the peer is in this guest: uid 0)
-                let mut v = (self.pid as i32).to_le_bytes().to_vec();
-                v.extend([0; 8]);
-                v
+                // SO_PEERCRED (nobody: no such user)
+                let who = peer.unwrap_or([0, u32::MAX, u32::MAX]);
+                who.iter().flat_map(|w| w.to_le_bytes()).collect()
             }
             _ => 0i32.to_le_bytes().to_vec(), // SO_ERROR and others: 0
         };

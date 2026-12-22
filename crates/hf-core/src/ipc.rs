@@ -58,7 +58,12 @@ pub struct Pipe {
     writers: usize,
     /// Bumped on every change, for edge-triggered epoll.
     gen: u64,
+    /// Between sockets: who was at the sending end when they connected.
+    from: Option<Peer>,
 }
+
+/// `struct ucred`: pid, effective uid and gid.
+pub type Peer = [u32; 3];
 
 impl Pipe {
     pub fn new(packet: bool) -> Rc<RefCell<Pipe>> {
@@ -745,6 +750,8 @@ pub struct Listener {
     pub stype: u32,
     pub name: String,
     gen: u64,
+    /// Who called `listen`.
+    by: Peer,
     /// A bound datagram socket: senders write into its receive queue.
     dgram: Option<PipeEnd>,
 }
@@ -800,7 +807,7 @@ impl Listener {
     /// A listener not created by a guest `listen` (services HyperFluid
     /// itself provides); publish it in a [`Registry`] to make it reachable.
     pub fn new(stype: u32, name: &str) -> Rc<RefCell<Listener>> {
-        Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.into(), gen: 0, dgram: None }))
+        Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.into(), gen: 0, by: [1, 0, 0], dgram: None }))
     }
 }
 
@@ -818,6 +825,22 @@ impl Sock {
         };
         let b = Sock::Connected { stype, rx: Some(PipeEnd::new(&ab, false)), tx: Some(PipeEnd::new(&ba, true)), name: b_name, peer: a_name };
         (a, b)
+    }
+
+    /// Tell the other side who has this one, for good (`SO_PEERCRED`
+    /// doesn't follow the descriptor).
+    pub fn sent_by(&self, who: Peer) {
+        if let Sock::Connected { tx: Some(tx), .. } = self {
+            tx.pipe.borrow_mut().from = Some(who);
+        }
+    }
+
+    /// Who the other side was when the two connected.
+    pub fn peer_cred(&self) -> Option<Peer> {
+        match self {
+            Sock::Connected { rx: Some(rx), .. } => rx.pipe.borrow().from,
+            _ => None,
+        }
     }
 
     pub fn stype(&self) -> u32 {
@@ -843,7 +866,7 @@ impl Sock {
     }
 
     /// `listen`: turn a bound socket into a listener and publish its name.
-    pub fn listen(&mut self, reg: &Registry) -> Result<(), i64> {
+    pub fn listen(&mut self, reg: &Registry, by: Peer) -> Result<(), i64> {
         let (stype, name) = match self {
             Sock::Listening(_) => return Ok(()),
             Sock::Connected { .. } => return Err(EINVAL),
@@ -852,7 +875,7 @@ impl Sock {
         if stype == SOCK_DGRAM {
             return Err(EOPNOTSUPP);
         }
-        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.clone(), gen: 0, dgram: None }));
+        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype, name: name.clone(), gen: 0, by, dgram: None }));
         reg.borrow_mut().insert(name, Rc::downgrade(&l));
         *self = Sock::Listening(l);
         Ok(())
@@ -863,14 +886,14 @@ impl Sock {
     /// (logd's `/dev/socket/logdw`). The returned entry keeps it reachable.
     pub fn bind_dgram(&mut self, reg: &Registry, name: &str) -> Rc<RefCell<Listener>> {
         let q = Pipe::new(true);
-        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype: SOCK_DGRAM, name: name.into(), gen: 0, dgram: Some(PipeEnd::new(&q, true)) }));
+        let l = Rc::new(RefCell::new(Listener { backlog: VecDeque::new(), stype: SOCK_DGRAM, name: name.into(), gen: 0, by: [1, 0, 0], dgram: Some(PipeEnd::new(&q, true)) }));
         reg.borrow_mut().insert(name.into(), Rc::downgrade(&l));
         *self = Sock::Connected { stype: SOCK_DGRAM, rx: Some(PipeEnd::new(&q, false)), tx: None, name: Some(name.into()), peer: None };
         l
     }
 
     /// `connect` to a listening name.
-    pub fn connect(&mut self, reg: &Registry, to: &str) -> Result<(), i64> {
+    pub fn connect(&mut self, reg: &Registry, to: &str, by: Peer) -> Result<(), i64> {
         let stype = match self {
             Sock::Fresh { stype, .. } => *stype,
             Sock::Connected { .. } => return Err(EISCONN),
@@ -887,6 +910,8 @@ impl Sock {
             return Ok(());
         }
         let (client, server) = Sock::pair(stype, self.name(), Some(l.name.clone()));
+        client.sent_by(by);
+        server.sent_by(l.by);
         l.backlog.push_back(server);
         l.gen += 1;
         changed(key_of(&*l));

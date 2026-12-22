@@ -459,7 +459,7 @@ mod tests {
 
         // Over the socket, as setprop does.
         let mut c = Sock::Fresh { stype: SOCK_STREAM, name: None };
-        c.connect(&reg, SOCKET_PATH).unwrap();
+        c.connect(&reg, SOCKET_PATH, [9, 0, 0]).unwrap();
         let mut msg = SETPROP2.to_le_bytes().to_vec();
         for f in ["sys.hf.ready", "1"] {
             msg.extend((f.len() as u32).to_le_bytes());

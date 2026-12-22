@@ -118,7 +118,7 @@ mod tests {
         let reg: Registry = Rc::new(RefCell::new(HashMap::new()));
         let logd = Logd::start(&reg);
         let mut c = Sock::Fresh { stype: SOCK_DGRAM, name: None };
-        c.connect(&reg, SOCKET_PATH).unwrap();
+        c.connect(&reg, SOCKET_PATH, [9, 0, 0]).unwrap();
         // Header: main buffer, tid 1234, time; then priority, tag, text.
         let mut p = vec![0u8];
         p.extend(1234u16.to_le_bytes());

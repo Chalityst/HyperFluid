@@ -2699,9 +2699,11 @@ impl Vfs {
         Some((protocol.parse().ok()?, port.parse().ok()?))
     }
 
-    pub fn socketpair(&mut self, ty: u64) -> Result<(i64, i64), i64> {
+    pub fn socketpair(&mut self, ty: u64, by: crate::ipc::Peer) -> Result<(i64, i64), i64> {
         let stype = Self::sock_type(ty)?;
         let (a, b) = Sock::pair(stype, None, None);
+        a.sent_by(by);
+        b.sent_by(by);
         let a = self.install_node(Node::Sock(a), "socket:", ty)?;
         let b = self.install_node(Node::Sock(b), "socket:", ty)?;
         Ok((a, b))
@@ -3042,13 +3044,15 @@ mod tests {
         let mut v = Vfs::new(Some(std::env::temp_dir()));
         let (l, c) = (v.inet(10, 1).unwrap(), v.inet(2, 1).unwrap());
         let reg = v.sockets.clone();
-        assert_eq!(v.sock(c).unwrap().connect(&reg, "tcp:9"), Err(ECONNREFUSED));
+        assert_eq!(v.sock(c).unwrap().connect(&reg, "tcp:9", [5, 1000, 1001]), Err(ECONNREFUSED));
         v.tcp_autobind(l).unwrap();
-        v.sock(l).unwrap().listen(&reg).unwrap();
+        v.sock(l).unwrap().listen(&reg, [4, 0, 0]).unwrap();
         let name = v.sock(l).unwrap().name().unwrap();
         v.tcp_autobind(c).unwrap();
-        v.sock(c).unwrap().connect(&reg, &name).unwrap();
+        v.sock(c).unwrap().connect(&reg, &name, [5, 1000, 1001]).unwrap();
+        assert_eq!(v.sock(c).unwrap().peer_cred(), Some([4, 0, 0]));
         let (s, peer) = v.accept(l, 0).unwrap();
+        assert_eq!(v.sock(s).unwrap().peer_cred(), Some([5, 1000, 1001]));
         assert_eq!((v.tcp_family(s), v.tcp_family(c)), (Some(10), Some(2)));
         assert!(peer.is_some() && peer == v.sock(c).unwrap().name() && peer.as_deref() != Some(&name));
         assert_eq!(v.sock(s).unwrap().write(b"@", false), Ok(1));
