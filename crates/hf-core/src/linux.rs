@@ -2986,17 +2986,31 @@ impl Process {
                 Flow::Exit(0)
             }
             nr::STATFS | nr::FSTATFS => r((|| {
-                let mut magic = 0xef53; // ext4
-                if n == nr::STATFS {
+                let g = if n == nr::STATFS {
                     let g = self.vfs.resolve(AT_FDCWD, &self.read_cstr(a[0])?)?;
-                    if g == SELINUXFS {
-                        magic = 0xf97c_ff8c; // SELINUX_MAGIC
-                    } else {
+                    if g != SELINUXFS {
                         self.vfs.stat_path(&g)?;
                     }
+                    g
                 } else {
-                    self.vfs.fd(fd)?;
-                }
+                    self.vfs.fd(fd)?.path.clone()
+                };
+                // Which file system this is on: programs check that some
+                // directories are what they should be.
+                let under = |p: &str| g.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+                let magic = [
+                    (SELINUXFS, 0xf97c_ff8c),
+                    ("/sys/fs/bpf", 0xcafe_4a11),
+                    ("/sys/fs/cgroup", 0x6367_7270), // cgroup2
+                    ("/sys/kernel/tracing", 0x7472_6163),
+                    ("/sys", 0x6265_6572),
+                    ("/proc", 0x9fa0),
+                    ("/dev/pts", 0x1cd1),
+                    ("/dev", 0x0102_1994), // tmpfs
+                ]
+                .iter()
+                .find(|(p, _)| under(p))
+                .map_or(0xef53, |m| m.1); // ext4
                 // struct statfs: a filesystem with room to spare.
                 let mut s = [0u64; 15];
                 s[0] = magic; // f_type
