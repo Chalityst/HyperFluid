@@ -45,6 +45,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ETIMEDOUT: i64 = 110;
     pub const EMSGSIZE: i64 = 90;
+    pub const EPROTO: i64 = 71;
     pub const EPROTOTYPE: i64 = 91;
     pub const ESOCKTNOSUPPORT: i64 = 94;
     pub const EOPNOTSUPP: i64 = 95;
@@ -2199,6 +2200,20 @@ impl Vfs {
                     let _ = fs::write(host.join(name), text);
                 }
             }
+        }
+    }
+
+    /// binderfs, just mounted at `gpath`: the driver's features.
+    pub fn binderfs_mounted(&self, gpath: &str) {
+        let Ok(host) = self.host(gpath, true) else { return };
+        let dir = host.join("features");
+        if fs::create_dir(&dir).is_ok() {
+            for f in crate::binder::FEATURES {
+                let _ = fs::write(dir.join(f), "1\n");
+            }
+        }
+        if let Ok(real) = self.walk(gpath, true) {
+            self.changed(&real, true);
         }
     }
 

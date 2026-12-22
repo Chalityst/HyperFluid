@@ -33,9 +33,23 @@ pub const BINDER_SET_CONTEXT_MGR: u64 = 0x4004_6207;
 pub const BINDER_THREAD_EXIT: u64 = 0x4004_6208;
 pub const BINDER_VERSION: u64 = 0xc004_6209;
 pub const BINDER_SET_CONTEXT_MGR_EXT: u64 = 0x4018_620d;
+/// `struct binder_node_debug_info`: the process's next object after `ptr`.
+pub const BINDER_GET_NODE_DEBUG_INFO: u64 = 0xc018_620b;
+/// `struct binder_node_info_for_ref`: how many hold an object (servicemanager
+/// stops lazy services by it).
+pub const BINDER_GET_NODE_INFO_FOR_REF: u64 = 0xc018_620c;
+/// `struct binder_freeze_info`: pid, enable, timeout_ms.
+pub const BINDER_FREEZE: u64 = 0x400c_620e;
+/// `struct binder_frozen_status_info`: pid, sync_recv, async_recv.
+pub const BINDER_GET_FROZEN_INFO: u64 = 0xc00c_620f;
 pub const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
+/// `struct binder_extended_error`: id, command, param.
+pub const BINDER_GET_EXTENDED_ERROR: u64 = 0xc00c_6211;
 /// `BINDER_CURRENT_PROTOCOL_VERSION` for 64-bit processes.
 pub const PROTOCOL_VERSION: i32 = 8;
+/// `binderfs`'s `features` directory: what libbinder asks for by name. Each
+/// file holds "1".
+pub const FEATURES: [&str; 3] = ["oneway_spam_detection", "extended_error", "freeze_notification"];
 
 /// Commands (`BC_*`), written by user space.
 mod bc {
@@ -56,10 +70,14 @@ mod bc {
     pub const DEAD_BINDER_DONE: u32 = 0x4008_6310;
     pub const TRANSACTION_SG: u32 = 0x4048_6311;
     pub const REPLY_SG: u32 = 0x4048_6312;
+    pub const REQUEST_FREEZE_NOTIFICATION: u32 = 0x400c_6313;
+    pub const CLEAR_FREEZE_NOTIFICATION: u32 = 0x400c_6314;
+    pub const FREEZE_NOTIFICATION_DONE: u32 = 0x4008_6315;
 }
 
 /// Returns (`BR_*`), read by user space.
 pub mod br {
+    pub const OK: u32 = 0x7201;
     pub const TRANSACTION_SEC_CTX: u32 = 0x8048_7202;
     pub const TRANSACTION: u32 = 0x8040_7202;
     pub const REPLY: u32 = 0x8040_7203;
@@ -74,6 +92,11 @@ pub mod br {
     pub const DEAD_BINDER: u32 = 0x8008_720f;
     pub const CLEAR_DEATH_NOTIFICATION_DONE: u32 = 0x8008_7210;
     pub const FAILED_REPLY: u32 = 0x7211;
+    pub const FROZEN_REPLY: u32 = 0x7212;
+    pub const ONEWAY_SPAM_SUSPECT: u32 = 0x7213;
+    pub const TRANSACTION_PENDING_FROZEN: u32 = 0x7214;
+    pub const FROZEN_BINDER: u32 = 0x8010_7215;
+    pub const CLEAR_FREEZE_NOTIFICATION_DONE: u32 = 0x8008_7216;
 }
 
 // Object types in a transaction (`B_PACK_CHARS(c1, c2, c3, 0x85)`).
@@ -86,6 +109,9 @@ const T_FDA: u32 = 0x6664_6185;
 const T_PTR: u32 = 0x7074_2a85;
 
 pub const TF_ONE_WAY: u32 = 1;
+/// A one-way call that replaces an earlier one still waiting for a frozen
+/// process.
+pub const TF_UPDATE_TXN: u32 = 0x40;
 const FLAT_BINDER_FLAG_TXN_SECURITY_CTX: u32 = 0x1000;
 const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 1;
 /// The security context handed to a context manager that asks for one.
@@ -171,6 +197,22 @@ struct Ref {
     strong: u32,
     weak: u32,
     death: Option<u64>,
+    /// Told when the object's process freezes or thaws: in [`Proc::freezes`].
+    freeze: Option<u64>,
+}
+
+/// A `BC_REQUEST_FREEZE_NOTIFICATION`, until its `BR_CLEAR_...DONE`.
+struct Freeze {
+    cookie: u64,
+    frozen: bool,
+    /// Cleared: the next notice is the confirmation of that.
+    cleared: bool,
+    /// Its [`Work::Freeze`] is in the process's queue.
+    queued: bool,
+    /// Delivered, and not acknowledged (`BC_FREEZE_NOTIFICATION_DONE`): news
+    /// waits for that.
+    sent: bool,
+    resend: bool,
 }
 
 enum Frame {
@@ -187,10 +229,14 @@ struct Thread {
     looper: bool,
     /// Blocked in a read, free to take the process's work.
     waiting: bool,
+    /// Why its last call failed: id, BR_ command, -errno.
+    error: Option<(u32, u32, i32)>,
 }
 
 struct Txn {
     from: Option<ThreadId>,
+    /// The sending binder process.
+    sender: u64,
     target_ptr: u64,
     cookie: u64,
     code: u32,
@@ -241,10 +287,18 @@ pub fn key(proc: u64) -> usize {
 
 enum Work {
     Complete,
+    /// In place of `Complete`: the call waits for a frozen process.
+    PendingFrozen,
+    /// ... or this sender fills the receiver's buffer.
+    SpamSuspect,
     Txn(Box<Txn>),
     Reply(Box<Txn>),
     DeadReply,
     FailedReply,
+    /// The process called is frozen.
+    FrozenReply,
+    /// News of [`Proc::freezes`]' entry.
+    Freeze(u64),
     /// BR_INCREFS / ACQUIRE / RELEASE / DECREFS for (ptr, cookie).
     NodeRef(u32, u64, u64),
     DeadBinder(u64),
@@ -261,6 +315,8 @@ struct Alloc {
     /// The object a call is for, held until the buffer is freed (the
     /// caller may drop its handle while the call is being handled).
     target: Option<NodeId>,
+    /// The process whose one-way call this is.
+    async_from: Option<u64>,
 }
 
 #[derive(Default)]
@@ -281,6 +337,17 @@ struct Proc {
     requested: u32,
     /// Registered so far at the driver's request.
     started: u32,
+    /// `BINDER_FREEZE`: two-way calls to it fail and one-way calls wait.
+    frozen: bool,
+    /// Calls it got while frozen.
+    sync_recv: bool,
+    async_recv: bool,
+    freezes: BTreeMap<u64, Freeze>,
+    next_freeze: u64,
+    /// `BINDER_ENABLE_ONEWAY_SPAM_DETECTION`: told when it is a suspect.
+    spam_detection: bool,
+    /// A suspect was found since the buffer last had room again.
+    spam_found: bool,
 }
 
 impl Proc {
@@ -305,8 +372,46 @@ impl Proc {
         if base + size - cur < len {
             return None;
         }
-        self.allocs.insert(cur, Alloc { len, held: Vec::new(), one_way: None, target: None });
+        self.allocs.insert(cur, Alloc { len, held: Vec::new(), one_way: None, target: None, async_from: None });
         Some(cur)
+    }
+
+    /// After a one-way call from process `from` took a buffer: is it filling
+    /// the area? As in Linux: once under 20% of the half meant for one-way
+    /// calls is free, the first sender with over 50 of them, or a quarter of
+    /// the area, is the suspect.
+    fn spam_suspect(&mut self, from: u64) -> bool {
+        let size = self.buf.map_or(0, |b| b.1);
+        let used: u64 = self.allocs.values().filter(|a| a.async_from.is_some()).map(|a| a.len).sum();
+        if (size / 2).saturating_sub(used) >= size / 10 {
+            self.spam_found = false;
+            return false;
+        }
+        if self.spam_found {
+            return false;
+        }
+        let (n, bytes) = self.allocs.values().filter(|a| a.async_from == Some(from)).fold((0, 0), |(n, b), a| (n + 1, b + a.len));
+        self.spam_found = n > 50 || bytes > size / 4;
+        self.spam_found
+    }
+
+    /// Entry `id` of `freezes` has news.
+    fn freeze_news(&mut self, id: u64) {
+        let Some(f) = self.freezes.get_mut(&id) else { return };
+        if f.sent {
+            f.resend = true;
+        } else if !f.queued {
+            f.queued = true;
+            self.todo.push_back(Work::Freeze(id));
+        }
+    }
+
+    /// The handle `id` belonged to is gone.
+    fn drop_freeze(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.freezes.remove(&id);
+            self.todo.retain(|w| !matches!(w, Work::Freeze(i) if *i == id));
+        }
     }
 }
 
@@ -319,6 +424,8 @@ struct State {
     /// changes for its own objects go to that thread, so it takes its
     /// holds before the call returns (and before it can drop the object).
     sending: Option<ThreadId>,
+    /// Transactions so far (their ids, in extended errors).
+    transactions: u32,
 }
 
 /// One binder device (each has its own context manager).
@@ -403,6 +510,87 @@ impl Ctx {
         if let Some(p) = self.st().procs.get_mut(&proc) {
             p.max_threads = n;
         }
+    }
+
+    pub fn set_spam_detection(&self, proc: u64, on: bool) {
+        if let Some(p) = self.st().procs.get_mut(&proc) {
+            p.spam_detection = on;
+        }
+    }
+
+    /// `BINDER_GET_EXTENDED_ERROR`: why `tid`'s last call failed, told once.
+    pub fn take_error(&self, proc: u64, tid: u64) -> (u32, u32, i32) {
+        self.st().procs.get_mut(&proc).and_then(|p| p.thread(tid).error.take()).unwrap_or((0, br::OK, 0))
+    }
+
+    /// `BINDER_FREEZE`, first step: calls to the binder processes of `pid`
+    /// stop. False if it has none here.
+    pub fn freeze(&self, pid: u64) -> bool {
+        let mut s = self.st();
+        let mut any = false;
+        for p in s.procs.values_mut().filter(|p| p.pid == pid) {
+            (p.frozen, p.sync_recv, p.async_recv, any) = (true, false, false, true);
+        }
+        any
+    }
+
+    /// Whether `pid` has calls to finish: some not handled, or not replied
+    /// to, or its own that wait for a reply.
+    pub fn busy(&self, pid: u64) -> bool {
+        let s = self.st();
+        let busy = s.procs.iter().any(|(&id, p)| p.pid == pid && s.busy(id));
+        busy
+    }
+
+    /// `BINDER_FREEZE`'s end: `pid` is frozen, or (again) not.
+    pub fn frozen(&self, pid: u64, frozen: bool) -> bool {
+        let mut s = self.st();
+        let ids: Vec<u64> = s.procs.iter().filter(|(_, p)| p.pid == pid).map(|(&id, _)| id).collect();
+        for &id in &ids {
+            let p = s.procs.get_mut(&id).unwrap();
+            p.frozen = frozen;
+            if !frozen {
+                (p.sync_recv, p.async_recv) = (false, false);
+            }
+            s.tell_frozen(id, frozen);
+        }
+        !ids.is_empty()
+    }
+
+    /// `BINDER_FREEZE` gives up: as before it, with no one told.
+    pub fn freeze_failed(&self, pid: u64) {
+        self.st().procs.values_mut().filter(|p| p.pid == pid).for_each(|p| p.frozen = false);
+    }
+
+    /// `BINDER_GET_FROZEN_INFO`: (sync_recv, async_recv) for `pid`.
+    pub fn frozen_info(&self, pid: u64) -> Option<(u32, u32)> {
+        let s = self.st();
+        let mut info = None;
+        for (&id, p) in s.procs.iter().filter(|(_, p)| p.pid == pid) {
+            let (sync, asy) = info.unwrap_or((0, 0));
+            info = Some((sync | p.sync_recv as u32 | (s.busy(id) as u32) << 1, asy | p.async_recv as u32));
+        }
+        info
+    }
+
+    /// `BINDER_GET_NODE_DEBUG_INFO`: the object of `proc` that follows
+    /// address `after`, as (ptr, cookie, held strongly, held weakly).
+    pub fn next_node(&self, proc: u64, after: u64) -> Option<(u64, u64, bool, bool)> {
+        let s = self.st();
+        let (&ptr, &n) = s.procs.get(&proc)?.nodes.iter().filter(|(&p, _)| p > after).min()?;
+        let n = &s.nodes[n];
+        Some((ptr, n.cookie, n.told_strong, n.told_weak))
+    }
+
+    /// `BINDER_GET_NODE_INFO_FOR_REF`, for the context manager only: how
+    /// many hold the object behind `handle` strongly.
+    pub fn strong_count(&self, proc: u64, handle: u32) -> Result<u32, i64> {
+        let s = self.st();
+        if s.mgr.is_none_or(|m| s.nodes[m].owner != proc) {
+            return Err(EPERM);
+        }
+        let r = s.procs.get(&proc).and_then(|p| p.refs.get(&handle)).filter(|r| r.strong > 0).ok_or(EINVAL)?;
+        Ok(s.nodes[r.node].strong)
     }
 
     /// `tid` enters a read (`blocked` false) or blocks in it for want of
@@ -547,6 +735,41 @@ impl Ctx {
                     p.thread(tid).todo.push_back(Work::ClearDeathDone(cookie));
                 }
             }
+            bc::REQUEST_FREEZE_NOTIFICATION | bc::CLEAR_FREEZE_NOTIFICATION => {
+                let (handle, cookie) = (u32_at(arg, 0), u64_at(arg, 4));
+                let st = &mut *s;
+                let node = st.procs[&proc].refs.get(&handle).ok_or(EINVAL)?.node;
+                let owner = &st.nodes[node];
+                let frozen = if owner.dead { None } else { st.procs.get(&owner.owner).map(|o| o.frozen) };
+                let p = st.procs.get_mut(&proc).unwrap();
+                let r = p.refs.get_mut(&handle).unwrap();
+                if cmd == bc::REQUEST_FREEZE_NOTIFICATION {
+                    if r.freeze.is_some() {
+                        return Err(EINVAL);
+                    }
+                    p.next_freeze += 1;
+                    let id = p.next_freeze;
+                    r.freeze = Some(id);
+                    p.freezes.insert(id, Freeze { cookie, frozen: frozen.unwrap_or(false), cleared: false, queued: false, sent: false, resend: false });
+                    if frozen.is_some() {
+                        p.freeze_news(id); // (the state now)
+                    }
+                } else {
+                    let id = r.freeze.filter(|id| p.freezes[id].cookie == cookie).ok_or(EINVAL)?;
+                    r.freeze = None;
+                    p.freezes.get_mut(&id).unwrap().cleared = true;
+                    p.freeze_news(id);
+                }
+            }
+            bc::FREEZE_NOTIFICATION_DONE => {
+                let cookie = u64_at(arg, 0);
+                let p = s.procs.get_mut(&proc).unwrap();
+                let (&id, f) = p.freezes.iter_mut().find(|(_, f)| f.sent && f.cookie == cookie).ok_or(EINVAL)?;
+                f.sent = false;
+                if std::mem::take(&mut f.resend) {
+                    p.freeze_news(id);
+                }
+            }
             _ => return Err(EINVAL),
         }
         Ok(())
@@ -576,7 +799,7 @@ impl Ctx {
         let size = match queue.front()? {
             Work::Txn(t) if t.secctx.is_some() => 4 + 72,
             Work::Txn(_) | Work::Reply(_) => 4 + 64,
-            Work::NodeRef(..) => 4 + 16,
+            Work::NodeRef(..) | Work::Freeze(_) => 4 + 16,
             Work::DeadBinder(_) | Work::ClearDeathDone(_) => 4 + 8,
             _ => 4,
         };
@@ -585,15 +808,39 @@ impl Ctx {
         }
         let w = queue.pop_front().unwrap();
         if trace_tid(tid) {
-            let what = match &w { Work::Txn(t) => format!("txn code {:#x} flags {:#x}", t.code, t.flags), Work::Reply(_) => "reply".into(), Work::Complete => "complete".into(), Work::DeadReply => "dead".into(), Work::FailedReply => "failed".into(), _ => "other".into() };
+            let what = match &w { Work::Txn(t) => format!("txn code {:#x} flags {:#x}", t.code, t.flags), Work::Reply(_) => "reply".into(), Work::Complete => "complete".into(), Work::DeadReply => "dead".into(), Work::FailedReply => "failed".into(), Work::FrozenReply => "frozen".into(), _ => "other".into() };
             eprintln!("[binder {tid}] read {what} (proc_work {proc_work})");
         }
         let mut head = Vec::with_capacity(size);
         let mut word = |v: u32| head.extend(v.to_le_bytes());
         let item = match w {
-            Work::Complete => {
-                word(br::TRANSACTION_COMPLETE);
+            Work::Complete | Work::PendingFrozen | Work::SpamSuspect => {
+                word(match w {
+                    Work::PendingFrozen => br::TRANSACTION_PENDING_FROZEN,
+                    Work::SpamSuspect if p.spam_detection => br::ONEWAY_SPAM_SUSPECT,
+                    _ => br::TRANSACTION_COMPLETE,
+                });
                 Item { head, mem: None, txn: false }
+            }
+            Work::FrozenReply => {
+                word(br::FROZEN_REPLY);
+                Item { head, mem: None, txn: true }
+            }
+            Work::Freeze(id) => {
+                let f = p.freezes.get_mut(&id).unwrap();
+                f.queued = false;
+                word(if f.cleared { br::CLEAR_FREEZE_NOTIFICATION_DONE } else { br::FROZEN_BINDER });
+                head.extend(f.cookie.to_le_bytes());
+                let news = !f.cleared;
+                if news {
+                    // struct binder_frozen_state_info: cookie, is_frozen, reserved
+                    head.extend((f.frozen as u64).to_le_bytes());
+                    f.sent = true;
+                } else {
+                    p.freezes.remove(&id);
+                }
+                // (Its recipient may make calls: as for a death, below.)
+                Item { head, mem: None, txn: news }
             }
             Work::DeadReply => {
                 word(br::DEAD_REPLY);
@@ -763,7 +1010,7 @@ impl State {
             return Ok(h);
         }
         let h = if Some(n) == mgr { 0 } else { (1..).find(|h| !p.refs.contains_key(h)).unwrap() };
-        p.refs.insert(h, Ref { node: n, strong: 0, weak: 0, death: None });
+        p.refs.insert(h, Ref { node: n, strong: 0, weak: 0, death: None, freeze: None });
         p.by_node.insert(n, h);
         self.nodes[n].weak += 1;
         Ok(h)
@@ -785,8 +1032,9 @@ impl State {
         (r.strong, r.weak) = (s as u32, w as u32);
         let (n, now_strong, gone) = (r.node, r.strong > 0, r.strong == 0 && r.weak == 0);
         if gone {
-            p.refs.remove(&handle);
+            let freeze = p.refs.remove(&handle).and_then(|r| r.freeze);
             p.by_node.remove(&n);
+            p.drop_freeze(freeze);
         }
         let node = &mut self.nodes[n];
         if was_strong && !now_strong {
@@ -809,6 +1057,11 @@ impl State {
                 None => self.nodes[n].one_way_busy = false,
             }
         }
+        self.let_go(proc, a);
+    }
+
+    /// Drop what a buffer of `proc` held.
+    fn let_go(&mut self, proc: u64, a: Alloc) {
         if let Some(n) = a.target {
             self.nodes[n].strong -= 1;
             self.nodes[n].weak -= 1;
@@ -816,6 +1069,40 @@ impl State {
         }
         for (h, strong) in a.held {
             let _ = self.ref_change(proc, h, -(strong as i32), -(!strong as i32));
+        }
+    }
+
+    /// Tell those who asked that binder process `id` is frozen, or not.
+    fn tell_frozen(&mut self, id: u64, frozen: bool) {
+        let nodes = &self.nodes;
+        for q in self.procs.values_mut() {
+            let ids: Vec<u64> = q.refs.values().filter(|r| nodes[r.node].owner == id && !nodes[r.node].dead).filter_map(|r| r.freeze).collect();
+            for f in ids {
+                q.freezes.get_mut(&f).unwrap().frozen = frozen;
+                q.freeze_news(f);
+            }
+        }
+    }
+
+    /// See [`Ctx::busy`].
+    fn busy(&self, id: u64) -> bool {
+        let p = &self.procs[&id];
+        let calls = |q: &Queue| q.iter().any(|w| matches!(w, Work::Txn(_)));
+        calls(&p.todo) || p.threads.values().any(|t| !t.stack.is_empty() || calls(&t.todo)) || self.nodes.iter().any(|n| n.owner == id && !n.one_way.is_empty())
+    }
+
+    /// `me`'s call failed: it reads `w`, and may ask why.
+    fn fail(&mut self, me: ThreadId, w: Work, why: i64) {
+        let cmd = match w {
+            Work::DeadReply => br::DEAD_REPLY,
+            Work::FrozenReply => br::FROZEN_REPLY,
+            _ => br::FAILED_REPLY,
+        };
+        let id = self.transactions;
+        if let Some(p) = self.procs.get_mut(&me.0) {
+            let t = p.thread(me.1);
+            t.error = Some((id, cmd, -why as i32));
+            t.todo.push_back(w);
         }
     }
 
@@ -846,6 +1133,8 @@ impl State {
         let (handle, code, flags) = (u32_at(tr, 0), u32_at(tr, 16), u32_at(tr, 20));
         let (data_size, offsets_size, data_ptr, offsets_ptr) = (u64_at(tr, 32), u64_at(tr, 40), u64_at(tr, 48), u64_at(tr, 56));
         let one_way = !reply && flags & TF_ONE_WAY != 0;
+        self.transactions = self.transactions.wrapping_add(1);
+        self.procs.get_mut(&me.0).unwrap().thread(me.1).error = None;
 
         // Where it goes.
         let (to_proc, to_thread, node) = if reply {
@@ -855,26 +1144,35 @@ impl State {
                     let from = *from;
                     th.stack.pop();
                     if !self.procs.get(&from.0).is_some_and(|p| p.threads.contains_key(&from.1)) {
-                        self.push_thread(me, Work::DeadReply);
+                        self.fail(me, Work::DeadReply, 0);
                         return;
                     }
                     (from.0, Some(from), None)
                 }
                 _ => {
-                    self.push_thread(me, Work::FailedReply);
+                    self.fail(me, Work::FailedReply, EPROTO);
                     return;
                 }
             }
         } else {
             let Some(n) = self.lookup(me.0, handle) else {
-                self.push_thread(me, if handle == 0 { Work::DeadReply } else { Work::FailedReply });
+                self.fail(me, if handle == 0 { Work::DeadReply } else { Work::FailedReply }, EINVAL);
                 return;
             };
             if self.nodes[n].dead || !self.procs.contains_key(&self.nodes[n].owner) {
-                self.push_thread(me, Work::DeadReply);
+                self.fail(me, Work::DeadReply, EINVAL);
                 return;
             }
             let owner = self.nodes[n].owner;
+            let p = self.procs.get_mut(&owner).unwrap();
+            if p.frozen {
+                if !one_way {
+                    p.sync_recv = true;
+                    self.fail(me, Work::FrozenReply, ESRCH);
+                    return;
+                }
+                p.async_recv = true;
+            }
             // A call back into a process that is waiting on us goes to the
             // very thread that waits (so recursion doesn't deadlock).
             let th = if one_way {
@@ -915,11 +1213,30 @@ impl State {
                 self.nodes[n].strong += 1;
                 self.nodes[n].weak += 1;
                 self.tell(n);
+                let mut done = Work::Complete;
                 if one_way {
                     let p = self.procs.get_mut(&to_proc).unwrap();
-                    p.allocs.get_mut(&t.addr).unwrap().one_way = Some(n);
+                    let a = p.allocs.get_mut(&t.addr).unwrap();
+                    a.one_way = Some(n);
+                    a.async_from = Some(me.0);
+                    if p.spam_suspect(me.0) {
+                        done = Work::SpamSuspect;
+                    }
+                    if p.frozen {
+                        done = Work::PendingFrozen;
+                    }
                     if std::mem::replace(&mut self.nodes[n].one_way_busy, true) {
-                        self.nodes[n].one_way.push_back(Box::new(t));
+                        let q = &mut self.nodes[n].one_way;
+                        // An update replaces the last such call still waiting.
+                        let old = if p.frozen && flags & TF_UPDATE_TXN != 0 {
+                            q.iter().position(|o| (o.sender, o.code, o.flags) == (t.sender, t.code, t.flags)).and_then(|i| q.remove(i))
+                        } else {
+                            None
+                        };
+                        q.push_back(Box::new(t));
+                        if let Some(a) = old.and_then(|o| p.allocs.remove(&o.addr)) {
+                            self.let_go(to_proc, a);
+                        }
                     } else {
                         p.todo.push_back(Work::Txn(Box::new(t)));
                     }
@@ -931,19 +1248,19 @@ impl State {
                     }
                     self.procs.get_mut(&me.0).unwrap().thread(me.1).stack.push(Frame::Out);
                 }
-                self.push_thread(me, Work::Complete);
+                self.push_thread(me, done);
             }
-            Err(_) => {
+            Err(e) => {
                 if reply {
                     // The caller still needs an answer.
-                    self.push_thread(to_thread.unwrap(), Work::FailedReply);
+                    self.fail(to_thread.unwrap(), Work::FailedReply, e);
                     if let Some(th) = self.procs.get_mut(&to_thread.unwrap().0).and_then(|p| p.threads.get_mut(&to_thread.unwrap().1)) {
                         if matches!(th.stack.last(), Some(Frame::Out)) {
                             th.stack.pop();
                         }
                     }
                 }
-                self.push_thread(me, Work::FailedReply);
+                self.fail(me, Work::FailedReply, e);
             }
         }
     }
@@ -962,7 +1279,10 @@ impl State {
         reply: bool,
         mem: &dyn Mem,
     ) -> Result<Txn, i64> {
-        if offsets_size % 8 != 0 || data_size > 1 << 22 || offsets_size > 1 << 20 || sg_size > 1 << 22 {
+        if data_size > 1 << 22 || offsets_size > 1 << 20 || sg_size > 1 << 22 {
+            return Err(ENOSPC); // (libbinder aborts on what EINVAL says is its own mistake)
+        }
+        if offsets_size % 8 != 0 {
             return Err(EINVAL);
         }
         let data = mem.read(data_ptr, data_size)?;
@@ -1002,6 +1322,7 @@ impl State {
         let (target_ptr, cookie) = node.map_or((0, 0), |n| (self.nodes[n].ptr, self.nodes[n].cookie));
         Ok(Txn {
             from: None,
+            sender: me.0,
             target_ptr,
             cookie,
             code,
@@ -1313,6 +1634,138 @@ mod tests {
         assert_eq!(cmds(&ctx, sm.proc, 1), [br::TRANSACTION_COMPLETE]);
         ctx.thread_exit(client.proc, 2);
         assert_eq!(cmds(&ctx, sm.proc, 1), [br::DEAD_REPLY]);
+    }
+
+    /// A context manager and a client on one device, both with a looper
+    /// thread 1; pids 10 and 20.
+    fn pair() -> (Hub, Rc<BinderFile>, Rc<BinderFile>) {
+        let hub = Hub::default();
+        let (sm, client) = (open(&hub, "/dev/binder").unwrap(), open(&hub, "/dev/binder").unwrap());
+        sm.ctx.set_buffer(sm.proc, 0x10000, 0x10000).unwrap();
+        sm.ctx.set_buffer(client.proc, 0x20000, 0x10000).unwrap();
+        sm.ctx.set_context_mgr(sm.proc, 0, 0, 0).unwrap();
+        sm.ctx.set_pid(sm.proc, 10, 1000);
+        sm.ctx.set_pid(client.proc, 20, 1000);
+        for p in [sm.proc, client.proc] {
+            sm.ctx.write(p, 1, bc::ENTER_LOOPER, &[], &Flat(vec![])).unwrap();
+        }
+        (hub, sm, client)
+    }
+
+    #[test]
+    fn calls_to_a_frozen_process() {
+        let (_hub, sm, client) = pair();
+        let (ctx, mem) = (sm.ctx.clone(), Flat(vec![0; 64]));
+        let call = |code, flags| ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, code, flags, (0, 4), (0, 0)), &mem).unwrap();
+        assert!(!ctx.freeze(99), "no such process");
+        assert_eq!(ctx.frozen_info(99), None);
+        // A call not replied to yet stands in the way.
+        call(1, 0);
+        assert!(ctx.freeze(10) && ctx.busy(10));
+        assert_eq!(ctx.frozen_info(10), Some((2, 0)));
+        ctx.freeze_failed(10);
+        let i = ctx.read(sm.proc, 1, 1024).unwrap();
+        assert!(ctx.busy(10) && ctx.busy(20), "being handled, and waited for");
+        ctx.write(sm.proc, 1, bc::FREE_BUFFER, &i.mem.unwrap().0.to_le_bytes(), &mem).unwrap();
+        ctx.write(sm.proc, 1, bc::REPLY, &txn(0, 0, 0, (0, 0), (0, 0)), &mem).unwrap();
+        assert!(!ctx.busy(10));
+        cmds(&ctx, sm.proc, 1);
+        cmds(&ctx, client.proc, 2);
+
+        assert!(ctx.freeze(10) && ctx.frozen(10, true));
+        assert_eq!(ctx.frozen_info(10), Some((0, 0)));
+        call(2, 0);
+        assert_eq!(cmds(&ctx, client.proc, 2), [br::FROZEN_REPLY]);
+        assert_eq!(ctx.take_error(client.proc, 2).1, br::FROZEN_REPLY);
+        assert_eq!(ctx.take_error(client.proc, 2), (0, br::OK, 0), "told once");
+        for (code, flags) in [(3, 0), (4, TF_UPDATE_TXN), (5, 0), (4, TF_UPDATE_TXN)] {
+            call(code, TF_ONE_WAY | flags);
+            assert_eq!(cmds(&ctx, client.proc, 2), [br::TRANSACTION_PENDING_FROZEN]);
+        }
+        assert_eq!(ctx.frozen_info(10), Some((1 | 2, 1)));
+        // Thawed: the waiting calls, with only the later update.
+        assert!(ctx.frozen(10, false));
+        let mut codes = Vec::new();
+        while let Some(i) = ctx.read(sm.proc, 1, 1024) {
+            codes.push(u32_at(&i.head, 4 + 16));
+            ctx.write(sm.proc, 1, bc::FREE_BUFFER, &i.mem.unwrap().0.to_le_bytes(), &mem).unwrap();
+        }
+        assert_eq!(codes, [3, 5, 4]);
+        assert!(ctx.st().procs[&sm.proc].allocs.is_empty());
+        assert_eq!(ctx.frozen_info(10), Some((0, 0)));
+    }
+
+    #[test]
+    fn freeze_notifications() {
+        let (_hub, sm, client) = pair();
+        let ctx = sm.ctx.clone();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        let mem = Flat(m);
+        ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, TF_ONE_WAY, (0, 24), (100, 8)), &mem).unwrap();
+        ctx.read(sm.proc, 1, 1024).unwrap(); // (its handle 1)
+        let ask = |cmd, cookie: u64| {
+            let mut d = 1u32.to_le_bytes().to_vec();
+            d.extend(cookie.to_le_bytes());
+            ctx.write(sm.proc, 1, cmd, &d, &mem)
+        };
+        let next = || ctx.read(sm.proc, 1, 1024).map(|i| (u32_at(&i.head, 0), u64_at(&i.head, 4), i.head.get(12).copied()));
+        let done = || ctx.write(sm.proc, 1, bc::FREEZE_NOTIFICATION_DONE, &5u64.to_le_bytes(), &mem);
+        assert!(done().is_err());
+        ask(bc::REQUEST_FREEZE_NOTIFICATION, 5).unwrap();
+        assert!(ask(bc::REQUEST_FREEZE_NOTIFICATION, 5).is_err(), "one per handle");
+        assert_eq!(next(), Some((br::FROZEN_BINDER, 5, Some(0))), "the state now");
+        // Until it is acknowledged, only the latest news waits.
+        ctx.frozen(20, true);
+        ctx.frozen(20, false);
+        ctx.frozen(20, true);
+        assert_eq!(next(), None);
+        done().unwrap();
+        assert_eq!(next(), Some((br::FROZEN_BINDER, 5, Some(1))));
+        assert!(ask(bc::CLEAR_FREEZE_NOTIFICATION, 6).is_err());
+        ask(bc::CLEAR_FREEZE_NOTIFICATION, 5).unwrap();
+        assert_eq!(next(), None);
+        done().unwrap();
+        assert_eq!(next(), Some((br::CLEAR_FREEZE_NOTIFICATION_DONE, 5, None)));
+        // A handle let go of takes its notice along.
+        ask(bc::REQUEST_FREEZE_NOTIFICATION, 7).unwrap();
+        ctx.write(sm.proc, 1, bc::FREE_BUFFER, &0x10000u64.to_le_bytes(), &mem).unwrap();
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn a_sender_that_fills_the_buffer_is_told() {
+        let (_hub, sm, client) = pair();
+        let (ctx, mem) = (sm.ctx.clone(), Flat(vec![0; 0x1000]));
+        ctx.set_spam_detection(client.proc, true);
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, TF_ONE_WAY, (0, 0x1000), (0, 0)), &mem).unwrap();
+            got.extend(cmds(&ctx, client.proc, 2));
+        }
+        // 64 KiB: over 80% of the one-way half is used from the 7th on.
+        let mut want = [br::TRANSACTION_COMPLETE; 8];
+        want[6] = br::ONEWAY_SPAM_SUSPECT;
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn who_holds_an_object() {
+        let (_hub, sm, client) = pair();
+        let ctx = sm.ctx.clone();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        put64(&mut m, 16, 0xc0);
+        let mem = Flat(m);
+        ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, TF_ONE_WAY, (0, 24), (100, 8)), &mem).unwrap();
+        ctx.read(sm.proc, 1, 1024).unwrap();
+        assert_eq!(ctx.strong_count(sm.proc, 1), Ok(1));
+        assert_eq!(ctx.strong_count(sm.proc, 2), Err(EINVAL));
+        assert_eq!(ctx.strong_count(client.proc, 1), Err(EPERM));
+        assert_eq!(ctx.next_node(client.proc, 0), Some((0xb0, 0xc0, true, true)));
+        assert_eq!(ctx.next_node(client.proc, 0xb0), None);
     }
 
     /// Nothing follows a death notice in a read: the process's next call

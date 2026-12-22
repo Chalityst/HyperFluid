@@ -2883,6 +2883,9 @@ impl Process {
                 }
                 if let Ok(target) = self.read_cstr(a[1]) {
                     self.vfs.cgroup_mounted(&target);
+                    if self.read_cstr(a[2]).is_ok_and(|t| t == "binder") {
+                        self.vfs.binderfs_mounted(&target);
+                    }
                     if self.read_cstr(a[2]).is_ok_and(|t| t == "tmpfs") && target.starts_with("/data/") {
                         self.tmpfs_over.entry(self.pid).or_default().push(target.trim_end_matches('/').to_string());
                     }
@@ -3553,7 +3556,37 @@ impl Process {
             BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
             BINDER_VERSION => r(self.write_bytes(arg, &PROTOCOL_VERSION.to_le_bytes())),
             BINDER_SET_MAX_THREADS => r(self.read_u32(arg).map(|n| ctx.set_max_threads(me, n))),
-            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => Flow::Ret(0),
+            BINDER_ENABLE_ONEWAY_SPAM_DETECTION => r(self.read_u32(arg).map(|n| ctx.set_spam_detection(me, n != 0))),
+            BINDER_GET_EXTENDED_ERROR => {
+                let (id, cmd, why) = ctx.take_error(me, tid);
+                let b: Vec<u8> = [id, cmd, why as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+                r(self.write_bytes(arg, &b))
+            }
+            BINDER_FREEZE => self.binder_freeze(arg),
+            BINDER_GET_FROZEN_INFO => r((|| {
+                let pid = self.read_u32(arg)? as u64;
+                let infos: Vec<(u32, u32)> = self.binder_devices().iter().filter_map(|c| c.frozen_info(pid)).collect();
+                let (sync, asy) = infos.into_iter().reduce(|a, b| (a.0 | b.0, a.1 | b.1)).ok_or(EINVAL)?;
+                self.write_bytes(arg + 4, &sync.to_le_bytes())?;
+                self.write_bytes(arg + 8, &asy.to_le_bytes())
+            })()),
+            BINDER_GET_NODE_DEBUG_INFO => r((|| {
+                let after = u64::from_le_bytes(self.read_bytes(arg, 8)?.try_into().unwrap());
+                let (ptr, cookie, strong, weak) = ctx.next_node(me, after).unwrap_or_default();
+                let mut b = ptr.to_le_bytes().to_vec();
+                b.extend(cookie.to_le_bytes());
+                b.extend((strong as u32).to_le_bytes());
+                b.extend((weak as u32).to_le_bytes());
+                self.write_bytes(arg, &b)
+            })()),
+            BINDER_GET_NODE_INFO_FOR_REF => r((|| {
+                let b = self.read_bytes(arg, 24)?;
+                if b[4..].iter().any(|&b| b != 0) {
+                    return Err(EINVAL);
+                }
+                let n = ctx.strong_count(me, u32::from_le_bytes(b[..4].try_into().unwrap()))?;
+                self.write_bytes(arg + 4, &n.to_le_bytes())
+            })()),
             BINDER_SET_CONTEXT_MGR => r(ctx.set_context_mgr(me, 0, 0, 0)),
             BINDER_SET_CONTEXT_MGR_EXT => r((|| {
                 // struct flat_binder_object: type, flags, binder, cookie
@@ -3567,6 +3600,49 @@ impl Process {
             }
             _ => Flow::Ret(-EINVAL),
         }
+    }
+
+    /// Every binder device in use (a process is frozen on all of them).
+    fn binder_devices(&self) -> Vec<std::rc::Rc<crate::binder::Ctx>> {
+        self.vfs.binder.borrow().values().cloned().collect()
+    }
+
+    /// `BINDER_FREEZE` {pid, enable, timeout_ms}: ActivityManager does it
+    /// before it stops a cached app, and to let it go on. A process with
+    /// calls still to finish gets `timeout_ms` for them.
+    fn binder_freeze(&mut self, arg: u64) -> Flow {
+        let (pid, enable, ms) = match self.read_bytes(arg, 12) {
+            Ok(b) => {
+                let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+                (w(0), w(4) != 0, w(8))
+            }
+            Err(e) => return Flow::Ret(-e),
+        };
+        let devs = self.binder_devices();
+        let waited = std::mem::take(&mut self.threads[self.cur].timed_out);
+        let mut any = false;
+        for d in &devs {
+            any |= match (enable, waited) {
+                (false, _) => d.frozen(pid, false),
+                (true, false) => d.freeze(pid),
+                (true, true) => true,
+            };
+        }
+        if !any {
+            return Flow::Ret(-EINVAL);
+        }
+        if enable && devs.iter().any(|d| d.busy(pid)) {
+            if ms > 0 && !waited {
+                let deadline = self.clock.get() + ms * 1_000_000;
+                return self.block(Block::Poll { waits: Vec::new(), deadline: Some(deadline) });
+            }
+            devs.iter().for_each(|d| d.freeze_failed(pid));
+            return Flow::Ret(-EAGAIN);
+        }
+        if enable {
+            devs.iter().for_each(|d| _ = d.frozen(pid, true));
+        }
+        Flow::Ret(0)
     }
 
     /// `BINDER_WRITE_READ`: run the commands in the write buffer, then fill
