@@ -6,4 +6,6 @@
     <dimen name="config_buttonCornerRadius">20dp</dimen>
     <!-- Behind the shade where the GPU doesn't blur. -->
     <color name="shade_panel_fallback">#F4F4F7</color>
+    <!-- The shell draws it. (Without the shell Android falls back to its own.) -->
+    <string name="default_wallpaper_component">com.hyperfluid.shell/com.hyperfluid.shell.SystemWallpaper</string>
 </resources>

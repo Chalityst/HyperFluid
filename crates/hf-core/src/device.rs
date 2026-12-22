@@ -85,6 +85,11 @@ impl Device {
     /// the new brand and the image's version, which no build has.
     pub fn props(&self, fingerprint: Option<&str>) -> String {
         let mut s = format!("ro.sf.lcd_density={}\n", self.dpi);
+        if self.desktop {
+            // After Android 14, apps open in windows only on a device with a
+            // touchpad and a keyboard (a laptop), or when told so here.
+            s += "persist.wm.debug.force_desktop_first_on_default_display_for_testing=true\n";
+        }
         if !self.brand.is_empty() {
             for part in ["", "product.", "odm.", "vendor.", "system_ext.", "system."] {
                 for (k, v) in [("brand", self.brand), ("manufacturer", self.brand), ("model", self.model)] {

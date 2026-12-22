@@ -16,6 +16,10 @@
 //!   properties stay unset: they are for another, unfinished design where
 //!   apps open full screen first.
 //!
+//! Android 17 has that other design, finished, and opens apps in windows
+//! once told that this is a desktop: by the resources in `shell/role/` and a
+//! property (see `Device::props`).
+//!
 //! Without HyperFluid's shell, Android's launcher shows its taskbar by itself
 //! on a screen this wide. With it, a resource overlay ([`ROLE_APK`]) names the
 //! shell as the system's recents app, in place of that launcher.

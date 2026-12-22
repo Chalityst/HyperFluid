@@ -14,7 +14,9 @@ import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.widget.Toast;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** The open windows, in the order they were opened, and what can be done with them. */
 final class WindowList {
@@ -25,13 +27,17 @@ final class WindowList {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable update = this::update;
     /** (Focus and visibility settle after the last news, when the animation ends.) */
-    private final Runnable again = this::update;
+    private final Runnable again = this::settled;
     private final SharedPreferences places;
     private final TaskStackListener listener;
     private final List<Sys.Task> tasks = new ArrayList<>();
+    /** Windows we hid (see {@link Sys#LAYER}). */
+    private final Set<Integer> hidden = new HashSet<>();
     /** What "show desktop" put away, the back one first. */
     private List<Sys.Task> away = new ArrayList<>();
     private boolean homeInFront;
+    /** A window has been on show since home was last in front. */
+    private boolean shown;
     private int cascade;
     private boolean stopped;
 
@@ -40,7 +46,7 @@ final class WindowList {
         theme = Theme.of(c);
         this.changed = changed;
         places = c.getSharedPreferences("windows", 0);
-        listener = Sys.listen(this::soon);
+        listener = Sys.listen(this::soon, id -> main.post(() -> fronted(id)));
         main.post(update);
     }
 
@@ -74,6 +80,7 @@ final class WindowList {
         for (Sys.Task t : now) t.maximized |= t.bounds.equals(all);
         for (int i = now.size() - 1; i >= 0; i--) {
             Sys.Task t = now.get(i);
+            if (t.backdrop) continue;
             if (t.home) homeInFront |= t.visible;
             else if (find(kept, t.id) == null) kept.add(t);
         }
@@ -82,6 +89,26 @@ final class WindowList {
         for (Sys.Task t : tasks) if (t.visible && !t.maximized) remember(t);
         if (!summary().equals(before)) changed.run();
         if (listener == null) main.postDelayed(update, POLL);
+    }
+
+    /** Android 17 leaves its backdrop over home when the last window goes: put home, with its icons, in front. */
+    private void settled() {
+        update();
+        if (stopped) return;
+        for (Sys.Task t : tasks) {
+            if (!t.visible) continue;
+            shown = true;
+            return;
+        }
+        if (!shown) return; // (an app may be on its way)
+        shown = false;
+        for (Sys.Task t : Sys.tasks(context)) if (t.backdrop && t.visible) home();
+    }
+
+    private void home() {
+        shown = false;
+        for (Sys.Task t : Sys.tasks(context)) if (t.home) Sys.front(context, t);
+        soon();
     }
 
     private String summary() {
@@ -114,13 +141,21 @@ final class WindowList {
         else front(t);
     }
 
+    /** Whoever brought it to the front (a notification, another app), it is to be seen. */
+    private void fronted(int id) {
+        if (!hidden.remove(id)) return;
+        Sys.Task t = find(tasks, id);
+        if (t != null) Sys.unhide(t);
+    }
+
     void front(Sys.Task t) {
+        hidden.remove(t.id);
         Sys.front(context, t);
         soon();
     }
 
     void minimize(Sys.Task t) {
-        done(Sys.minimize(List.of(t)));
+        if (done(Sys.minimize(List.of(t))) && Sys.LAYER) hidden.add(t.id);
     }
 
     void close(Sys.Task t) {
@@ -138,6 +173,7 @@ final class WindowList {
     }
 
     private void place(Sys.Task t, Rect r) {
+        hidden.remove(t.id);
         if (!t.fullScreen) {
             done(Sys.place(t, r));
             return;
@@ -159,7 +195,22 @@ final class WindowList {
     void showDesktop() {
         update();
         List<Sys.Task> open = new ArrayList<>();
-        for (Sys.Task t : Sys.tasks(context)) if (!t.home && t.visible) open.add(0, t);
+        for (Sys.Task t : Sys.tasks(context)) if (!t.home && !t.backdrop && t.visible) open.add(0, t);
+        if (Sys.LAYER) {
+            // (Home in front takes the windows' whole layer away; one of them brings it back.)
+            if (!open.isEmpty()) {
+                away = open;
+                home();
+            } else {
+                for (int i = away.size() - 1; i >= 0; i--) {
+                    Sys.Task t = find(tasks, away.get(i).id);
+                    if (t == null || hidden.contains(t.id)) continue;
+                    front(t);
+                    break;
+                }
+            }
+            return;
+        }
         if (!open.isEmpty()) {
             if (done(Sys.minimize(open))) away = open;
             return;

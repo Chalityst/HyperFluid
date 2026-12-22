@@ -4,4 +4,11 @@
     <string name="config_recentsComponentName">com.hyperfluid.shell/com.hyperfluid.shell.HomeActivity</string>
     <!-- Services allowed to see notifications from the start (the taskbar's count). -->
     <string name="config_defaultListenerAccessPackages">com.hyperfluid.shell</string>
+    <!-- Later than Android 14: apps open in windows, with the desktop behind
+         them. (There it takes these besides the display's freeform mode; in
+         Android 14, which lacks them, they are skipped.) -->
+    <bool name="config_isDesktopModeSupported">true</bool>
+    <bool name="config_canInternalDisplayHostDesktops">true</bool>
+    <bool name="config_enterDesktopByDefaultOnFreeformDisplay">true</bool>
+    <bool name="config_showHomeBehindDesktop">true</bool>
 </resources>

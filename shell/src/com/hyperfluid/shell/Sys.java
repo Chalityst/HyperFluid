@@ -16,6 +16,7 @@ import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.graphics.drawable.Icon;
 import android.os.Binder;
+import android.os.Build;
 import android.util.Log;
 import android.view.InsetsFrameProvider;
 import android.view.WindowInsets;
@@ -26,6 +27,7 @@ import android.window.WindowContainerTransaction;
 import android.window.WindowOrganizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntConsumer;
 
 /**
  * What the shell needs beyond the public API. Each call reports whether it
@@ -42,6 +44,8 @@ final class Sys {
         Rect bounds;
         /** (maximized: by us, or by Android, in which case it is fullScreen too.) */
         boolean maximized, fullScreen, visible, focused, home;
+        /** What Android 17 puts between home and the windows, to show the wallpaper. */
+        boolean backdrop;
         private WindowContainerToken token;
     }
 
@@ -66,12 +70,13 @@ final class Sys {
                 t.maximized = t.fullScreen = (int) window.getClass().getMethod("getWindowingMode").invoke(window) == FULLSCREEN;
                 t.visible = TaskInfo.class.getField("isVisible").getBoolean(i);
                 t.home = t.component.getPackageName().equals(c.getPackageName());
+                t.backdrop = t.component.getClassName().endsWith(".DesktopWallpaperActivity");
                 t.token = (WindowContainerToken) TaskInfo.class.getField("token").get(i);
                 all.add(t);
             }
             // (The front window has the focus: a click on home leaves it there.)
             for (Task t : all) {
-                if (!t.visible || t.home) continue;
+                if (!t.visible || t.home || t.backdrop) continue;
                 t.focused = true;
                 break;
             }
@@ -82,11 +87,14 @@ final class Sys {
     }
 
     /** Calls back (on a Binder thread) when windows open, close or change order; null if that is unavailable. */
-    static TaskStackListener listen(Runnable changed) {
+    static TaskStackListener listen(Runnable changed, IntConsumer fronted) {
         TaskStackListener l = new TaskStackListener() {
             @Override public void onTaskStackChanged() { changed.run(); }
             @Override public void onTaskFocusChanged(int task, boolean focused) { changed.run(); }
-            @Override public void onTaskMovedToFront(ActivityManager.RunningTaskInfo t) { changed.run(); }
+            @Override public void onTaskMovedToFront(ActivityManager.RunningTaskInfo t) {
+                fronted.accept(t.taskId);
+                changed.run();
+            }
             @Override public void onTaskMovedToBack(ActivityManager.RunningTaskInfo t) { changed.run(); }
             @Override public void onTaskRemoved(int task) { changed.run(); }
         };
@@ -103,7 +111,14 @@ final class Sys {
         if (l != null) ActivityTaskManager.getInstance().unregisterTaskStackListener(l);
     }
 
+    /**
+     * Whether windows live in a layer of their own (after Android 14). To its
+     * back is then not behind home, so a window that is minimised is hidden.
+     */
+    static final boolean LAYER = Build.VERSION.SDK_INT > 34;
+
     static boolean front(Context c, Task t) {
+        if (LAYER && !t.home && manages(c)) unhide(t);
         try {
             c.getSystemService(ActivityManager.class).moveTaskToFront(t.id, 0);
             return true;
@@ -116,8 +131,15 @@ final class Sys {
     /** Behind home. */
     static boolean minimize(List<Task> tasks) {
         return apply(w -> {
-            for (Task t : tasks) w.reorder(t.token, false);
+            for (Task t : tasks) {
+                w.reorder(t.token, false);
+                if (LAYER) w.setHidden(t.token, true);
+            }
         });
+    }
+
+    static boolean unhide(Task t) {
+        return apply(w -> w.setHidden(t.token, false));
     }
 
     /** To the front, the last of them foremost. */
@@ -129,7 +151,7 @@ final class Sys {
 
     /** To these bounds, and to the front. */
     static boolean place(Task t, Rect r) {
-        return apply(w -> w.setBounds(t.token, r).reorder(t.token, true));
+        return apply(w -> (LAYER ? w.setHidden(t.token, false) : w).setBounds(t.token, r).reorder(t.token, true));
     }
 
     /** Turns a full-screen task into a window; only right while it is out of sight, for want of a transition. */
