@@ -535,6 +535,42 @@ pub fn self_test() -> Result<String, String> {
     report += &format!("get 16 XMM {get_xmm:.2} us; switch vector registers in the guest {via:.2} us, by setting them {direct:.2} us\n");
     report += &format!("set CR3 {cr3:.2} us, CR3 then run {run_cr3:.2} us; set 16 XMM {set_xmm:.2} us\n");
     report += &format!("run alone {run:.2} us; set 1/4/18 registers {set1:.2}/{set4:.2}/{set18:.2} us; get 1/18 {get1:.2}/{get18:.2} us\n");
+    // 5: after a page fault, may the faulting page's entry change without
+    // a TLB flush? (Linux relies on the fault dropping the stale entry.)
+    // At 0x400300: mov eax, [0x700000]; syscall. At 0x400310: mov dword
+    // [0x700000], 7; syscall.
+    let rd = [0x8b, 0x04, 0x25, 0x00, 0x00, 0x70, 0x00, 0x0f, 0x05];
+    let wr = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x70, 0x00, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x05];
+    m[code as usize + 0x300..code as usize + 0x300 + rd.len()].copy_from_slice(&rd);
+    m[code as usize + 0x310..code as usize + 0x310 + wr.len()].copy_from_slice(&wr);
+    let (a, b) = (0x16000u64, 0x17000u64);
+    let mut stale = 0;
+    for i in 0..2000u32 {
+        m[a as usize..a as usize + 4].copy_from_slice(&i.to_le_bytes());
+        m[b as usize..b as usize + 4].fill(0);
+        pt.map(m, 0x700000, a, PTE_U | PTE_NX)?;
+        vm.set(&[(reg::CR3, Value::u64(0)), (reg::RIP, Value::u64(0x400300))])?;
+        match vm.run()? {
+            Exit::Exception { vector: UD, .. } => {}
+            e => return Err(format!("read: {e:?}")),
+        }
+        if vm.get(&[reg::RAX])?[0].0[0] != i as u64 {
+            return Err("read the wrong frame".into());
+        }
+        vm.set(&[(reg::RIP, Value::u64(0x400310))])?;
+        match vm.run()? {
+            Exit::Exception { vector: PF, param: 0x700000, .. } => {}
+            e => return Err(format!("write: expected a page fault, got {e:?}")),
+        }
+        // Another frame, writable: no flush.
+        pt.map(m, 0x700000, b, PTE_U | PTE_W | PTE_NX)?;
+        match vm.run()? {
+            Exit::Exception { vector: UD, .. } if m[b as usize] == 7 => {}
+            Exit::Exception { vector: PF, .. } => stale += 1,
+            e => return Err(format!("after the fault: {e:?}, frame b holds {}", m[b as usize])),
+        }
+    }
+    report += &format!("entry changed after a fault, no flush: {stale} of 2000 still stale\n");
     report += &format!("total {:.1} ms\n", t.elapsed().as_secs_f64() * 1e3);
     Ok(report)
 }

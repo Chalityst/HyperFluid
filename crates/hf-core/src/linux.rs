@@ -147,6 +147,11 @@ mod nr {
     pub const NANOSLEEP: u64 = 101;
     pub const GETITIMER: u64 = 102;
     pub const SETITIMER: u64 = 103;
+    pub const TIMER_CREATE: u64 = 107;
+    pub const TIMER_GETTIME: u64 = 108;
+    pub const TIMER_GETOVERRUN: u64 = 109;
+    pub const TIMER_SETTIME: u64 = 110;
+    pub const TIMER_DELETE: u64 = 111;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
@@ -516,6 +521,29 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// POSIX timers (`timer_create`) of each process, by pid; a timer's id
+    /// is its index.
+    ptimers: std::collections::HashMap<u64, Vec<Option<PTimer>>>,
+    /// Pending signals a timer sent: (pid, thread it is for or 0, signal)
+    /// -> (timer id, value, overrun), for the siginfo `rt_sigtimedwait`
+    /// returns.
+    timer_sigs: std::collections::HashMap<(u64, u64, usize), (i32, u64, i32)>,
+}
+
+/// A POSIX timer.
+#[derive(Clone, Copy, Debug)]
+struct PTimer {
+    /// Virtual time it next fires, and its period (0: once).
+    next: Option<u64>,
+    interval: u64,
+    /// CLOCK_REALTIME(_ALARM): absolute times are wall-clock times.
+    realtime: bool,
+    /// The signal (0: SIGEV_NONE), the thread it goes to (SIGEV_THREAD_ID)
+    /// and sigev_value.
+    sig: usize,
+    tid: Option<u64>,
+    value: u64,
+    overrun: i32,
 }
 
 /// The signal return trampoline (`mov x8, #139; svc #0`: rt_sigreturn),
@@ -719,6 +747,8 @@ impl Process {
             passcred: Default::default(),
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
+            ptimers: Default::default(),
+            timer_sigs: Default::default(),
             exe: String::new(),
             last_exit: 0,
             sigact: [SigAct::default(); 65],
@@ -1331,7 +1361,7 @@ impl Process {
     fn next_deadline(&mut self) -> Option<u64> {
         let mut w = std::mem::take(&mut self.waits);
         let d = w.first_due(|e| self.waiting(e).is_some());
-        let d = [d, w.alarm].into_iter().flatten().min();
+        let d = [d, w.alarm, self.timers_due()].into_iter().flatten().min();
         self.waits = w;
         if self.sched_check {
             let now = self.clock.get();
@@ -1353,6 +1383,7 @@ impl Process {
                 best = Some(best.map_or(d, |b| b.min(d)));
             }
         };
+        see(self.timers_due());
         for (threads, alarm) in all {
             see(alarm.map(|a| a.0));
             for th in threads {
@@ -1372,8 +1403,157 @@ impl Process {
         best
     }
 
+    /// When the next POSIX timer fires.
+    fn timers_due(&self) -> Option<u64> {
+        self.ptimers.values().flatten().flatten().filter_map(|t| t.next).min()
+    }
+
+    /// Send the signals of POSIX timers that are due.
+    fn fire_timers(&mut self) {
+        let now = self.clock.get();
+        if self.timers_due().is_none_or(|d| now < d) {
+            return;
+        }
+        let mut due = Vec::new();
+        for (&pid, list) in self.ptimers.iter_mut() {
+            for (id, t) in list.iter_mut().enumerate() {
+                let Some(t) = t else { continue };
+                let Some(d) = t.next.filter(|&d| d <= now) else { continue };
+                let missed = if t.interval > 0 { (now - d) / t.interval } else { 0 };
+                t.next = (t.interval > 0).then(|| d + t.interval * (1 + missed));
+                t.overrun = missed.min(i32::MAX as u64) as i32;
+                if t.sig != 0 {
+                    due.push((pid, t.tid, t.sig, id as i32, t.value, t.overrun));
+                }
+            }
+        }
+        for (pid, tid, sig, id, value, overrun) in due {
+            // (Nothing is sent for a thread that is gone.)
+            let Some(&mut before) = self.pending_of(pid, tid) else { continue };
+            if let f @ (Flow::Exit(_) | Flow::Signal(_)) = self.signal(pid, tid, sig) {
+                self.halt = Some(f);
+            }
+            // One that was pending already keeps its sender.
+            if before & bit(sig) == 0 && self.pending_of(pid, tid).is_some_and(|p| *p & bit(sig) != 0) {
+                self.timer_sigs.insert((pid, tid.unwrap_or(0), sig), (id, value, overrun));
+            }
+        }
+    }
+
+    /// The pending signals of thread `tid` of process `pid`, or of the
+    /// process as a whole.
+    fn pending_of(&mut self, pid: u64, tid: Option<u64>) -> Option<&mut u64> {
+        let (threads, sigpend) = if pid == self.pid {
+            (&mut self.threads, &mut self.sigpend)
+        } else {
+            let p = self.procs.iter_mut().find(|p| p.pid == pid && p.ended.is_none())?;
+            (&mut p.threads, &mut p.sigpend)
+        };
+        match tid {
+            Some(t) => threads.iter_mut().find(|th| th.tid == t && !matches!(th.state, TState::Dead)).map(|th| &mut th.pending),
+            None => Some(sigpend),
+        }
+    }
+
+    /// Forget the timers of process `pid` (it ended or runs a new program).
+    fn drop_timers(&mut self, pid: u64) {
+        self.ptimers.remove(&pid);
+        self.timer_sigs.retain(|k, _| k.0 != pid);
+    }
+
+    /// timer_create / timer_settime / timer_gettime / timer_getoverrun /
+    /// timer_delete.
+    fn posix_timer(&mut self, n: u64, a: [u64; 6]) -> Result<i64, i64> {
+        let pid = self.pid;
+        let get = |s: &mut Self, id: u64| -> Result<PTimer, i64> {
+            s.ptimers.get(&pid).and_then(|l| l.get(id as usize)).copied().flatten().ok_or(EINVAL)
+        };
+        match n {
+            nr::TIMER_CREATE => {
+                let realtime = match a[0] {
+                    0 | 8 => true,      // REALTIME(_ALARM)
+                    1 | 7 | 9 => false, // MONOTONIC, BOOTTIME(_ALARM)
+                    _ => return Err(EINVAL),
+                };
+                let list = self.ptimers.entry(pid).or_default();
+                let id = list.iter().position(Option::is_none).unwrap_or(list.len());
+                // struct sigevent: value, signo, notify, then _tid.
+                let (value, sig, notify, tid) = if a[1] == 0 {
+                    (id as u64, SIGALRM, 0, 0)
+                } else {
+                    let b = self.read_bytes(a[1], 20)?;
+                    let i = |k: usize| i32::from_le_bytes(b[k..k + 4].try_into().unwrap());
+                    (u64::from_le_bytes(b[0..8].try_into().unwrap()), i(8) as usize, i(12), i(16))
+                };
+                let (sig, tid) = match notify {
+                    0 if (1..=64).contains(&sig) => (sig, None), // SIGEV_SIGNAL
+                    1 => (0, None),                              // SIGEV_NONE
+                    4 if (1..=64).contains(&sig) => {
+                        // SIGEV_THREAD_ID: a thread of this process.
+                        let t = tid as u64;
+                        if !self.threads.iter().any(|th| th.tid == t && !matches!(th.state, TState::Dead)) {
+                            return Err(EINVAL);
+                        }
+                        (sig, Some(t))
+                    }
+                    _ => return Err(EINVAL),
+                };
+                self.write_bytes(a[2], &(id as i32).to_le_bytes())?;
+                let t = PTimer { next: None, interval: 0, realtime, sig, tid, value, overrun: 0 };
+                let list = self.ptimers.entry(pid).or_default();
+                if id == list.len() {
+                    list.push(Some(t));
+                } else {
+                    list[id] = Some(t);
+                }
+                Ok(0)
+            }
+            nr::TIMER_SETTIME | nr::TIMER_GETTIME => {
+                let mut t = get(self, a[0])?;
+                let now = self.clock.get();
+                let (old_ptr, prev) = (if n == nr::TIMER_GETTIME { a[1] } else { a[3] }, (t.interval, t.next.map_or(0, |d| d.saturating_sub(now).max(1))));
+                if n == nr::TIMER_SETTIME {
+                    let interval = self.read_timespec(a[2])?.ok_or(EFAULT)?;
+                    let value = self.read_timespec(a[2] + 16)?.ok_or(EFAULT)?;
+                    t.interval = interval;
+                    t.next = if value == 0 {
+                        None
+                    } else if a[1] & 1 != 0 {
+                        // TIMER_ABSTIME: on the timer's own clock.
+                        let at = if t.realtime { value.saturating_sub(self.clock_ns(0) - now) } else { value };
+                        Some(at.max(now))
+                    } else {
+                        Some(now.saturating_add(value))
+                    };
+                    t.overrun = 0;
+                    self.ptimers.get_mut(&pid).unwrap()[a[0] as usize] = Some(t);
+                }
+                if old_ptr != 0 {
+                    self.write_timespec(old_ptr, prev.0)?;
+                    self.write_timespec(old_ptr + 16, prev.1)?;
+                }
+                Ok(0)
+            }
+            nr::TIMER_GETOVERRUN => Ok(get(self, a[0])?.overrun as i64),
+            _ => {
+                let t = get(self, a[0])?;
+                self.ptimers.get_mut(&pid).unwrap()[a[0] as usize] = None;
+                // A signal of its that nobody took yet goes with it.
+                let k = (pid, t.tid.unwrap_or(0), t.sig);
+                if self.timer_sigs.get(&k).is_some_and(|s| s.0 as u64 == a[0]) {
+                    self.timer_sigs.remove(&k);
+                    if let Some(p) = self.pending_of(pid, t.tid) {
+                        *p &= !bit(t.sig);
+                    }
+                }
+                Ok(0)
+            }
+        }
+    }
+
     /// Send SIGALRM to every process whose `setitimer` alarm is due.
     fn fire_alarms(&mut self) {
+        self.fire_timers();
         let now = self.clock.get();
         if self.waits.alarm.is_none_or(|d| now < d) {
             return;
@@ -1484,6 +1664,7 @@ impl Process {
     /// End the running process. The first process ending ends the run;
     /// any other becomes a zombie until its parent reaps it with `wait4`.
     fn exit_process(&mut self, how: Term) -> Flow {
+        self.drop_timers(self.pid);
         if self.pid == PID {
             return match how {
                 Term::Code(c) => Flow::Exit(c),
@@ -1728,7 +1909,9 @@ impl Process {
         }
         let sig = pend.trailing_zeros() as usize + 1;
         let b = bit(sig);
-        if th.pending & b != 0 {
+        let to_thread = th.pending & b != 0;
+        self.timer_sigs.remove(&(self.pid, if to_thread { th.tid } else { 0 }, sig));
+        if to_thread {
             self.threads[self.cur].pending &= !b;
         } else {
             self.sigpend &= !b;
@@ -2181,7 +2364,7 @@ impl Process {
                 })(),
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
-                n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(n, a[2]),
+                n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
                 _ => self.vfs.fd(fd).and(Err(ENOTTY)),
             }),
             nr::MEMFD_CREATE => r(self.read_cstr(a[0]).and_then(|name| self.vfs.memfd(&name, a[1]))),
@@ -2385,14 +2568,26 @@ impl Process {
                 let pend = (th.pending | self.sigpend) & set;
                 if pend != 0 {
                     let sig = pend.trailing_zeros() as usize + 1;
-                    if self.threads[self.cur].pending & bit(sig) != 0 {
+                    let to_thread = self.threads[self.cur].pending & bit(sig) != 0;
+                    if to_thread {
                         self.threads[self.cur].pending &= !bit(sig);
                     } else {
                         self.sigpend &= !bit(sig);
                     }
+                    let timer = self.timer_sigs.remove(&(self.pid, if to_thread { self.threads[self.cur].tid } else { 0 }, sig));
                     if a[1] != 0 {
                         let mut info = [0u8; 128];
                         info[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                        // si_code: SI_TIMER (with si_timerid, si_overrun,
+                        // si_value), SI_TKILL for a thread's, else SI_USER.
+                        if let Some((id, value, overrun)) = timer {
+                            info[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+                            info[12..16].copy_from_slice(&id.to_le_bytes());
+                            info[16..20].copy_from_slice(&overrun.to_le_bytes());
+                            info[24..32].copy_from_slice(&value.to_le_bytes());
+                        } else if to_thread {
+                            info[8..12].copy_from_slice(&(-6i32).to_le_bytes());
+                        }
                         if let Err(e) = self.write_bytes(a[1], &info) {
                             return Flow::Ret(-e);
                         }
@@ -2491,6 +2686,7 @@ impl Process {
                 Ok(0)
             })()),
             nr::CLOCK_GETRES => r(if a[1] != 0 { self.write_timespec(a[1], 1).map(|_| 0) } else { Ok(0) }),
+            nr::TIMER_CREATE | nr::TIMER_SETTIME | nr::TIMER_GETTIME | nr::TIMER_GETOVERRUN | nr::TIMER_DELETE => r(self.posix_timer(n, a)),
             nr::GETITIMER | nr::SETITIMER => r((|| {
                 // Only ITIMER_REAL (SIGALRM). struct itimerval: interval, value (timevals).
                 let (which, new, old) = if n == nr::GETITIMER { (a[0], 0, a[1]) } else { (a[0], a[1], a[2]) };
@@ -3736,16 +3932,16 @@ impl Process {
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
     /// Fences: `/dev/goldfish_sync` ('@') and sync files ('>'). Every
     /// fence is signaled (the host's GL work is done when its call returns).
-    fn sync_ioctl(&mut self, cmd: u64, arg: u64) -> Result<i64, i64> {
+    fn sync_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
         match (cmd >> 8 & 0xff, cmd & 0xff) {
             // GOLDFISH_SYNC_IOC_QUEUE_WORK {glsync, syncthread, fence_fd_out}
             (0x40, 0) => {
-                let f = self.vfs.fence()?;
+                let f = self.vfs.fence(self.clock_ns(1).max(1))?;
                 self.write_bytes(arg + 16, &(f as i32).to_le_bytes())?;
             }
             // SYNC_IOC_MERGE {name[32], fd2, fence_out, flags, pad}
             (0x3e, 3) => {
-                let f = self.vfs.fence()?;
+                let f = self.vfs.fence(self.clock_ns(1).max(1))?;
                 self.write_bytes(arg + 36, &(f as i32).to_le_bytes())?;
             }
             // SYNC_IOC_FILE_INFO {name[32], status, flags, num_fences, pad, sync_fence_info}
@@ -3763,6 +3959,10 @@ impl Process {
                     info[..8].copy_from_slice(b"timeline");
                     info[32..40].copy_from_slice(b"goldfish");
                     info[64..68].copy_from_slice(&1i32.to_le_bytes());
+                    // timestamp_ns: when it signaled, on guest CLOCK_MONOTONIC
+                    // (SurfaceFlinger takes it as the present time).
+                    let ts = self.vfs.fence_time(fd).unwrap_or_else(|| self.clock_ns(1));
+                    info[72..80].copy_from_slice(&ts.to_le_bytes());
                     self.write_bytes(list, &info)?;
                 }
             }
@@ -4736,6 +4936,7 @@ impl Process {
         self.mmap_floor = new.mmap_floor;
         self.mmap_holes = new.mmap_holes;
         self.exe = gpath;
+        self.drop_timers(self.pid);
         self.vfs.close_on_exec();
         for act in &mut self.sigact {
             if act.caught() {
@@ -4787,6 +4988,11 @@ fn name(n: u64) -> String {
         NANOSLEEP => "nanosleep",
         GETITIMER => "getitimer",
         SETITIMER => "setitimer",
+        TIMER_CREATE => "timer_create",
+        TIMER_SETTIME => "timer_settime",
+        TIMER_GETTIME => "timer_gettime",
+        TIMER_GETOVERRUN => "timer_getoverrun",
+        TIMER_DELETE => "timer_delete",
         CLOCK_GETRES => "clock_getres",
         GETTIMEOFDAY => "gettimeofday",
         CLOCK_GETTIME => "clock_gettime",

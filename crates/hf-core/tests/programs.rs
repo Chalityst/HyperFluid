@@ -359,3 +359,120 @@ fn blocked_default_terminate_signal_waits_for_sigtimedwait() {
     p.extend(exit_seq());
     assert_eq!(exit_code(&p), 64);
 }
+
+/// A repeating POSIX timer on CLOCK_BOOTTIME_ALARM sends its signal to one
+/// thread, as bionic's SIGEV_THREAD timers need: `rt_sigtimedwait` reports
+/// SI_TIMER with the timer's value, and SI_TKILL for a `tgkill`.
+#[test]
+fn posix_timers_signal_a_thread() {
+    const BUF: u64 = BASE + 0x8000; // mask, sigevent, timer id, itimerspec, siginfos
+    let mut p = mov_imm(21, BUF);
+    let put = |p: &mut Vec<u32>, at: u32, v: u64| {
+        p.extend(mov_imm(9, v));
+        p.push(str(9, 21, at));
+    };
+    let call = |p: &mut Vec<u32>, nr: u32| p.extend([movz(8, nr, 0), svc(0)]);
+    put(&mut p, 0, 1 << 31); // signal 32
+    p.extend([movz(0, 0, 0), mov(1, 21), movz(2, 0, 0), movz(3, 8, 0)]);
+    call(&mut p, 135); // rt_sigprocmask(SIG_BLOCK)
+    // sigevent {value 0x1234, signo 32, SIGEV_THREAD_ID, tid}
+    put(&mut p, 16, 0x1234);
+    put(&mut p, 24, 4 << 32 | 32);
+    call(&mut p, 178); // gettid
+    p.push(mov(20, 0));
+    // No such thread: EINVAL (22 is added back below).
+    p.extend([movz(9, 9999, 0), str(9, 21, 32), movz(0, 1, 0), add_imm(true, 1, 21, 16), add_imm(true, 2, 21, 96)]);
+    call(&mut p, 107);
+    p.push(mov(23, 0));
+    p.push(str(20, 21, 32));
+    p.extend([movz(0, 7, 0), add_imm(true, 1, 21, 16), add_imm(true, 2, 21, 96)]);
+    call(&mut p, 107); // timer_create
+    p.push(mov(22, 0)); // x22 collects results that must be 0
+    p.extend([add(true, 22, 22, 23), add_imm(true, 22, 22, 22)]);
+    for (at, v) in [(104, 0), (112, 1_000_000), (120, 0), (128, 1_000_000)] {
+        put(&mut p, at, v);
+    }
+    p.extend([movz(0, 0, 0), movz(1, 0, 0), add_imm(true, 2, 21, 104), movz(3, 0, 0)]);
+    call(&mut p, 110); // timer_settime(0, 0, {1 ms, 1 ms}, NULL)
+    p.push(add(true, 22, 22, 0));
+    let wait = |p: &mut Vec<u32>, info: u32| {
+        p.extend([mov(0, 21), add_imm(true, 1, 21, info), movz(2, 0, 0), movz(3, 8, 0)]);
+        call(p, 137); // rt_sigtimedwait
+        p.extend([sub_imm(true, 0, 0, 32), add(true, 22, 22, 0)]);
+    };
+    wait(&mut p, 256);
+    wait(&mut p, 384); // it repeats
+    p.push(movz(0, 0, 0));
+    call(&mut p, 111); // timer_delete
+    p.push(add(true, 22, 22, 0));
+    p.extend([mov(0, 20), mov(1, 20), movz(2, 32, 0)]);
+    call(&mut p, 131); // tgkill(self): the main thread's tid is the pid
+    wait(&mut p, 512);
+    p.push(movz(0, 0, 0));
+    call(&mut p, 111); // deleted already: EINVAL
+    p.push(add(true, 0, 22, 0));
+    p.extend(exit_seq());
+    let (r, _, m) = run(&p);
+    assert!(matches!(r, Outcome::Exited(c) if c as u8 == (-22i32) as u8), "{r:?}");
+    let word = |at: u64| m.mem.read(BUF + at, 2).unwrap() as u32 as i32;
+    for info in [256, 384] {
+        assert_eq!((word(info), word(info + 8), word(info + 12), word(info + 24)), (32, -2, 0, 0x1234));
+    }
+    assert_eq!((word(512), word(512 + 8)), (32, -6));
+}
+
+/// Two timers with the same signal, one for a thread and one for the
+/// process, keep their own siginfo (each of bionic's timer threads waits
+/// for the same signal), and a deleted timer's pending signal goes too.
+#[test]
+fn posix_timers_sharing_a_signal_stay_apart() {
+    const BUF: u64 = BASE + 0x8000;
+    let mut p = mov_imm(21, BUF);
+    let put = |p: &mut Vec<u32>, at: u32, v: u64| {
+        p.extend(mov_imm(9, v));
+        p.push(str(9, 21, at));
+    };
+    let call = |p: &mut Vec<u32>, nr: u32| p.extend([movz(8, nr, 0), svc(0)]);
+    put(&mut p, 0, 1 << 31);
+    p.extend([movz(0, 0, 0), mov(1, 21), movz(2, 0, 0), movz(3, 8, 0)]);
+    call(&mut p, 135);
+    call(&mut p, 178);
+    p.push(str(0, 21, 32));
+    put(&mut p, 104, 0);
+    put(&mut p, 112, 0);
+    put(&mut p, 120, 0);
+    put(&mut p, 128, 1_000_000); // once, after 1 ms
+    // Timer 0 is for this thread, timer 1 for the process.
+    for (id, value, notify) in [(0u32, 0x1111u64, 4u64), (1, 0x2222, 0)] {
+        put(&mut p, 16, value);
+        put(&mut p, 24, notify << 32 | 32);
+        p.extend([movz(0, 1, 0), add_imm(true, 1, 21, 16), add_imm(true, 2, 21, 96)]);
+        call(&mut p, 107);
+        p.extend([movz(0, id, 0), movz(1, 0, 0), add_imm(true, 2, 21, 104), movz(3, 0, 0)]);
+        call(&mut p, 110);
+    }
+    // nanosleep(5 ms): both fire meanwhile.
+    put(&mut p, 128, 5_000_000);
+    let sleep = [add_imm(true, 0, 21, 120), movz(1, 0, 0), movz(8, 101, 0), svc(0)];
+    p.extend(sleep);
+    let wait = |p: &mut Vec<u32>, info: u32| {
+        p.extend([mov(0, 21), add_imm(true, 1, 21, info), add_imm(true, 2, 21, 104), movz(3, 8, 0)]);
+        call(p, 137); // (a zero timeout: take what is pending)
+    };
+    wait(&mut p, 256);
+    wait(&mut p, 384);
+    // Timer 0 again; deleted once it has fired: nothing is left pending.
+    p.extend([movz(0, 0, 0), movz(1, 0, 0), add_imm(true, 2, 21, 104), movz(3, 0, 0)]);
+    call(&mut p, 110);
+    p.extend(sleep);
+    p.extend(sleep);
+    p.push(movz(0, 0, 0));
+    call(&mut p, 111);
+    wait(&mut p, 512);
+    p.extend(exit_seq());
+    let (r, _, m) = run(&p);
+    assert!(matches!(r, Outcome::Exited(c) if c as u8 == (-11i32) as u8), "EAGAIN at the end: {r:?}");
+    let word = |at: u64| m.mem.read(BUF + at, 2).unwrap() as u32 as i32;
+    let got: Vec<_> = [256, 384].iter().map(|&i| (word(i), word(i + 8), word(i + 12), word(i + 24))).collect();
+    assert_eq!(got, [(32, -2, 0, 0x1111), (32, -2, 1, 0x2222)]);
+}

@@ -160,8 +160,9 @@ pub enum Node {
     /// The goldfish address space device (see [`crate::gpu::AddrSpace`]).
     AddrSpace(crate::gpu::AddrSpaceRef),
     /// `/dev/goldfish_sync`, or a fence (sync file) it made. The host runs
-    /// GL synchronously, so every fence is already signaled.
-    Sync,
+    /// GL synchronously, so every fence is already signaled; this is the
+    /// guest CLOCK_MONOTONIC time (ns) it signaled at (0 for the device).
+    Sync(u64),
     File(File),
     /// A file on a read-only partition, from the system pack (see
     /// [`crate::pack`]), with its file position.
@@ -948,7 +949,7 @@ impl Vfs {
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
         if gpath == "/dev/goldfish_sync" {
-            return self.install(Fd { node: Node::Sync, path: gpath, flags, cloexec }, 0);
+            return self.install(Fd { node: Node::Sync(0), path: gpath, flags, cloexec }, 0);
         }
         if gpath == "/dev/goldfish_address_space" {
             let node = Node::AddrSpace(Default::default());
@@ -1066,7 +1067,7 @@ impl Vfs {
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::AddrSpace(s) => Node::AddrSpace(s.clone()),
-            Node::Sync => Node::Sync,
+            Node::Sync(t) => Node::Sync(*t),
             Node::Epoll(e) => Node::Epoll(e.clone()),
             Node::Shm(s, pos) => Node::Shm(s.clone(), pos.clone()),
             Node::Image(s, pos) => Node::Image(s.clone(), pos.clone()),
@@ -1164,7 +1165,7 @@ impl Vfs {
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
-            Node::AddrSpace(_) | Node::Sync => Ready::Always,
+            Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
             Node::Epoll(e) => Ready::Epoll(e.clone()),
@@ -1274,7 +1275,7 @@ impl Vfs {
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
-            Node::AddrSpace(_) | Node::Sync => Err(EINVAL),
+            Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) | Node::Image(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
                 pos.set(pos.get() + n as u64);
@@ -1364,7 +1365,7 @@ impl Vfs {
                 Ok(WriteTo::Done(data.len() as i64))
             }
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
-            Node::AddrSpace(_) | Node::Sync => Err(EINVAL),
+            Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
                 Self::shm_write(s, at, data)?;
@@ -2125,12 +2126,20 @@ impl Vfs {
 
     /// Is `fd` the goldfish sync device or a fence?
     pub fn is_sync(&self, fd: i64) -> bool {
-        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Sync))
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Sync(_)))
     }
 
-    /// A new (signaled) fence.
-    pub fn fence(&mut self) -> Result<i64, i64> {
-        self.install_node(Node::Sync, "sync_file", O_CLOEXEC)
+    /// When the fence `fd` signaled (guest monotonic ns), if it is one.
+    pub fn fence_time(&self, fd: i64) -> Option<u64> {
+        self.fd(fd).ok().and_then(|f| match f.node {
+            Node::Sync(t) if t != 0 => Some(t),
+            _ => None,
+        })
+    }
+
+    /// A new fence, signaled at `signaled_ns` (guest CLOCK_MONOTONIC).
+    pub fn fence(&mut self, signaled_ns: u64) -> Result<i64, i64> {
+        self.install_node(Node::Sync(signaled_ns), "sync_file", O_CLOEXEC)
     }
 
     /// An open goldfish address space device.
@@ -2271,6 +2280,21 @@ pub fn read_only_fs(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fence remembers when it signaled, also through dup; 0 (the sync
+    /// device's value) means none.
+    #[test]
+    fn fences_keep_their_signal_time() {
+        let mut v = Vfs::new(None);
+        let a = v.fence(1_234_567).unwrap();
+        let b = v.fence(9_000_000_000).unwrap();
+        assert!(v.is_sync(a) && v.is_sync(b));
+        assert_eq!(v.fence_time(a), Some(1_234_567));
+        assert_eq!(v.fence_time(b), Some(9_000_000_000));
+        let d = v.dup(a, 0, None, false).unwrap();
+        assert_eq!(v.fence_time(d), Some(1_234_567));
+        assert_eq!(v.fence(0).map(|f| v.fence_time(f)), Ok(None));
+    }
 
     /// A name once reported missing is found as soon as it exists, however
     /// it came to be, and missing again once it is gone.
