@@ -1,0 +1,4 @@
+<resources>
+    <dimen name="status_bar_padding_end">21dp</dimen>
+    <dimen name="status_bar_padding_start">21dp</dimen>
+</resources>

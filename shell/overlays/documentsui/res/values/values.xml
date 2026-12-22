@@ -1,0 +1,7 @@
+<resources>
+    <!-- Only what it lets overlays change. -->
+    <color name="primary">#2F6BFF</color>
+    <color name="color_surface_header">#F4F4F7</color>
+    <dimen name="grid_item_radius">18dp</dimen>
+    <dimen name="search_chip_radius">18dp</dimen>
+</resources>

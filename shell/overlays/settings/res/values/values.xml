@@ -1,0 +1,7 @@
+<resources>
+    <!-- Its groups' cards, and room for the large title. -->
+    <dimen name="settingslib_preference_corner_radius">26dp</dimen>
+    <dimen name="settingslib_expressive_radius_large2">26dp</dimen>
+    <dimen name="settingslib_toolbar_layout_height">200dp</dimen>
+    <dimen name="search_bar_corner_radius">26dp</dimen>
+</resources>
