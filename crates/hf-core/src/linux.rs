@@ -3426,7 +3426,7 @@ impl Process {
 
     /// `bpf(cmd, attr, size)`: maps, programs and pins (see [`crate::bpf`]).
     fn bpf(&mut self, cmd: u64, attr: u64, size: u64) -> Result<i64, i64> {
-        use crate::bpf::{Map, Obj, Prog};
+        use crate::bpf::{Btf, Kind, Map, Obj, Prog};
         const MAP_CREATE: u64 = 0;
         const MAP_LOOKUP_ELEM: u64 = 1;
         const MAP_UPDATE_ELEM: u64 = 2;
@@ -3437,7 +3437,17 @@ impl Process {
         const OBJ_GET: u64 = 7;
         const PROG_ATTACH: u64 = 8;
         const PROG_DETACH: u64 = 9;
+        const PROG_GET_NEXT_ID: u64 = 11;
+        const MAP_GET_NEXT_ID: u64 = 12;
+        const PROG_GET_FD_BY_ID: u64 = 13;
+        const MAP_GET_FD_BY_ID: u64 = 14;
         const OBJ_GET_INFO_BY_FD: u64 = 15;
+        const BTF_LOAD: u64 = 18;
+        const BTF_GET_FD_BY_ID: u64 = 19;
+        const MAP_LOOKUP_AND_DELETE_ELEM: u64 = 21;
+        const BTF_GET_NEXT_ID: u64 = 23;
+        const ITER_CREATE: u64 = 33;
+        const PROG_BIND_MAP: u64 = 35;
         const PROG_QUERY: u64 = 16;
         const RAW_TRACEPOINT_OPEN: u64 = 17;
         const MAP_FREEZE: u64 = 22;
@@ -3460,9 +3470,36 @@ impl Process {
         match cmd {
             MAP_CREATE => {
                 let m = Map::new(u32_at(0), u32_at(4), u32_at(8), u32_at(12), u32_at(16), name_at(28))?;
-                self.vfs.bpf_fd(Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m))), BPF_F_CLOEXEC_ALWAYS)
+                self.vfs.bpf_fd(Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m))).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
-            MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY => {
+            PROG_GET_NEXT_ID | MAP_GET_NEXT_ID | BTF_GET_NEXT_ID => {
+                let kind = match cmd {
+                    PROG_GET_NEXT_ID => Kind::Prog,
+                    MAP_GET_NEXT_ID => Kind::Map,
+                    _ => Kind::Btf,
+                };
+                let next = crate::bpf::next_id_of(kind, u32_at(0))?;
+                self.write_bytes(attr + 4, &next.to_le_bytes()).map(|_| 0)
+            }
+            PROG_GET_FD_BY_ID | MAP_GET_FD_BY_ID | BTF_GET_FD_BY_ID => {
+                let kind = match cmd {
+                    PROG_GET_FD_BY_ID => Kind::Prog,
+                    MAP_GET_FD_BY_ID => Kind::Map,
+                    _ => Kind::Btf,
+                };
+                self.vfs.bpf_fd(Obj::by_id(kind, u32_at(0))?, BPF_F_CLOEXEC_ALWAYS)
+            }
+            BTF_LOAD => {
+                let b = Btf::new(self.read_bytes(u64_at(0), (u32_at(16) as u64).min(16 << 20))?)?;
+                self.vfs.bpf_fd(Obj::Btf(std::rc::Rc::new(b)).listed(), BPF_F_CLOEXEC_ALWAYS)
+            }
+            // An iterator's output, which its program would write: none.
+            ITER_CREATE => match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
+                Obj::Link(_) => self.vfs.open_bytes("anon_inode:bpf_iter", b"", O_CLOEXEC),
+                _ => Err(EINVAL),
+            },
+            PROG_BIND_MAP => Ok(0),
+            MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY | MAP_LOOKUP_AND_DELETE_ELEM => {
                 let m = map(self, u32_at(0))?;
                 let (ks, vs) = {
                     let m = m.borrow();
@@ -3472,6 +3509,12 @@ impl Process {
                 match cmd {
                     MAP_LOOKUP_ELEM => {
                         let v = m.borrow().lookup(&key(self)?)?;
+                        self.write_bytes(u64_at(16), &v)?;
+                    }
+                    MAP_LOOKUP_AND_DELETE_ELEM => {
+                        let k = key(self)?;
+                        let v = m.borrow().lookup(&k)?;
+                        m.borrow_mut().delete(&k)?;
                         self.write_bytes(u64_at(16), &v)?;
                     }
                     MAP_UPDATE_ELEM => {
@@ -3494,7 +3537,7 @@ impl Process {
                 }
                 let insns = self.read_bytes(u64_at(8), n * 8)?;
                 let p = Prog::new(u32_at(0), &insns, name_at(48));
-                self.vfs.bpf_fd(Obj::Prog(std::rc::Rc::new(p)), BPF_F_CLOEXEC_ALWAYS)
+                self.vfs.bpf_fd(Obj::Prog(std::rc::Rc::new(p)).listed(), BPF_F_CLOEXEC_ALWAYS)
             }
             OBJ_PIN => {
                 let path = self.read_cstr(u64_at(0))?;
@@ -3508,6 +3551,15 @@ impl Process {
                 let info = match self.vfs.bpf_obj(u32_at(0) as i32 as i64)? {
                     Obj::Map(m) => m.borrow().info(),
                     Obj::Prog(p) | Obj::Link(p) => p.info(),
+                    Obj::Btf(b) => {
+                        // Its data goes where the caller's struct points.
+                        let ask = self.read_bytes(u64_at(8), 12)?;
+                        let (to, room) = (u64::from_le_bytes(ask[..8].try_into().unwrap()), u32::from_le_bytes(ask[8..].try_into().unwrap()));
+                        self.write_bytes(to, &b.data[..b.data.len().min(if to == 0 { 0 } else { room as usize })])?;
+                        let mut info = b.info();
+                        info[..8].copy_from_slice(&to.to_le_bytes());
+                        info
+                    }
                 };
                 let n = (u32_at(4) as usize).min(info.len());
                 self.write_bytes(u64_at(8), &info[..n])?;
@@ -3533,6 +3585,7 @@ impl Process {
                     _ => Err(EINVAL),
                 }
             }
+            // (LINK_CREATE also takes a map to attach: struct_ops, not had.)
             MAP_FREEZE => {
                 map(self, u32_at(0))?.borrow_mut().freeze();
                 Ok(0)

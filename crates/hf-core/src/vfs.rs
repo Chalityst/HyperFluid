@@ -1599,6 +1599,11 @@ impl Vfs {
             Node::Pipe(e) => e.ready(),
             Node::Sock(s) => s.ready(),
             Node::Event(e) => Ready::Event(e.clone()),
+            // A ring buffer no program writes to never has anything.
+            Node::Bpf(crate::bpf::Obj::Map(m)) if m.borrow().ring.is_some() => {
+                thread_local!(static NEVER: Rc<RefCell<EventFd>> = EventFd::new(0, false));
+                Ready::Event(NEVER.with(Rc::clone))
+            }
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
@@ -2305,6 +2310,7 @@ impl Vfs {
             crate::bpf::Obj::Map(_) => "anon_inode:bpf-map",
             crate::bpf::Obj::Prog(_) => "anon_inode:bpf-prog",
             crate::bpf::Obj::Link(_) => "anon_inode:bpf_link",
+            crate::bpf::Obj::Btf(_) => "anon_inode:btf",
         };
         self.install_node(Node::Bpf(obj), name, if cloexec { O_CLOEXEC } else { 0 })
     }
@@ -2602,6 +2608,7 @@ impl Vfs {
     pub fn shm(&self, fd: i64) -> Result<ShmRef, i64> {
         match &self.fd(fd)?.node {
             Node::Shm(s, _) => Ok(s.clone()),
+            Node::Bpf(crate::bpf::Obj::Map(m)) => m.borrow().mapped().ok_or(EINVAL),
             _ => Err(EINVAL),
         }
     }
@@ -2677,7 +2684,10 @@ impl Vfs {
     }
 
     pub fn is_shm(&self, fd: i64) -> bool {
-        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Shm(..)))
+        self.fd(fd).is_ok_and(|f| match &f.node {
+            Node::Bpf(crate::bpf::Obj::Map(m)) => m.borrow().mapped().is_some(),
+            n => matches!(n, Node::Shm(..)),
+        })
     }
 
     /// `F_ADD_SEALS` / `F_GET_SEALS`.
