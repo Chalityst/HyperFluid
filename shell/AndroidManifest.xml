@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.REAL_GET_TASKS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
     <application android:label="HyperFluid" android:theme="@style/Home" android:allowBackup="false" android:hardwareAccelerated="true">
         <activity android:name=".HomeActivity" android:exported="true" android:launchMode="singleTask" android:clearTaskOnLaunch="true"
             android:stateNotNeeded="true" android:resumeWhilePausing="true" android:excludeFromRecents="true" android:taskAffinity=""
