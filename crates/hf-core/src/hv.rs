@@ -445,7 +445,9 @@ mod imp {
                     account(m);
                     return Err(Fault::Unmapped { addr: param, pc: m.cpu.pc });
                 }
-                VmExit::Exception { vector: UD, ref bytes, rip, .. } if bytes.starts_with(&[0x0f, 0x05]) => {
+                // (Rarely, the hypervisor hands over no instruction bytes:
+                // then they are read from memory.)
+                VmExit::Exception { vector: UD, ref bytes, rip, .. } if bytes.starts_with(&[0x0f, 0x05]) || m.mem.read(rip, 1).is_ok_and(|w| w == 0x050f) => {
                     let ts = std::time::Instant::now();
                     save(e, &mut m.cpu, cr3).map_err(fail)?;
                     if st {
