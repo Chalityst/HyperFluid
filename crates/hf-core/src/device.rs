@@ -34,9 +34,11 @@ pub fn current() -> &'static Device {
     static D: OnceLock<Device> = OnceLock::new();
     D.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok();
-        choose(var("HF_DEVICE").as_deref(), var("HF_SCREEN").as_deref(), var("HF_MODE").as_deref()).unwrap_or_else(|e| {
+        let (name, screen, mode) = (var("HF_DEVICE"), var("HF_SCREEN"), var("HF_MODE"));
+        choose(name.as_deref(), screen.as_deref(), mode.as_deref()).unwrap_or_else(|e| {
             eprintln!("[device] {e}; using the default");
-            S26_ULTRA
+            // (A bad screen size changes nothing else.)
+            choose(name.as_deref(), None, mode.as_deref()).unwrap_or(S26_ULTRA)
         })
     })
 }
@@ -60,7 +62,7 @@ fn choose(name: Option<&str>, screen: Option<&str>, mode: Option<&str>) -> Resul
         };
         (d.width, d.height, d.dpi) = parse()
             .filter(|&(w, h, dpi)| (320..=4096).contains(&w) && (320..=4096).contains(&h) && (120..=640).contains(&dpi))
-            .ok_or_else(|| format!("HF_SCREEN={s:?} is not <w>x<h>@<dpi>"))?;
+            .ok_or_else(|| format!("HF_SCREEN={s:?} is not <w>x<h>@<dpi> (320 to 4096 pixels, 120 to 640 dpi)"))?;
     }
     Ok(d)
 }
