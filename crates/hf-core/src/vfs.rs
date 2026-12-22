@@ -226,6 +226,8 @@ pub enum Node {
     Signal(Rc<RefCell<crate::ipc::SignalFd>>),
     /// A BPF map, program or link (see [`crate::bpf`]).
     Bpf(crate::bpf::Obj),
+    /// A process (`pidfd_open`), and what becomes readable when it ends.
+    Pid(u64, Rc<RefCell<EventFd>>),
     /// A cgroup's `cgroup.procs` or `tasks` open for writing: each pid
     /// written (0: the writer) joins the group (hierarchy, group, writer).
     CgroupProcs(&'static str, String, u64),
@@ -1551,6 +1553,7 @@ impl Vfs {
             Node::Timer(t) => Node::Timer(t.clone()),
             Node::Signal(s) => Node::Signal(s.clone()),
             Node::Bpf(o) => Node::Bpf(o.clone()),
+            Node::Pid(p, e) => Node::Pid(*p, e.clone()),
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
@@ -1664,7 +1667,7 @@ impl Vfs {
         Ok(match &self.fd(fd)?.node {
             Node::Pipe(e) => e.ready(),
             Node::Sock(s) => s.ready(),
-            Node::Event(e) => Ready::Event(e.clone()),
+            Node::Event(e) | Node::Pid(_, e) => Ready::Event(e.clone()),
             // A ring buffer no program writes to never has anything.
             Node::Bpf(crate::bpf::Obj::Map(m)) if m.borrow().ring.is_some() => {
                 thread_local!(static NEVER: Rc<RefCell<EventFd>> = EventFd::new(0, false));
@@ -1783,7 +1786,7 @@ impl Vfs {
             }
             Node::Timer(t) => t.borrow_mut().read(buf, nb),
             Node::Signal(s) => s.borrow_mut().read(buf, nb),
-            Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
+            Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
@@ -1849,7 +1852,7 @@ impl Vfs {
         match &mut f.node {
             Node::Stdout | Node::Stderr => Ok(WriteTo::Out(data)),
             Node::Stdin | Node::Dir(..) | Node::Image(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
-            Node::Binder(_) | Node::Bpf(_) => Err(EINVAL),
+            Node::Binder(_) | Node::Bpf(_) | Node::Pid(..) => Err(EINVAL),
             Node::Inet(..) => Err(ENOTCONN),
             Node::CgroupProcs(root, dir, me) => {
                 let text = String::from_utf8_lossy(data);
@@ -2154,7 +2157,7 @@ impl Vfs {
             Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00, ..Default::default() }),
-            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
+            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800, ..Default::default() })
             }
@@ -2446,6 +2449,20 @@ impl Vfs {
     pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
         const EFD_SEMAPHORE: u64 = 1;
         self.install_node(Node::Event(EventFd::new(initial, flags & EFD_SEMAPHORE != 0)), "anon_inode:[eventfd]", flags)
+    }
+
+    /// A descriptor for process `pid` (always close-on-exec).
+    pub fn pidfd(&mut self, pid: u64, end: Rc<RefCell<EventFd>>, flags: u64) -> Result<i64, i64> {
+        self.install_node(Node::Pid(pid, end), "anon_inode:[pidfd]", O_CLOEXEC | flags)
+    }
+
+    /// Set a file's modification time (if the host keeps one for it).
+    pub fn set_mtime(&self, gpath: &str, when: std::time::Duration) {
+        let Ok(real) = self.walk(gpath, true) else { return };
+        if let Some(f) = self.host_path(&real).and_then(|h| fs::OpenOptions::new().write(true).open(h).ok()) {
+            let _ = f.set_modified(UNIX_EPOCH + when);
+            self.changed(&real, false);
+        }
     }
 
     /// `inotify_init1`: a descriptor that reports no events (nothing
