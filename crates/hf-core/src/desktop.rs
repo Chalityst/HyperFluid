@@ -18,7 +18,9 @@
 //!
 //! The launcher shows its taskbar by itself on a screen this wide.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 /// As the image's own `display_settings_freeform.xml`: windowing mode 5 is
 /// freeform; the display never rotates to suit an app. Displays go by port
@@ -71,43 +73,135 @@ const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </permissions>
 "#;
 
-/// The files of this run: [`FILES`] in desktop mode, and the shell, from
-/// `HF_SHELL` (a path; `0`: none) or beside the running program.
+/// The files of this run: [`FILES`] in desktop mode, the shell, from
+/// `HF_SHELL` (a path; `0`: none) or beside the running program, and the
+/// [`theme`]'s.
 pub fn files(desktop: bool) -> &'static [Own] {
     let mut v: Vec<Own> = if desktop { FILES } else { &[] }.iter().map(|&(path, text)| Own { path, data: text.as_bytes(), mtime: 0 }).collect();
-    let apk = match std::env::var_os("HF_SHELL") {
-        Some(p) if p == "0" => None,
-        Some(p) => Some(p.into()),
-        None => std::env::current_exe().ok().map(|e| e.with_file_name("HyperFluidShell.apk")).filter(|p| p.exists()),
-    };
-    if let Some(apk) = apk {
+    if let Some(apk) = chosen("HF_SHELL", "HyperFluidShell.apk") {
         match std::fs::read(&apk) {
             Ok(data) => {
-                let time = std::fs::metadata(&apk).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                v.push(Own { path: SHELL_APK, data: data.leak(), mtime: time.map_or(0, |t| t.as_secs()) });
+                v.push(Own { path: SHELL_APK, data: data.leak(), mtime: mtime(&apk) });
                 v.push(Own { path: "/system/etc/permissions/privapp-permissions-hyperfluid.xml", data: SHELL_PERMISSIONS.as_bytes(), mtime: 0 });
             }
             Err(e) => eprintln!("[device] no shell: {}: {e}", apk.display()),
         }
     }
+    v.extend(&theme().files);
     v.leak()
 }
 
-/// Lines for the end of the product partition's build.prop, which init
-/// loads after all others.
-pub const PRODUCT_PROPS: &str = "# HyperFluid desktop mode.\nro.build.characteristics=tablet,emulator\n";
+/// The file or folder an environment variable names (`0`: none), or else
+/// the one of this name beside the running program, if there.
+fn chosen(var: &str, beside: &str) -> Option<PathBuf> {
+    match std::env::var_os(var) {
+        Some(p) if p == "0" => None,
+        Some(p) => Some(p.into()),
+        None => std::env::current_exe().ok().map(|e| e.with_file_name(beside)).filter(|p| p.exists()),
+    }
+}
 
-/// The mode of the last boot, in the root directory (hidden from the guest;
-/// no file: phone).
+/// When a file was last changed, in seconds since 1970 (0: unknown).
+fn mtime(p: &Path) -> u64 {
+    let time = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs())
+}
+
+/// HyperFluid's look for Android itself (`shell/build_overlays.py`): static
+/// resource overlays for `/product/overlay` and the boot animation. The
+/// overlay manager takes overlays on this partition as the system's own.
+#[derive(Default)]
+pub struct Theme {
+    files: Vec<Own>,
+    /// Lines for the end of the product partition's build.prop.
+    props: String,
+    /// Changes whenever a file does (empty: no theme).
+    stamp: String,
+}
+
+/// The theme of this run, from the folder `HF_THEME` (`0`: none) or
+/// `HyperFluidTheme` beside the running program.
+pub fn theme() -> &'static Theme {
+    static T: OnceLock<Theme> = OnceLock::new();
+    T.get_or_init(|| match chosen("HF_THEME", "HyperFluidTheme") {
+        Some(dir) => Theme::load(&dir).unwrap_or_else(|e| {
+            eprintln!("[device] no theme: {}: {e}", dir.display());
+            Theme::default()
+        }),
+        None => Theme::default(),
+    })
+}
+
+impl Theme {
+    /// A file at `product/overlay/x.apk` in the folder is the guest's
+    /// `/product/overlay/x.apk`, and so on for the read-only partitions;
+    /// `product.prop` holds the properties. Anything else is ignored.
+    fn load(dir: &Path) -> std::io::Result<Theme> {
+        std::fs::read_dir(dir)?; // (a wrong path is an error, not an empty theme)
+        let mut t = Theme::default();
+        for partition in ["product", "system", "system_ext", "vendor"] {
+            let top = dir.join(partition);
+            if top.is_dir() {
+                t.add(&top, &format!("/{partition}"))?;
+            }
+        }
+        t.files.sort_by_key(|f| f.path);
+        match std::fs::read_to_string(dir.join("product.prop")) {
+            Ok(p) => t.props = p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // FNV-1a of what tells the files apart.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |b: &[u8]| b.iter().for_each(|&b| hash = (hash ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        for f in &t.files {
+            mix(f.path.as_bytes());
+            mix(&f.mtime.to_le_bytes());
+            mix(&f.data.len().to_le_bytes());
+        }
+        mix(t.props.as_bytes());
+        if !t.files.is_empty() || !t.props.is_empty() {
+            t.stamp = format!("{hash:016x}");
+        }
+        Ok(t)
+    }
+
+    fn add(&mut self, dir: &Path, guest: &str) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let path = format!("{guest}/{}", e.file_name().to_string_lossy());
+            if e.file_type()?.is_dir() {
+                self.add(&e.path(), &path)?;
+            } else {
+                self.files.push(Own { path: path.leak(), data: std::fs::read(e.path())?.leak(), mtime: mtime(&e.path()) });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lines for the end of the product partition's build.prop, which init
+/// loads after all others: desktop mode's and the theme's (none: `None`).
+pub fn product_props(desktop: bool) -> Option<&'static str> {
+    static P: OnceLock<[String; 2]> = OnceLock::new();
+    let p = P.get_or_init(|| [theme().props.clone(), format!("{PRODUCT_PROPS}{}", theme().props)]);
+    Some(p[desktop as usize].as_str()).filter(|p| !p.is_empty())
+}
+const PRODUCT_PROPS: &str = "# HyperFluid desktop mode.\nro.build.characteristics=tablet,emulator\n";
+
+/// The mode of the last boot, and its theme's stamp if it had one, in the
+/// root directory (hidden from the guest; no file: phone).
 pub const MODE_FILE: &str = ".hfmode";
 
-/// Android is about to boot from `root` in this mode. The package manager
+/// Android is about to boot from `root` in this mode, with this theme. The package manager
 /// keeps parsed packages in a directory named after the build, and what it
-/// parsed depends on the device's features. After a change of mode, rename
+/// parsed depends on the device's features. After a change of either, rename
 /// that directory: the package manager removes caches it doesn't know
 /// ("Destroying unknown cache") and parses again.
-pub fn booting(root: &Path, desktop: bool) {
+pub fn booting(root: &Path, desktop: bool, theme: &Theme) {
     let mode = if desktop { "desktop" } else { "phone" };
+    let mode = format!("{mode} {}", theme.stamp);
+    let mode = mode.trim_end();
     let file = root.join(MODE_FILE);
     let last = std::fs::read_to_string(&file).unwrap_or_else(|_| "phone".into());
     if last.trim() == mode {
@@ -124,6 +218,19 @@ pub fn booting(root: &Path, desktop: bool) {
             return;
         }
     }
+    // The colours SystemUI made from the wallpaper without our theme are
+    // overlays too, later than ours, and it leaves them be with ours on.
+    if !theme.stamp.is_empty() {
+        for f in std::fs::read_dir(root.join("data/resource-cache")).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.starts_with("com.android.systemui-") && name.ends_with(".frro") {
+                if let Err(e) = std::fs::remove_file(f.path()) {
+                    eprintln!("[device] can't remove {}: {e}", f.path().display());
+                    return;
+                }
+            }
+        }
+    }
     eprintln!("[device] {mode} mode (last boot: {}): packages are parsed again", last.trim());
     if let Err(e) = std::fs::write(&file, mode) {
         eprintln!("[device] can't write {}: {e}", file.display());
@@ -138,19 +245,61 @@ mod tests {
     fn a_change_of_mode_retires_the_package_cache() {
         let root = std::env::temp_dir().join(format!("hfmode-test-{}", std::process::id()));
         let cache = root.join("data/system/package_cache");
+        let none = Theme::default();
         std::fs::create_dir_all(cache.join("abc")).unwrap();
         std::fs::write(cache.join("abc/app"), "x").unwrap();
-        booting(&root, false); // as before there were modes
+        booting(&root, false, &none); // as before there were modes
         assert!(cache.join("abc/app").exists() && !root.join(MODE_FILE).exists());
-        booting(&root, true);
+        booting(&root, true, &none);
         assert!(!cache.join("abc").exists() && cache.join("abc.old/app").exists());
         // (Android made its cache for this mode.)
         std::fs::remove_dir_all(cache.join("abc.old")).unwrap();
         std::fs::create_dir(cache.join("abc")).unwrap();
-        booting(&root, true);
+        booting(&root, true, &none);
         assert!(cache.join("abc").exists());
-        booting(&root, false);
+        booting(&root, false, &none);
         assert!(!cache.join("abc").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_theme_is_a_folder_of_files_for_the_partitions() {
+        let root = std::env::temp_dir().join(format!("hftheme-test-{}", std::process::id()));
+        let dir = root.join("theme");
+        assert!(Theme::load(&dir).is_err());
+        std::fs::create_dir_all(dir.join("product/overlay")).unwrap();
+        std::fs::create_dir_all(dir.join("product/media")).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        assert_eq!(Theme::load(&dir).unwrap().stamp, "");
+        std::fs::write(dir.join("product/overlay/a.apk"), "apk").unwrap();
+        std::fs::write(dir.join("product/media/bootanimation.zip"), "zip").unwrap();
+        std::fs::write(dir.join("data/x"), "not a read-only partition").unwrap();
+        std::fs::write(dir.join("product.prop"), "a=b\n").unwrap();
+        let t = Theme::load(&dir).unwrap();
+        let files: Vec<_> = t.files.iter().map(|f| (f.path, f.data)).collect();
+        assert_eq!(files, [("/product/media/bootanimation.zip", &b"zip"[..]), ("/product/overlay/a.apk", b"apk")]);
+        assert!(t.files.iter().all(|f| f.mtime > 0));
+        assert_eq!(t.props, "a=b\n");
+
+        // Android notices a theme, and a change of it: once each.
+        let guest = root.join("root");
+        let (cache, colours) = (guest.join("data/system/package_cache"), guest.join("data/resource-cache"));
+        std::fs::create_dir_all(&colours).unwrap();
+        let mut boot = |t: &Theme| {
+            std::fs::create_dir_all(cache.join("abc")).unwrap();
+            std::fs::write(colours.join("com.android.systemui-accent-1.frro"), "x").unwrap();
+            std::fs::write(colours.join("product@overlay@a.apk@idmap"), "x").unwrap();
+            booting(&guest, false, t);
+            assert!(colours.join("product@overlay@a.apk@idmap").exists());
+            let seen = !cache.join("abc").exists();
+            (seen, !colours.join("com.android.systemui-accent-1.frro").exists())
+        };
+        assert_eq!(boot(&Theme::default()), (false, false));
+        assert_eq!(boot(&t), (true, true));
+        assert_eq!(boot(&Theme::load(&dir).unwrap()), (false, false));
+        std::fs::write(dir.join("product/overlay/a.apk"), "newer").unwrap();
+        assert_eq!(boot(&Theme::load(&dir).unwrap()), (true, true));
+        assert_eq!(boot(&Theme::default()), (true, false));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

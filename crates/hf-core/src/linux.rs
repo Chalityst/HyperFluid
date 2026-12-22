@@ -693,7 +693,7 @@ const PRODUCT_BUILD_PROP: &str = "/product/etc/build.prop";
 /// (Whole files of its own are the file system's: `Vfs::overlay`.)
 fn extended_file(g: &str) -> Option<&'static str> {
     match g {
-        PRODUCT_BUILD_PROP if crate::device::current().desktop => Some(crate::desktop::PRODUCT_PROPS),
+        PRODUCT_BUILD_PROP => crate::desktop::product_props(crate::device::current().desktop),
         ODM_BUILD_PROP => Some(ODM_PROPS),
         INIT_RC => Some(INIT_RC_EXTRA),
         _ => None,
@@ -924,7 +924,7 @@ impl Process {
             p.vfs.props = None;
             p.vfs.logd = None;
             if let Some(r) = p.vfs.root() {
-                crate::desktop::booting(r, crate::device::current().desktop);
+                crate::desktop::booting(r, crate::device::current().desktop, crate::desktop::theme());
             }
         }
         let mut entry = e.entry;
