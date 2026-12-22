@@ -756,6 +756,7 @@ androidboot.qemu = \"1\"
 androidboot.serialno = \"HYPERFLUID0001\"
 androidboot.opengles.version = \"196608\"
 androidboot.dalvik.vm.heapsize = \"512m\"
+androidboot.logcat = \"*:S\"
 ";
 
 const ODM_PROPS: &str = "\
@@ -3368,7 +3369,7 @@ impl Process {
                 if old != 0 {
                     let cur = match res {
                         3 => STACK_SIZE, // RLIMIT_STACK
-                        7 => 1024,       // RLIMIT_NOFILE
+                        7 => crate::vfs::MAX_FDS as u64, // RLIMIT_NOFILE
                         _ => u64::MAX,
                     };
                     let mut b = cur.to_le_bytes().to_vec();

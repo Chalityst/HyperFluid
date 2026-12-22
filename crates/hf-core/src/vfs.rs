@@ -72,6 +72,8 @@ pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o40000;
+/// How many descriptors a process can have (what Android's init asks for).
+pub const MAX_FDS: usize = 32768;
 /// (Without the O_DIRECTORY that comes with it.)
 pub const O_TMPFILE: u64 = 0o20000000;
 pub const O_NOFOLLOW: u64 = 0o100000;
@@ -558,6 +560,10 @@ pub fn normalize(base: &str, path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// `/proc/pressure/*`: nothing ever waits for the CPU, memory or storage.
+/// (The guest's memory is the host's, which doesn't run out here.)
+const PRESSURE: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+
 /// Android's shared memory device. (Newer versions only use the name that
 /// ends in the boot id, which old apps don't know.)
 fn is_ashmem(path: &str) -> bool {
@@ -581,7 +587,8 @@ pub fn pty_of(path: &str) -> Option<usize> {
 
 fn device(path: &str) -> Option<Dev> {
     match path {
-        "/dev/null" => Some(Dev::Null),
+        // (hvc1: where the emulator image sends its log.)
+        "/dev/null" | "/dev/hvc1" => Some(Dev::Null),
         "/dev/zero" => Some(Dev::Zero),
         "/dev/kmsg" => Some(Dev::Kmsg),
         // ftrace markers (atrace): accepted and dropped.
@@ -878,6 +885,14 @@ impl Vfs {
                     let _ = fs::write(p, format!("{value}\n"));
                 }
                 m.push(("/proc/sys".to_string(), Rc::new(sys)));
+            }
+            // Pressure stall information. (Opening one doesn't open these
+            // files: see `PRESSURE`.)
+            if let Ok(psi) = TempDir::new("pressure") {
+                for f in ["cpu", "io", "memory"] {
+                    let _ = fs::write(psi.0.join(f), PRESSURE);
+                }
+                m.push(("/proc/pressure".to_string(), Rc::new(psi)));
             }
             if let Ok(cpu) = TempDir::new("cpu") {
                 for (path, value) in SYS_CPU {
@@ -1385,7 +1400,7 @@ impl Vfs {
         let i = match slot {
             Some(i) => i,
             None => {
-                if self.fds.len() >= 1024 {
+                if self.fds.len().max(min) >= MAX_FDS {
                     return Err(EMFILE);
                 }
                 let i = self.fds.len().max(min);
@@ -1458,6 +1473,11 @@ impl Vfs {
         }
         if is_gpu_pipe(&gpath) {
             let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
+        if let Some("cpu" | "io" | "memory") = gpath.strip_prefix("/proc/pressure/") {
+            // What is written is a trigger, to be polled: it never fires.
+            let node = Node::Txn(Rc::new(RefCell::new(PRESSURE.into())), |_| PRESSURE.into());
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
         if is_ashmem(&gpath) {
