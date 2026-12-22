@@ -121,6 +121,7 @@ own, so an app that looks closely can tell.
 |---|---|
 | `HF_DEVICE=generic` | The image's own identity, 720x1280 |
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
+| `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
 
 ### How x86-64 guests run
 

@@ -687,9 +687,13 @@ on boot
     trigger nonencrypted
 ";
 
+const PRODUCT_BUILD_PROP: &str = "/product/etc/build.prop";
+
 /// Files HyperFluid extends: the image's contents, then its own lines.
+/// (Whole files of its own are the file system's: `Vfs::overlay`.)
 fn extended_file(g: &str) -> Option<&'static str> {
     match g {
+        PRODUCT_BUILD_PROP if crate::device::current().desktop => Some(crate::desktop::PRODUCT_PROPS),
         ODM_BUILD_PROP => Some(ODM_PROPS),
         INIT_RC => Some(INIT_RC_EXTRA),
         _ => None,
@@ -916,6 +920,9 @@ impl Process {
             p.threads[0].tid = 1;
             p.vfs.props = None;
             p.vfs.logd = None;
+            if let Some(r) = p.vfs.root() {
+                crate::desktop::booting(r, crate::device::current().desktop);
+            }
         }
         let mut entry = e.entry;
         let mut interp_base = 0;
@@ -3734,7 +3741,7 @@ impl Process {
             }
             b.extend_from_slice(extra.as_bytes());
             if g == ODM_BUILD_PROP {
-                let image = self.vfs.read_file("/product/etc/build.prop").unwrap_or_default();
+                let image = self.vfs.read_file(PRODUCT_BUILD_PROP).unwrap_or_default();
                 let image = String::from_utf8_lossy(&image);
                 let fingerprint = image.lines().find_map(|l| l.strip_prefix("ro.product.build.fingerprint="));
                 b.extend_from_slice(crate::device::current().props(fingerprint).as_bytes());
