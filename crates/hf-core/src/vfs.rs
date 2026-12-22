@@ -441,6 +441,9 @@ pub struct Vfs {
     /// source, so both name the same files (`/data/user/0` is `/data/data`).
     binds: Rc<RefCell<HashMap<String, String>>>,
     pub loops: Rc<RefCell<crate::loopdev::Loops>>,
+    /// Pseudo-terminals, by number. (A side is a [`Node::Sock`] with the
+    /// path `/dev/pts/<n>`, or `/dev/ptmx:<n>` for the master.)
+    ptys: Rc<RefCell<Vec<crate::ipc::Pty>>>,
     pub mapper: Rc<RefCell<crate::loopdev::Mapper>>,
     /// Mounted loop devices, in order: device, mount point, file system.
     pub loop_mounts: Rc<RefCell<Vec<(String, String, String)>>>,
@@ -534,6 +537,16 @@ pub fn normalize(base: &str, path: &str) -> String {
 /// The goldfish pipe device (by its current and older names).
 fn is_gpu_pipe(path: &str) -> bool {
     matches!(path, "/dev/goldfish_pipe_dprctd" | "/dev/goldfish_pipe" | "/dev/qemu_pipe")
+}
+
+/// The number of `/dev/pts/<n>`.
+fn pts(path: &str) -> Option<usize> {
+    path.strip_prefix("/dev/pts/")?.parse().ok()
+}
+
+/// The pseudo-terminal a descriptor with this path is a side of.
+pub fn pty_of(path: &str) -> Option<usize> {
+    pts(path).or_else(|| path.strip_prefix("/dev/ptmx:")?.parse().ok())
 }
 
 fn device(path: &str) -> Option<Dev> {
@@ -897,6 +910,7 @@ impl Vfs {
             link_cache: Default::default(),
             binds: Rc::new(RefCell::new(binds)),
             loops: Default::default(),
+            ptys: Default::default(),
             mapper: Default::default(),
             loop_mounts: Default::default(),
             ro_stats: Default::default(),
@@ -1353,6 +1367,24 @@ impl Vfs {
         if let Some(kind) = crate::input::kind(&gpath) {
             return self.install(Fd { node: Node::Input(crate::input::open(kind)), path: gpath, flags, cloexec }, 0);
         }
+        if gpath == "/dev/ptmx" || gpath == "/dev/pts/ptmx" {
+            let (master, pty) = crate::ipc::Pty::new();
+            let n = {
+                let mut l = self.ptys.borrow_mut();
+                let n = l.iter().position(|p| p.hung_up()).unwrap_or(l.len());
+                if n == l.len() {
+                    l.push(pty);
+                } else {
+                    l[n] = pty;
+                }
+                n
+            };
+            return self.install(Fd { node: Node::Sock(master), path: format!("/dev/ptmx:{n}"), flags, cloexec }, 0);
+        }
+        if let Some(n) = pts(&gpath) {
+            let slave = self.ptys.borrow_mut().get_mut(n).filter(|p| !p.hung_up()).map(|p| p.slave());
+            return self.install(Fd { node: Node::Sock(slave.ok_or(ENOENT)?), path: gpath, flags, cloexec }, 0);
+        }
         if let Some(dev) = self.mapper_dev(&gpath) {
             return self.install(Fd { node: Node::Mapper(dev), path: gpath, flags, cloexec }, 0);
         }
@@ -1563,6 +1595,7 @@ impl Vfs {
             link_cache: self.link_cache.clone(),
             binds: self.binds.clone(),
             loops: self.loops.clone(),
+            ptys: self.ptys.clone(),
             mapper: self.mapper.clone(),
             loop_mounts: self.loop_mounts.clone(),
             ro_stats: self.ro_stats.clone(),
@@ -1900,6 +1933,10 @@ impl Vfs {
         if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
+        if real == "/dev/ptmx" || pts(&real).is_some_and(|n| self.ptys.borrow().get(n).is_some_and(|p| !p.hung_up())) {
+            let rdev = pts(&real).map_or(5 << 8 | 2, |n| 136 << 8 | n as u64);
+            return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev, ..Default::default() });
+        }
         if let Some(dev) = self.mapper_dev(&real) {
             let (kind, rdev) = dev.map_or((S_IFCHR, 10 << 8 | 236), |k| (0o060000, 253 << 8 | k as u64));
             return Ok(Stat { ino: ino(&real), mode: kind | 0o600, size: 0, mtime: 0, rdev, ..Default::default() });
@@ -2064,6 +2101,7 @@ impl Vfs {
         let f = self.fd(fd)?;
         match &f.node {
             Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
+            Node::Sock(_) if f.path.starts_with("/dev/pt") => Ok(Stat { ino: ino(&f.path), mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 136 << 8 | pty_of(&f.path).unwrap_or(0) as u64, ..Default::default() }),
             Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00, ..Default::default() }),
@@ -2758,6 +2796,28 @@ pub fn read_only_fs(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pseudo_terminal_joins_two_sides() {
+        let dir = TempDir::new("pty").unwrap();
+        let mut v = Vfs::new(Some(dir.0.clone()));
+        let m = v.open(AT_FDCWD, "/dev/ptmx", 2).unwrap();
+        assert_eq!(pty_of(&v.fd(m).unwrap().path), Some(0));
+        assert_eq!(v.ready_of(m).unwrap().revents() & (crate::vfs::POLLIN | 0x10), 0, "nothing yet, and no hangup");
+        let s = v.open(AT_FDCWD, "/dev/pts/0", 2).unwrap();
+        assert_eq!(v.stat_path("/dev/pts/0").unwrap().rdev, 136 << 8);
+        let _ = v.write(s, b"out").unwrap();
+        let mut b = [0; 8];
+        assert_eq!((v.read(m, &mut b), &b[..3]), (Ok(3), &b"out"[..]));
+        let _ = v.write(m, b"in").unwrap();
+        let s2 = v.open(AT_FDCWD, "/dev/pts/0", 2).unwrap();
+        assert_eq!(v.read(s2, &mut b), Ok(2));
+        v.close(s).unwrap();
+        v.close(s2).unwrap();
+        assert_ne!(v.ready_of(m).unwrap().revents() & 0x10, 0, "hung up");
+        v.close(m).unwrap();
+        assert_eq!(v.open(AT_FDCWD, "/dev/pts/0", 2), Err(ENOENT));
+    }
 
     /// A fence remembers when it signaled, also through dup; 0 (the sync
     /// device's value) means none.

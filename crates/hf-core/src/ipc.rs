@@ -761,6 +761,41 @@ pub enum Sock {
     Connected { stype: u32, rx: Option<PipeEnd>, tx: Option<PipeEnd>, name: Option<String>, peer: Option<String> },
 }
 
+/// A pseudo-terminal's two directions. It is raw: no echo, no line editing
+/// and no signals from control characters.
+pub struct Pty {
+    to_slave: Rc<RefCell<Pipe>>,
+    to_master: Rc<RefCell<Pipe>>,
+    /// The slave side until it is opened: the master doesn't see it as hung
+    /// up before.
+    unopened: Option<Sock>,
+}
+
+impl Pty {
+    /// The master side, and what to open slaves from.
+    pub fn new() -> (Sock, Pty) {
+        let (to_slave, to_master) = (Pipe::new(false), Pipe::new(false));
+        let side = |rx: &Rc<RefCell<Pipe>>, tx: &Rc<RefCell<Pipe>>| Sock::Connected { stype: SOCK_STREAM, rx: Some(PipeEnd::new(rx, false)), tx: Some(PipeEnd::new(tx, true)), name: None, peer: None };
+        let (master, slave) = (side(&to_master, &to_slave), side(&to_slave, &to_master));
+        (master, Pty { to_slave, to_master, unopened: Some(slave) })
+    }
+
+    pub fn slave(&mut self) -> Sock {
+        self.unopened.take().unwrap_or_else(|| Sock::Connected {
+            stype: SOCK_STREAM,
+            rx: Some(PipeEnd::new(&self.to_slave, false)),
+            tx: Some(PipeEnd::new(&self.to_master, true)),
+            name: None,
+            peer: None,
+        })
+    }
+
+    /// Has the master been closed?
+    pub fn hung_up(&self) -> bool {
+        self.to_slave.borrow().writers == 0
+    }
+}
+
 impl Listener {
     /// A listener not created by a guest `listen` (services HyperFluid
     /// itself provides); publish it in a [`Registry`] to make it reachable.

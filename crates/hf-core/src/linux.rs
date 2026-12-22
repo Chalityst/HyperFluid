@@ -2395,6 +2395,7 @@ impl Process {
                 n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
                 n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
+                n if self.vfs.fd(fd).is_ok_and(|f| crate::vfs::pty_of(&f.path).is_some()) => self.pty_ioctl(fd, n, a[2]),
                 // The Bluetooth controller's serial line: TCGETS, TCSETS(W, F),
                 // TCSBRK, TCXONC and TCFLSH. It is always raw.
                 0x5401 if self.is_bt(fd) => self.write_bytes(a[2], &[0; 36]).map(|_| 0),
@@ -3457,8 +3458,16 @@ impl Process {
         match cmd {
             MAP_CREATE => {
                 let m = Map::new(u32_at(0), u32_at(4), u32_at(8), u32_at(12), u32_at(16), name_at(28))?;
-                self.vfs.bpf_fd(Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m))), BPF_F_CLOEXEC_ALWAYS)
+                let o = Obj::Map(std::rc::Rc::new(std::cell::RefCell::new(m)));
+                o.publish();
+                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
             }
+            // BPF_{PROG,MAP}_GET_NEXT_ID, _GET_FD_BY_ID
+            11 | 12 => {
+                let id = crate::bpf::id_after(cmd == 12, u32_at(0)).ok_or(ENOENT)?;
+                self.write_bytes(attr + 4, &id.to_le_bytes()).map(|_| 0)
+            }
+            13 | 14 => self.vfs.bpf_fd(crate::bpf::by_id(cmd == 14, u32_at(0)).ok_or(ENOENT)?, BPF_F_CLOEXEC_ALWAYS),
             MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY => {
                 let m = map(self, u32_at(0))?;
                 let (ks, vs) = {
@@ -3491,7 +3500,9 @@ impl Process {
                 }
                 let insns = self.read_bytes(u64_at(8), n * 8)?;
                 let p = Prog::new(u32_at(0), &insns, name_at(48));
-                self.vfs.bpf_fd(Obj::Prog(std::rc::Rc::new(p)), BPF_F_CLOEXEC_ALWAYS)
+                let o = Obj::Prog(std::rc::Rc::new(p));
+                o.publish();
+                self.vfs.bpf_fd(o, BPF_F_CLOEXEC_ALWAYS)
             }
             OBJ_PIN => {
                 let path = self.read_cstr(u64_at(0))?;
@@ -3987,6 +3998,7 @@ impl Process {
         let n: i64 = what.strip_prefix("fd/")?.parse().ok()?;
         Some(self.vfs.fd(n).map_err(|_| ENOENT).map(|f| match f.node {
             crate::vfs::Node::Pipe(_) => format!("pipe:[{}]", 4000 + n),
+            crate::vfs::Node::Sock(_) if crate::vfs::pty_of(&f.path).is_some() => f.path.split(':').next().unwrap().into(),
             crate::vfs::Node::Sock(_) => format!("socket:[{}]", 5000 + n),
             crate::vfs::Node::Stdin | crate::vfs::Node::Stdout | crate::vfs::Node::Stderr => "/dev/pts/0".into(),
             crate::vfs::Node::Event(_) => "anon_inode:[eventfd]".into(),
@@ -4003,6 +4015,27 @@ impl Process {
             crate::vfs::Node::Loop(k) => Some(k),
             _ => None,
         }
+    }
+
+    fn pty_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {
+        let n = crate::vfs::pty_of(&self.vfs.fd(fd)?.path).ok_or(ENOTTY)?;
+        match cmd as u32 {
+            0x5401 => {
+                // TCGETS: raw, 38400 baud, 8 bits, receiver on
+                let mut t = [0u8; 36];
+                t[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
+                self.write_bytes(arg, &t)?;
+            }
+            0x5413 => self.write_bytes(arg, &[24, 0, 80, 0, 0, 0, 0, 0])?, // TIOCGWINSZ: 24 x 80
+            0x540f => self.write_bytes(arg, &(self.pid as u32).to_le_bytes())?, // TIOCGPGRP
+            0x8004_5430 => self.write_bytes(arg, &(n as u32).to_le_bytes())?, // TIOCGPTN
+            0x5441 => return self.vfs.open(AT_FDCWD, &format!("/dev/pts/{n}"), arg), // TIOCGPTPEER
+            // TCSETS(W, F), TCSBRK, TCXONC, TCFLSH, TIOCSCTTY, TIOCSPGRP,
+            // TIOCSWINSZ, TIOCNOTTY, TIOCSPTLCK
+            0x5402..=0x5404 | 0x5409..=0x540b | 0x540e | 0x5410 | 0x5414 | 0x5422 | 0x4004_5431 => {}
+            _ => return Err(ENOTTY),
+        }
+        Ok(0)
     }
 
     fn mapper_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {

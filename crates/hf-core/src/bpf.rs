@@ -251,6 +251,50 @@ pub enum Obj {
     Link(Rc<Prog>),
 }
 
+thread_local! {
+    /// Every program and map there is, for the lookups by id.
+    static ALL: std::cell::RefCell<Vec<(u32, bool, std::rc::Weak<dyn std::any::Any>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Obj {
+    /// Its id, and whether it is a map (the rest have none).
+    fn id(&self) -> Option<(u32, bool)> {
+        match self {
+            Obj::Prog(p) => Some((p.id, false)),
+            Obj::Map(m) => Some((m.borrow().id, true)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Make it known by its id, for as long as anything holds it.
+    pub fn publish(&self) {
+        let Some((id, map)) = self.id() else { return };
+        let weak: std::rc::Weak<dyn std::any::Any> = match self {
+            Obj::Prog(p) => { let w = std::rc::Rc::downgrade(p); w }
+            Obj::Map(m) => { let w = std::rc::Rc::downgrade(m); w }
+            #[allow(unreachable_patterns)]
+            _ => return,
+        };
+        ALL.with(|a| {
+            let mut a = a.borrow_mut();
+            a.retain(|e| e.2.strong_count() > 0);
+            a.push((id, map, weak));
+        });
+    }
+}
+
+/// BPF_{PROG,MAP}_GET_NEXT_ID: the next id after `id`.
+pub fn id_after(map: bool, id: u32) -> Option<u32> {
+    ALL.with(|a| a.borrow().iter().filter(|e| e.1 == map && e.0 > id && e.2.strong_count() > 0).map(|e| e.0).min())
+}
+
+/// BPF_{PROG,MAP}_GET_FD_BY_ID.
+pub fn by_id(map: bool, id: u32) -> Option<Obj> {
+    let o = ALL.with(|a| a.borrow().iter().find(|e| e.1 == map && e.0 == id).and_then(|e| e.2.upgrade()))?;
+    if map { o.downcast().ok().map(Obj::Map) } else { o.downcast().ok().map(Obj::Prog) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
