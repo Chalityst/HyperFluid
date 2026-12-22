@@ -1,0 +1,20 @@
+<resources>
+    <color name="primary_color">#2F6BFF</color>
+    <color name="primary_color_dark">#1F52D1</color>
+    <color name="action_bar_background">#2F6BFF</color>
+    <color name="dialer_theme_color">#2F6BFF</color>
+    <color name="dialer_theme_color_dark">#1F52D1</color>
+    <color name="dialtacts_theme_color">#2F6BFF</color>
+    <color name="background_primary">#F4F4F7</color>
+    <color name="contact_all_list_background_color">#F4F4F7</color>
+    <color name="card_margin_color">#F4F4F7</color>
+    <color name="navigation_drawer_background_color">#F4F4F7</color>
+    <color name="drawer_selected_color">#D8E4FF</color>
+    <color name="empty_state_background">#F4F4F7</color>
+    <color name="group_primary_color">#5A6379</color>
+    <color name="group_primary_color_dark">#454D60</color>
+    <color name="quickcontact_default_photo_tint_color">#5A6379</color>
+    <color name="quickcontact_default_photo_tint_color_dark">#454D60</color>
+    <dimen name="expanding_entry_card_card_corner_radius">26dp</dimen>
+    <dimen name="tooltip_corner_radius">12dp</dimen>
+</resources>

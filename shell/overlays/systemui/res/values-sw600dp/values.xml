@@ -1,0 +1,3 @@
+<resources>
+    <dimen name="status_bar_padding_end">14dp</dimen>
+</resources>
