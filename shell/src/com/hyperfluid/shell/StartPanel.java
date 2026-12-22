@@ -46,7 +46,7 @@ final class StartPanel extends LinearLayout {
         g.setCornerRadius(theme.dp(24));
         find.setBackground(g);
         View glass = new View(c);
-        glass.setBackground(Glyph.of(c, "search", theme.ink2));
+        glass.setBackground(Icons.line(c, R.drawable.ic_search, theme.ink2, 0));
         find.addView(glass, new LayoutParams(theme.dp(20), theme.dp(20)));
         field = new EditText(c);
         field.setBackground(null);
@@ -71,12 +71,12 @@ final class StartPanel extends LinearLayout {
         LinearLayout foot = new LinearLayout(c);
         foot.setPadding(theme.dp(16), theme.dp(8), theme.dp(16), theme.dp(16));
         // The mode is chosen when HyperFluid starts, and Android shows its power menu to its own apps only.
-        Tile phone = footer("phone_mode", "Phone mode", null), power = footer("power", "Power", null);
+        Tile phone = footer(R.drawable.ic_phone_mode, "Phone mode", null), power = footer(R.drawable.ic_power, "Power", null);
         phone.setTooltipText("Not available yet: start HyperFluid without desktop mode");
         power.setTooltipText("Not available yet: close HyperFluid's window");
         foot.addView(phone, new LayoutParams(-2, theme.dp(40)));
         foot.addView(new View(c), new LayoutParams(0, 1, 1));
-        foot.addView(footer("sliders", "Settings", desk::settings), new LayoutParams(-2, theme.dp(40)));
+        foot.addView(footer(R.drawable.ic_sliders, "Settings", desk::settings), new LayoutParams(-2, theme.dp(40)));
         foot.addView(power, new LayoutParams(-2, theme.dp(40)));
         addView(foot, new LayoutParams(-1, -2));
 
@@ -88,8 +88,8 @@ final class StartPanel extends LinearLayout {
         fill();
     }
 
-    private Tile footer(String icon, String name, Runnable r) {
-        Tile t = new Tile(getContext(), theme, false).icon(Glyph.of(getContext(), icon, theme.ink), 20).label(name);
+    private Tile footer(int icon, String name, Runnable r) {
+        Tile t = new Tile(getContext(), theme, false).icon(Icons.line(getContext(), icon, theme.ink, 0), 20).label(name);
         t.pad = theme.dp(12);
         t.setEnabled(r != null);
         return t.click(() -> {

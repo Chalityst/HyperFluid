@@ -31,8 +31,8 @@ final class ContextMenu {
     }
 
     /** A null action: not available now. */
-    ContextMenu add(String icon, String label, Runnable r) {
-        return add(Glyph.of(context, icon, theme.ink), 20, label, r);
+    ContextMenu add(int icon, String label, Runnable r) {
+        return add(Icons.line(context, icon, theme.ink, 0), 20, label, r);
     }
 
     ContextMenu add(Drawable icon, int size, String label, Runnable r) {

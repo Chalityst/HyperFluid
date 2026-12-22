@@ -56,10 +56,10 @@ final class Taskbar extends LinearLayout {
         setGravity(Gravity.CENTER_VERTICAL);
         setPadding(theme.dp(8), 0, 0, 0);
         setBackgroundColor(theme.bar);
-        apps = button(Glyph.of(c, "grid", theme.ink), 22, "Apps", d::toggleStart);
+        apps = button(Icons.line(c, R.drawable.ic_grid, theme.ink, 0), 22, "Apps", d::toggleStart);
         add(this, apps, 44);
-        add(this, button(Glyph.of(c, "search", theme.ink), 22, "Search", d::toggleStart), 44);
-        add(this, button(Glyph.of(c, "windows", theme.ink), 22, "Open windows", d::windowMenu), 44);
+        add(this, button(Icons.line(c, R.drawable.ic_search, theme.ink, 0), 22, "Search", d::toggleStart), 44);
+        add(this, button(Icons.line(c, R.drawable.ic_windows, theme.ink, 0), 22, "Open windows", d::windowMenu), 44);
         View rule = new View(c);
         rule.setBackgroundColor(theme.line);
         LayoutParams p = new LayoutParams(Math.max(1, theme.dp(1)), theme.dp(24));
@@ -200,7 +200,7 @@ final class Taskbar extends LinearLayout {
     }
 
     private void status() {
-        Drawable a = Glyph.of(getContext(), online ? "wifi" : "wifi_off", theme.ink), b = Glyph.of(getContext(), "battery", theme.ink);
+        Drawable a = Icons.line(getContext(), online ? R.drawable.ic_wifi : R.drawable.ic_wifi_off, theme.ink, 0), b = Icons.line(getContext(), R.drawable.ic_battery, theme.ink, 0);
         status.icon(new Picture() {
             @Override
             public void draw(Canvas c) {
@@ -261,7 +261,7 @@ final class Taskbar extends LinearLayout {
             super(Taskbar.this.getContext(), Taskbar.this.theme, false);
             active = desk.windows.active(t);
             String name = desk.name(t);
-            icon(a != null ? Icons.app(getContext(), a, theme.dp(28)) : Glyph.of(getContext(), "maximize", theme.ink), 28);
+            icon(a != null ? Icons.app(getContext(), a, theme.dp(28)) : Icons.line(getContext(), R.drawable.ic_maximize, theme.ink, 0), 28);
             setContentDescription(name + (active ? ", active" : desk.windows.minimized(t) ? ", minimised" : ", open"));
             setTooltipText(name);
             hover = theme.sunken;

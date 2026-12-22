@@ -3,7 +3,6 @@ package com.hyperfluid.shell;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -55,8 +54,7 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
         };
         root.setClickable(true);
         root.setLongClickable(true);
-        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            theme.dark ? new int[] {0xff141b33, 0xff26335f, 0xff3b2f5c} : new int[] {0xff4f7fe0, 0xff7b9cf0, 0xffb9a5ea}));
+        root.setBackground(new Wallpaper(activity, Wallpaper.DESKTOP));
         activity.setContentView(root);
         icons();
         windows = new WindowList(activity, () -> bar.refresh());
@@ -173,53 +171,53 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
         ContextMenu m = new ContextMenu(activity);
         for (Sys.Task t : windows.all()) {
             Apps.App a = Apps.get(activity).byPackage(t.component.getPackageName());
-            m.add(a != null ? Icons.app(activity, a, theme.dp(28)) : Glyph.of(activity, "maximize", theme.ink), 28, name(t), () -> windows.front(t));
+            m.add(a != null ? Icons.app(activity, a, theme.dp(28)) : Icons.line(activity, R.drawable.ic_maximize, theme.ink, 0), 28, name(t), () -> windows.front(t));
         }
-        if (windows.all().isEmpty()) m.add("windows", "No open windows", null);
-        else m.line().add("desktop", "Show desktop", windows::showDesktop);
+        if (windows.all().isEmpty()) m.add(R.drawable.ic_windows, "No open windows", null);
+        else m.line().add(R.drawable.ic_desktop, "Show desktop", windows::showDesktop);
         m.show(theme.dp(96), Integer.MAX_VALUE / 2);
     }
 
     private void deskMenu(int x, int y) {
         Apps.App files = Apps.get(activity).byPackage(FILES);
-        ContextMenu m = new ContextMenu(activity).add("grid", "Apps", this::toggleStart);
-        if (files != null) m.add("folder", "Open " + files.label, () -> windows.open(files, false));
-        m.line().add(theme.dark ? "sun" : "moon", theme.dark ? "Use light theme" : "Use dark theme", () -> Sys.dark(activity, !theme.dark))
-            .add("sliders", "Display settings", () -> start(Settings.ACTION_DISPLAY_SETTINGS))
-            .add("desktop", "Show desktop", windows::showDesktop).show(x, y);
+        ContextMenu m = new ContextMenu(activity).add(R.drawable.ic_grid, "Apps", this::toggleStart);
+        if (files != null) m.add(R.drawable.ic_folder, "Open " + files.label, () -> windows.open(files, false));
+        m.line().add(theme.dark ? R.drawable.ic_sun : R.drawable.ic_moon, theme.dark ? "Use light theme" : "Use dark theme", () -> Sys.dark(activity, !theme.dark))
+            .add(R.drawable.ic_sliders, "Display settings", () -> start(Settings.ACTION_DISPLAY_SETTINGS))
+            .add(R.drawable.ic_desktop, "Show desktop", windows::showDesktop).show(x, y);
     }
 
     void taskMenu(Sys.Task t, Apps.App a, int x) {
         ContextMenu m = new ContextMenu(activity);
         boolean can = Sys.manages(activity);
         if (can) {
-            m.add("snap_left", "Snap left", () -> windows.snap(t, true)).add("snap_right", "Snap right", () -> windows.snap(t, false));
-            if (t.maximized) m.add("restore", "Restore", () -> windows.unmaximize(t));
-            else m.add("maximize", "Maximise", () -> windows.maximize(t));
-            m.add("minimize", "Minimise", windows.minimized(t) ? null : () -> windows.minimize(t)).line();
+            m.add(R.drawable.ic_snap_left, "Snap left", () -> windows.snap(t, true)).add(R.drawable.ic_snap_right, "Snap right", () -> windows.snap(t, false));
+            if (t.maximized) m.add(R.drawable.ic_restore, "Restore", () -> windows.unmaximize(t));
+            else m.add(R.drawable.ic_maximize, "Maximise", () -> windows.maximize(t));
+            m.add(R.drawable.ic_minimize, "Minimise", windows.minimized(t) ? null : () -> windows.minimize(t)).line();
         } else {
-            m.add("maximize", "Bring to front", () -> windows.front(t));
+            m.add(R.drawable.ic_maximize, "Bring to front", () -> windows.front(t));
         }
         if (a != null) pin(m, a);
-        if (can) m.add("close", "Close", () -> windows.close(t));
+        if (can) m.add(R.drawable.ic_close, "Close", () -> windows.close(t));
         m.show(x, Integer.MAX_VALUE / 2);
     }
 
     void pinMenu(Apps.App a, int x) {
-        ContextMenu m = new ContextMenu(activity).add("maximize", "Open", () -> windows.open(a, false));
+        ContextMenu m = new ContextMenu(activity).add(R.drawable.ic_maximize, "Open", () -> windows.open(a, false));
         pin(m, a);
         m.show(x, Integer.MAX_VALUE / 2);
     }
 
     private void pin(ContextMenu m, Apps.App a) {
-        m.add("pin", has(pinned(), a) ? "Unpin from taskbar" : "Pin to taskbar", () -> flip("pinned", pinned(), a));
+        m.add(R.drawable.ic_pin, has(pinned(), a) ? "Unpin from taskbar" : "Pin to taskbar", () -> flip("pinned", pinned(), a));
     }
 
     void appMenu(Apps.App a, int x, int y) {
-        ContextMenu m = new ContextMenu(activity).add("restore", "Open", () -> windows.open(a, false)).add("maximize", "Open full screen", () -> windows.open(a, true)).line();
+        ContextMenu m = new ContextMenu(activity).add(R.drawable.ic_restore, "Open", () -> windows.open(a, false)).add(R.drawable.ic_maximize, "Open full screen", () -> windows.open(a, true)).line();
         pin(m, a);
-        m.add("desktop", has(onDesktop(), a) ? "Remove from desktop" : "Add to desktop", () -> flip("icons", onDesktop(), a))
-            .add("sliders", "App info", () -> Apps.get(activity).details(a, null)).show(x, y);
+        m.add(R.drawable.ic_desktop, has(onDesktop(), a) ? "Remove from desktop" : "Add to desktop", () -> flip("icons", onDesktop(), a))
+            .add(R.drawable.ic_sliders, "App info", () -> Apps.get(activity).details(a, null)).show(x, y);
     }
 
     private static boolean has(List<Apps.App> list, Apps.App a) {
