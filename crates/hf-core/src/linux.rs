@@ -804,6 +804,7 @@ impl Process {
                 Ready::Epoll(_) => "epoll".into(),
                 Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
                 Ready::Gpu(_) => "gpu".into(),
+                Ready::Bt(_) => "bluetooth".into(),
             };
             format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
         };
@@ -2365,6 +2366,10 @@ impl Process {
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
+                // The Bluetooth controller's serial line: TCGETS, TCSETS(W, F),
+                // TCSBRK, TCXONC and TCFLSH. It is always raw.
+                0x5401 if self.is_bt(fd) => self.write_bytes(a[2], &[0; 36]).map(|_| 0),
+                0x5402..=0x5404 | 0x5409..=0x540b if self.is_bt(fd) => Ok(0),
                 _ => self.vfs.fd(fd).and(Err(ENOTTY)),
             }),
             nr::MEMFD_CREATE => r(self.read_cstr(a[0]).and_then(|name| self.vfs.memfd(&name, a[1]))),
@@ -3930,6 +3935,10 @@ impl Process {
     }
 
     /// Android's `/dev/ashmem` ioctls (`ASHMEM_*`).
+    fn is_bt(&self, fd: i64) -> bool {
+        self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Bt(_)))
+    }
+
     /// Fences: `/dev/goldfish_sync` ('@') and sync files ('>'). Every
     /// fence is signaled (the host's GL work is done when its call returns).
     fn sync_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<i64, i64> {

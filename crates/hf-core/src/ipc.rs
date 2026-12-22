@@ -263,6 +263,8 @@ pub enum Ready {
     Binder(Rc<crate::binder::Ctx>, u64, Option<u64>),
     /// A goldfish pipe connection: readable when the host has answered.
     Gpu(crate::gpu::ConnRef),
+    /// The virtual Bluetooth controller: readable when it has answered.
+    Bt(crate::bt::Ref),
 }
 
 impl Ready {
@@ -298,6 +300,7 @@ impl Ready {
             }
             Ready::Unconnected => POLLOUT,
             Ready::Gpu(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
+            Ready::Bt(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Listen(l) => {
                 if l.borrow().backlog.is_empty() {
                     0
@@ -350,6 +353,7 @@ impl Ready {
             Ready::Timer(t) => t.borrow().gen.wrapping_add(t.borrow().expirations()),
             Ready::Binder(c, ..) => c.gen(),
             Ready::Gpu(c) => c.borrow().replied(),
+            Ready::Bt(c) => c.borrow().gen,
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
         }
     }
@@ -372,6 +376,7 @@ impl Ready {
             (Ready::Timer(a), Ready::Timer(b)) => Rc::ptr_eq(a, b),
             (Ready::Epoll(a), Ready::Epoll(b)) => Rc::ptr_eq(a, b),
             (Ready::Gpu(a), Ready::Gpu(b)) => Rc::ptr_eq(a, b),
+            (Ready::Bt(a), Ready::Bt(b)) => Rc::ptr_eq(a, b),
             (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
             (Ready::Always, Ready::Always) | (Ready::Unconnected, Ready::Unconnected) => true,
             _ => false,
@@ -392,6 +397,7 @@ impl Ready {
             Ready::Epoll(e) => format!("epoll of {:?}", e.borrow().list.iter().filter(|i| i.reportable().is_some()).map(|i| i.ready.kind()).collect::<Vec<_>>()),
             Ready::Binder(c, p, t) => format!("binder ({})", c.describe(*p, *t)),
             Ready::Gpu(_) => "gpu".into(),
+            Ready::Bt(_) => "bluetooth".into(),
         }
     }
 
@@ -420,6 +426,7 @@ impl Ready {
             }
             Ready::Binder(_, p, _) => out.keys.push(crate::binder::key(*p)),
             Ready::Gpu(_) => out.always = true,
+            Ready::Bt(c) => out.keys.push(c.as_ptr() as usize),
             Ready::Epoll(e) => {
                 out.keys.push(e.as_ptr() as usize);
                 if depth < 4 {

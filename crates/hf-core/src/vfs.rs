@@ -136,6 +136,8 @@ pub enum Node {
     Pipe(PipeEnd),
     Sock(Sock),
     Event(Rc<RefCell<EventFd>>),
+    /// `/dev/hvc5`, the virtual Bluetooth controller.
+    Bt(crate::bt::Ref),
     Timer(Rc<RefCell<TimerFd>>),
     Signal(Rc<RefCell<crate::ipc::SignalFd>>),
     /// A BPF map, program or link (see [`crate::bpf`]).
@@ -955,6 +957,10 @@ impl Vfs {
             let node = Node::AddrSpace(Default::default());
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
         }
+        if gpath == crate::bt::PATH {
+            let node = Node::Bt(crate::bt::Controller::new());
+            return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
+        }
         if is_gpu_pipe(&gpath) {
             let node = Node::Gpu(crate::gpu::Conn::new(self.gpu.clone()));
             return self.install(Fd { node, path: gpath, flags, cloexec }, 0);
@@ -1066,6 +1072,7 @@ impl Vfs {
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
             Node::Gpu(c) => Node::Gpu(c.clone()),
+            Node::Bt(c) => Node::Bt(c.clone()),
             Node::AddrSpace(s) => Node::AddrSpace(s.clone()),
             Node::Sync(t) => Node::Sync(*t),
             Node::Epoll(e) => Node::Epoll(e.clone()),
@@ -1165,6 +1172,7 @@ impl Vfs {
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
             Node::Gpu(c) => Ready::Gpu(c.clone()),
+            Node::Bt(c) => Ready::Bt(c.clone()),
             Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
@@ -1275,6 +1283,7 @@ impl Vfs {
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
+            Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) | Node::Image(s, pos) => {
                 let n = s.borrow().read_at(pos.get() as usize, buf);
@@ -1365,6 +1374,7 @@ impl Vfs {
                 Ok(WriteTo::Done(data.len() as i64))
             }
             Node::Gpu(c) => c.borrow_mut().write(data).map(|n| WriteTo::Done(n as i64)),
+            Node::Bt(c) => Ok(WriteTo::Done(c.borrow_mut().write(data) as i64)),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
@@ -1449,7 +1459,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" {
+        if device(&real).is_some() || binder || real == "/dev/ashmem" || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if self.socket_files.borrow().contains_key(&real) {

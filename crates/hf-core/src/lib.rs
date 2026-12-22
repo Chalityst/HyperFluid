@@ -14,6 +14,7 @@
 pub mod asm;
 pub mod bits;
 pub mod bpf;
+pub mod bt;
 pub mod cgroup;
 pub mod decode;
 pub mod elf;
