@@ -522,6 +522,10 @@ pub struct Process {
     /// `/proc/<pid>/oom_score_adj` of each process that opened or was
     /// given one (lmkd and ActivityManager write them): kept text.
     oom_adj: std::collections::HashMap<u64, crate::memory::ShmRef>,
+    /// The mount namespace each process is in (none: `FIRST_NS`), and the
+    /// last one made.
+    mnt_ns: std::collections::HashMap<u64, u64>,
+    last_ns: u64,
     /// The host's clock starts here, and when to look at the window next.
     started: std::time::Instant,
     input_due: u64,
@@ -671,6 +675,11 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
     b
 }
 
+/// The namespaces the system starts with (their inode number).
+const FIRST_NS: u64 = 4_026_531_840;
+/// `unshare` and `clone`: a new mount namespace.
+const CLONE_NEWNS: u64 = 0x2_0000;
+
 /// The lowest address a mapping may have (`vm.mmap_min_addr`).
 const MMAP_MIN_ADDR: u64 = 32768;
 
@@ -700,11 +709,18 @@ fn extended_file(g: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Up to Android 14 the APEXes unpacked under /apex are used as they are.
+/// Later versions always activate each one (see `loopdev`), and their init
+/// starts no service that depends on one until that's done.
+const ODM_PROPS_FLAT_APEX: &str = "ro.apex.updatable=false\n";
+
+/// The Android API level in a /system/build.prop.
+fn sdk_level(build_prop: &str) -> Option<u32> {
+    build_prop.lines().find_map(|l| l.strip_prefix("ro.build.version.sdk="))?.trim().parse().ok()
+}
+
 const ODM_PROPS: &str = "\
 # HyperFluid board properties.
-# The APEXes are already extracted under /apex: there are no loop or
-# device-mapper devices to mount the .apex images with.
-ro.apex.updatable=false
 # /data is a plain host directory: no file-based encryption to unlock
 # (vold would set this when mounting /data; zygote starts on it).
 ro.crypto.state=unencrypted
@@ -762,6 +778,8 @@ impl Process {
             passcred: Default::default(),
             passcred_unbound: Default::default(),
             oom_adj: Default::default(),
+            mnt_ns: Default::default(),
+            last_ns: FIRST_NS,
             ptimers: Default::default(),
             started: std::time::Instant::now(),
             input_due: 0,
@@ -2323,6 +2341,10 @@ impl Process {
                     let list: String = self.vfs.cgroups.borrow().in_group(root, dir, &live).iter().map(|p| format!("{p}\n")).collect();
                     return self.vfs.open_bytes(&g, list.as_bytes(), a[2]);
                 }
+                if let Some(Ok(ns)) = self.proc_link(&g).filter(|_| g.contains("/ns/")) {
+                    // The descriptor stands for the namespace (see SETNS).
+                    return self.vfs.open_bytes(&ns, b"", a[2]);
+                }
                 if let Some(o) = self.oom_file(&g, a[2] & 3 != 0) {
                     return self.vfs.open_shared(&g, o, a[2]);
                 }
@@ -2897,8 +2919,21 @@ impl Process {
                 Flow::Ret(0)
             }
             nr::PIVOT_ROOT => Flow::Ret(0),
-            // Namespaces: there is one of each, so entering or leaving is a no-op.
-            nr::UNSHARE | nr::SETNS => Flow::Ret(0),
+            // Namespaces share one view of the system, but a mount namespace
+            // has an identity: Android's init tells by it whether it has left
+            // the one it started in.
+            nr::UNSHARE => {
+                if a[0] & CLONE_NEWNS != 0 {
+                    self.new_mnt_ns(self.pid);
+                }
+                Flow::Ret(0)
+            }
+            nr::SETNS => r(self.vfs.fd(a[0] as i32 as i64).map(|f| {
+                if let Some(id) = f.path.strip_prefix("mnt:[").and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()) {
+                    self.mnt_ns.insert(self.pid, id);
+                }
+                0
+            })),
             nr::WAITID => self.waitid(a),
             // User and group ids (kept, not enforced on files); limits and
             // priorities are accepted and not kept.
@@ -3807,6 +3842,10 @@ impl Process {
             }
             b.extend_from_slice(extra.as_bytes());
             if g == ODM_BUILD_PROP {
+                let system = self.vfs.read_file("/system/build.prop").unwrap_or_default();
+                if sdk_level(&String::from_utf8_lossy(&system)).is_none_or(|v| v <= 34) {
+                    b.extend_from_slice(ODM_PROPS_FLAT_APEX.as_bytes());
+                }
                 let image = self.vfs.read_file(PRODUCT_BUILD_PROP).unwrap_or_default();
                 let image = String::from_utf8_lossy(&image);
                 let fingerprint = image.lines().find_map(|l| l.strip_prefix("ro.product.build.fingerprint="));
@@ -4019,8 +4058,9 @@ impl Process {
             return None;
         }
         if let Some(ns) = what.strip_prefix("ns/") {
-            // One namespace of each kind, shared by every process.
-            return Some(Ok(format!("{ns}:[4026531840]")));
+            // One namespace of each kind, but for the mount namespaces.
+            let id = if ns == "mnt" { self.mnt_ns.get(&self.pid).copied().unwrap_or(FIRST_NS) } else { FIRST_NS };
+            return Some(Ok(format!("{ns}:[{id}]")));
         }
         if what == "exe" {
             return Some(Ok(self.exe.clone()));
@@ -4532,6 +4572,12 @@ impl Process {
         Flow::Ret(0)
     }
 
+    /// Put process `pid` in a mount namespace of its own.
+    fn new_mnt_ns(&mut self, pid: u64) {
+        self.last_ns += 1;
+        self.mnt_ns.insert(pid, self.last_ns);
+    }
+
     fn fork(&mut self, a: [u64; 6]) -> Flow {
         use clone_flags::*;
         let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
@@ -4563,6 +4609,11 @@ impl Process {
         let mut thread = Thread::new(pid, cpu, clear_tid, self.cur_mask());
         thread.alt = self.threads[self.cur].alt;
         self.vfs.cgroups.borrow_mut().fork(self.pid, pid);
+        if flags & CLONE_NEWNS != 0 {
+            self.new_mnt_ns(pid);
+        } else if let Some(&id) = self.mnt_ns.get(&self.pid) {
+            self.mnt_ns.insert(pid, id);
+        }
         self.waits.runnable.insert(pid);
         self.procs.push(Parked {
             pid,
