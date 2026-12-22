@@ -677,6 +677,12 @@ fn selinux_create(req: &[u8]) -> Vec<u8> {
 
 const ENETUNREACH: i64 = 101;
 const FINIT_MODULE: u64 = 273;
+
+/// `PROT_*` as the processor applies them: there is no write-only memory
+/// (Android's graphics buffers are mapped so, then read).
+fn guest_prot(p: u64) -> u8 {
+    (p & 7) as u8 | if p & 2 != 0 { 1 } else { 0 }
+}
 const EADDRNOTAVAIL: i64 = 99;
 /// The namespaces the system starts with (their inode number).
 const FIRST_NS: u64 = 4_026_531_840;
@@ -2743,7 +2749,7 @@ impl Process {
                 if addr % PAGE != 0 {
                     return Flow::Ret(-EINVAL);
                 }
-                Flow::Ret(if self.m.mem.protect(addr, len, (a[2] & 7) as u8) { 0 } else { -ENOMEM })
+                Flow::Ret(if self.m.mem.protect(addr, len, guest_prot(a[2])) { 0 } else { -ENOMEM })
             }
             nr::MADVISE => {
                 const MADV_DONTNEED: u64 = 4;
@@ -3408,7 +3414,7 @@ impl Process {
         const MAP_FIXED: u64 = 0x10;
         const MAP_ANONYMOUS: u64 = 0x20;
         let (addr, len, flags, fd, off) = (a[0] & crate::memory::TAG_MASK, page_up(a[1]), a[3], a[4] as i64, a[5]);
-        let prot = (a[2] & 7) as u8;
+        let prot = guest_prot(a[2]);
         if len == 0 || off % PAGE != 0 {
             return Err(EINVAL);
         }
