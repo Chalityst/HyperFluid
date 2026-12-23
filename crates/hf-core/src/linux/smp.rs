@@ -142,7 +142,7 @@ impl Process {
 
     /// Free processors go to the threads whose turn it is.
     fn give_out(&mut self, out: &mut dyn Write, budget: &mut u64) -> Result<(), End> {
-        while hv::flying() < hv::cpus() && self.halt.is_none() {
+        while hv::flying() < hv::cpus() && self.halt.is_none() && *budget > 0 {
             self.smp.woke = false;
             if !self.pick_next() {
                 break;
@@ -247,7 +247,7 @@ impl Process {
                 self.count(i, start, budget);
                 self.act(out, res)?
             };
-            if !on || self.smp.used[i] >= SLICE {
+            if !on || self.smp.used[i] >= SLICE || *budget == 0 {
                 self.smp.woke = true;
                 return Ok(());
             }
