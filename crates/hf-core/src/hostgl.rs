@@ -4,6 +4,7 @@
 //! ANGLE from the folder `HF_ANGLE_DIR` names, or from beside `hf.exe`.
 //! `HF_GPU_BACKEND` picks ANGLE's backend: `d3d11` (the default), `warp`
 //! (Direct3D's software renderer: no GPU needed), `vulkan` or `d3d9`.
+//! `HF_GPU_CARD` names a graphics card for `d3d11`, by its LUID in hex.
 //!
 //! One window shows posted frames; every guest context is an EGL context
 //! sharing the root's objects, current on a small pbuffer (guest window
@@ -130,6 +131,7 @@ mod win {
 
     /// Wait for `ns` (less what is under a ms), or until the window has a
     /// message.
+    /// (Or the internet has something: see [`crate::inet`].)
     pub fn wait(ns: u64) {
         static FINE: std::sync::Once = std::sync::Once::new();
         // (Waits are 16 ms steps otherwise: too coarse for 60 frames a second.)
@@ -138,7 +140,14 @@ mod win {
         });
         let ms = (ns / 1_000_000).min(1000) as u32;
         if ms > 0 {
-            unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, 0x04ff, 4) }; // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+            let net = crate::inet::event();
+            let (n, list) = net.as_ref().map_or((0, std::ptr::null()), |e| (1, e as *const Handle));
+            unsafe {
+                // Taken here, the event is set again for `inet::poll`.
+                if MsgWaitForMultipleObjectsEx(n, list, ms, 0x04ff, 4) == 0 && n == 1 {
+                    crate::inet::happened();
+                }
+            } // QS_ALLINPUT, MWMO_INPUTAVAILABLE
         }
     }
 
@@ -384,7 +393,12 @@ mod win {
                     "vulkan" => vec![0x3203, 0x3450, EGL_NONE],
                     "d3d9" => vec![0x3203, 0x3207, EGL_NONE],
                     "warp" => vec![0x3203, 0x3208, 0x3209, 0x320B, EGL_NONE],
-                    _ => vec![0x3203, 0x3208, EGL_NONE],
+                    _ => {
+                        let card = std::env::var("HF_GPU_CARD").ok().and_then(|c| u64::from_str_radix(&c, 16).ok());
+                        // EGL_PLATFORM_ANGLE_D3D_LUID_HIGH_ANGLE, _LOW_ANGLE
+                        let card = card.map_or(vec![], |c| vec![0x34a0, (c >> 32) as i32, 0x34a1, c as i32]);
+                        [vec![0x3203, 0x3208], card, vec![EGL_NONE]].concat()
+                    }
                 };
                 let dpy = get_platform_display(0x3202, std::ptr::null_mut(), attrs.as_ptr());
                 let (mut ma, mut mi) = (0, 0);

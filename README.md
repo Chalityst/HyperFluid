@@ -9,18 +9,21 @@ A high-performance Android emulator written from scratch in Rust.
 > is no Linux kernel in it: HyperFluid itself answers every system call.
 >
 > **You can use it with the mouse and keyboard**, as a phone or as a desktop
-> with apps in windows, both with HyperFluid's own look. There is no internet
-> and no sound yet. ARM64 programs run too, through HyperFluid's own CPU core
+> with apps in windows, both with HyperFluid's own look, and it is on the
+> internet. **HyperFluid Manager** makes and starts as many separate phones as
+> you like. There is no sound yet. ARM64 programs run too, through HyperFluid's own CPU core
 > and JIT, but ARM apps don't run inside x86-64 Android yet.
 
 | Works | Not yet |
 |---|---|
 | Android 17 and 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
 | HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | |
-| Google's own apps, from its Google Play image: Clock, Files, Photos, Chrome and Play Store open | Signing in, the store itself and anything online (no internet yet) |
+| Google's own apps, from its Google Play image: Clock, Files, Photos, Chrome and Play Store open | Installing from the store is untested |
+| Internet over IPv4, through the PC's connection | IPv6, connections from outside to the phone, per-app network limits |
+| Several separate phones, made and started with HyperFluid Manager | |
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
-| Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
+| Java apps and system services, Binder, SELinux in permissive mode | Sound, camera, sensors |
 | Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
 | ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
 | One processor core | Several cores |
@@ -32,13 +35,13 @@ one can be measured and optimized on its own:
 
 1. **CPU core**: AArch64 decoder plus a cached-decode interpreter *(integer, floating point and NEON done, incl. CRC32 and PMULL; half precision and the AES/SHA crypto instructions to do)*
 2. **Linux user mode**: run bionic/Android ELF binaries directly by emulating syscalls (like `qemu-user`)
-   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver work; internet sockets to do)*
+   *(in progress: ELF loading incl. dynamic linker, files, symlinks, pipes, poll, threads, futexes, fork/exec/wait, signal handlers, virtual time, eventfd/timerfd/epoll and Unix sockets with descriptor passing, shared memory (memfd, ashmem, MAP_SHARED), paged memory with copy-on-write fork and enforced mprotect, and the Binder driver and internet sockets work)*
 3. **JIT**: translate hot basic blocks to host x86-64 code *(done for ARM64
    guests on x86-64 hosts)*
 4. **Hypervisor**: run x86-64 Android's code directly on the processor
    *(done on Windows, with one virtual processor; several are being prepared)*
 5. **Android**: bionic, the linker, ART, Binder, the services and the GPU
-   *(boots to the home screen and takes input; network and sound next)*
+   *(boots to the home screen and takes input, and is online; sound next)*
 6. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -56,9 +59,10 @@ crates/
              memory      memory.rs frames.rs
              Linux       linux.rs signal.rs waits.rs ipc.rs vfs.rs pack.rs cgroup.rs bpf.rs netfilter.rs vdso.rs
              Android     binder.rs props.rs logd.rs device.rs (the phone's identity and screen)
-             devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth)
+             devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth), inet.rs netlink.rs (network)
              images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
+  hf-manager/  HyperFluid Manager: makes, sets up and starts instances
 shell/       HyperFluid's interface for Android, built by two scripts:
              src/        the home screens: phone, and desktop with its taskbar
              role/       makes the desktop Android's app for recent apps
@@ -121,6 +125,23 @@ file, `.hfpack`, in the image's folder (about 1.2 GB). Later boots read that
 file, which is much faster on Windows than opening thousands of small ones.
 It is safe to delete while HyperFluid isn't running.
 
+### HyperFluid Manager
+
+`hf-manager.exe`, beside `hf.exe`, makes instances (separate phones) and
+starts them, without a command line:
+
+- For each: a name, CPU cores, memory, graphics card, phone or desktop mode,
+  and a fast or a sharp screen. Android runs on one core in this version, so
+  a higher number of cores is only remembered.
+- The dashboard shows how much memory and processor each one uses.
+- All share Android's files, chosen once in Settings. Each has its own apps,
+  accounts and files, in `%LOCALAPPDATA%\HyperFluid` (or `HF_MANAGER_HOME`),
+  and several can run at once. Deleting one moves it to the Recycle Bin.
+
+An instance's first start takes longer, as on a new phone. Without the
+manager, `HF_DATA=<folder>` keeps a run's own files in that folder instead of
+the image's.
+
 ### Using it
 
 | In the window | Phone mode | Desktop mode |
@@ -169,6 +190,7 @@ own, so an app that looks closely can tell.
 | `HF_DEVICE=generic` | The image's own identity, 720x1280 |
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
+| `HF_NET=0` | No internet |
 | `HF_SHELL=<file>` | HyperFluid's home screen (default: `HyperFluidShell.apk` beside the program; `0`: Android's own) |
 | `HF_THEME=<folder>` | HyperFluid's look for Android itself, built by `shell/build_overlays.py` (default: `HyperFluidTheme` beside the program; `0`: Android's own look) |
 
@@ -194,6 +216,7 @@ own, so an app that looks closely can tell.
 | `HF_DISPLAY=0` | Don't open the window (the guest's clock then runs ahead when idle) |
 | `HF_SCREENSHOT=file.bmp` | Save every frame shown there (slow) |
 | `HF_GPU_BACKEND=d3d11\|d3d9\|vulkan\|warp` | ANGLE's backend (`warp` needs no GPU) |
+| `HF_GPU_CARD=<LUID in hex>` | The graphics card to use, with `d3d11` |
 | `HF_HVSTATS=1` | Where the time went: exits, page faults, the costliest system calls |
 | `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process. Ctrl+F12 in the window prints it at any time |
 | `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |

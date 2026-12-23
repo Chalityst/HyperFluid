@@ -88,6 +88,14 @@ const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </permissions>
 "#;
 
+/// `eth1`'s service (see [`crate::inet`]) only starts on a device that has
+/// this.
+const WIRED: Own = Own {
+    path: "/system/etc/permissions/android.hardware.ethernet.xml",
+    data: b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n    <feature name=\"android.hardware.ethernet\" />\n</permissions>\n",
+    mtime: 0,
+};
+
 /// What the image says the device has and this one doesn't: there is no NFC
 /// chip and no modem, and Android's NFC and phone services would hang and
 /// restart for ever looking for them.
@@ -127,6 +135,9 @@ const NOT_HERE: Own = Own {
 pub fn files(desktop: bool) -> &'static [Own] {
     let mut v: Vec<Own> = if desktop { FILES } else { &[] }.iter().map(|&(path, text)| Own { path, data: text.as_bytes(), mtime: 0 }).collect();
     v.push(NOT_HERE);
+    if crate::inet::on() {
+        v.push(WIRED);
+    }
     if let Some(apk) = chosen("HF_SHELL", "HyperFluidShell.apk") {
         match std::fs::read(&apk) {
             Ok(data) => {
@@ -169,6 +180,61 @@ pub struct Theme {
     props: String,
     /// Changes whenever a file does (empty: no theme).
     stamp: String,
+}
+
+/// Give our boot animation the screen's shape, with the word in the middle:
+/// its sizes are written over those in the (stored) zip, which have room for
+/// four digits. Any other file is left as it is.
+fn fit_animation(zip: &mut [u8], width: u32, height: u32) {
+    let le = |z: &[u8], at: usize, n: usize| (0..n).fold(0, |v, k| v | (z[at + k] as usize) << (8 * k));
+    let mut crcs = std::collections::HashMap::<Vec<u8>, [u8; 4]>::new();
+    let mut size = None;
+    let mut at = 0;
+    while at + 46 <= zip.len() {
+        // A file (its checksum, size, and the lengths of what follows), then,
+        // at the end, the list of them.
+        let (listed, crc, len, name, extra, more) = match &zip[at..at + 4] {
+            b"PK\x03\x04" => (false, 14, 18, 26, 28, 30),
+            b"PK\x01\x02" => (true, 16, 20, 28, 30, 46),
+            _ => return,
+        };
+        let (len, names) = (le(zip, at + len, 4), at + more..at + more + le(zip, at + name, 2));
+        let data = names.end + le(zip, at + extra, 2);
+        let end = if listed { data + le(zip, at + 32, 2) } else { data + len };
+        if end > zip.len() {
+            return;
+        }
+        let name = zip[names].to_vec();
+        if listed {
+            if let Some(c) = crcs.get(&name) {
+                zip[at + crc..at + crc + 4].copy_from_slice(c);
+            }
+        } else if name == b"desc.txt" {
+            let text = String::from_utf8_lossy(&zip[data..end]).into_owned();
+            let mut n = text.split(' ').map_while(|w| (w.len() == 4).then(|| w.parse::<u32>().ok()).flatten());
+            let (Some(w), Some(h)) = (n.next(), n.next()) else { return };
+            // The word takes three quarters of a phone's width, less of a
+            // wide screen's.
+            let (mut cw, mut ch) = (w * 4 / 3, w * 4 / 3 * height / width.max(1));
+            if ch < h * 4 {
+                (cw, ch) = (h * 4 * width / height.max(1), h * 4);
+            }
+            if cw.max(ch) > 9999 || cw < w {
+                return;
+            }
+            size = Some((w, h, cw, ch));
+            zip[data..data + 9].copy_from_slice(format!("{cw:04} {ch:04}").as_bytes());
+        } else if let (b"part0/trim.txt", Some((w, h, cw, ch))) = (&name[..], size) {
+            let line = format!("{w:04}x{h:04}+{:04}+{:04}\n", (cw - w) / 2, (ch - h) / 2);
+            zip[data..end].chunks_exact_mut(line.len()).for_each(|l| l.copy_from_slice(line.as_bytes()));
+        }
+        if !listed && name.ends_with(b".txt") {
+            let sum = zip[data..end].iter().fold(!0u32, |c, &b| (0..8).fold(c ^ b as u32, |c, _| c >> 1 ^ 0xedb8_8320 * (c & 1)));
+            zip[at + crc..at + crc + 4].copy_from_slice(&(!sum).to_le_bytes());
+            crcs.insert(name, (!sum).to_le_bytes());
+        }
+        at = end;
+    }
 }
 
 /// The theme of this run, from the folder `HF_THEME` (`0`: none) or
@@ -225,7 +291,12 @@ impl Theme {
             if e.file_type()?.is_dir() {
                 self.add(&e.path(), &path)?;
             } else {
-                self.files.push(Own { path: path.leak(), data: std::fs::read(e.path())?.leak(), mtime: mtime(&e.path()) });
+                let mut data = std::fs::read(e.path())?;
+                if path == "/product/media/bootanimation.zip" {
+                    let d = crate::device::current();
+                    fit_animation(&mut data, d.width, d.height);
+                }
+                self.files.push(Own { path: path.leak(), data: data.leak(), mtime: mtime(&e.path()) });
             }
         }
         Ok(())
@@ -312,6 +383,39 @@ mod tests {
         booting(&root, false, &none);
         assert!(!cache.join("abc").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_boot_animation_fits_the_screen() {
+        // One file in a stored zip: its own entry, and the list's.
+        let entry = |name: &str, data: &str, listed: bool| {
+            let mut z = if listed { vec![0; 46] } else { vec![0; 30] };
+            let (sig, len, n) = if listed { (b"PK\x01\x02", 20, 28) } else { (b"PK\x03\x04", 18, 26) };
+            z[..4].copy_from_slice(sig);
+            (z[len], z[n]) = (data.len() as u8, name.len() as u8);
+            z.extend(name.bytes());
+            if !listed {
+                z.extend(data.bytes());
+            }
+            z
+        };
+        let files = [("desc.txt", "0480 0160 15\n"), ("part0/trim.txt", "0480x0160+0000+0000\n0480x0160+0000+0000\n")];
+        let zip: Vec<u8> = [false, true].iter().flat_map(|&l| files.iter().flat_map(move |f| entry(f.0, f.1, l))).collect();
+        let has = |z: &[u8], t: &str| z.windows(t.len()).any(|w| w == t.as_bytes());
+        let mut phone = zip.clone();
+        fit_animation(&mut phone, 720, 1560);
+        assert!(has(&phone, "0640 1386 15\n") && has(&phone, &"0480x0160+0080+0613\n".repeat(2)));
+        // The list has the new checksum too.
+        let at = phone.len() - 46 - 14;
+        let first = 30 + 8 + 13;
+        assert_ne!(phone[first + 14..first + 18], [0; 4]);
+        assert_eq!(phone[at + 16..at + 20], phone[first + 14..first + 18]);
+        let mut wide = zip.clone();
+        fit_animation(&mut wide, 1440, 810);
+        assert!(has(&wide, "1137 0640 15\n") && has(&wide, "0480x0160+0328+0240\n"));
+        let mut other = b"zip".to_vec();
+        fit_animation(&mut other, 1, 1);
+        assert_eq!(other, b"zip");
     }
 
     #[test]

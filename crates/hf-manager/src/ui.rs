@@ -1,0 +1,964 @@
+//! The manager's window: the instances as tabs along the top, a menu of the
+//! chosen one's pages at the left, and the page. Every change draws it all
+//! anew; drawing also notes what can be clicked where ([`App::spots`]).
+
+use crate::config::{self, Gpu, Home, Instance, Settings, CORES, RAM_GB};
+use crate::win::{self, Align, Canvas, Handle, RectF};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+const BACK: u32 = 0xff0f_1724;
+const SIDE: u32 = 0xff17_233a;
+const PANEL: u32 = 0xff18_2438;
+const WELL: u32 = 0xff0c_1320;
+const LINE: u32 = 0xff2a_3a56;
+const BLUE: u32 = 0xff2a_6fdb;
+const TEAL: u32 = 0xff2f_c9d0;
+const VIOLET: u32 = 0xff5b_4bf0;
+const TEXT: u32 = 0xffee_f3fb;
+const SOFT: u32 = 0xffb6_c3d8;
+const DIM: u32 = 0xff7c_8ba6;
+const GREEN: u32 = 0xff3a_d29f;
+const RED: u32 = 0xffe2_5563;
+const AMBER: u32 = 0xffe8_b04a;
+
+const TABS: f32 = 46.0;
+const MENU: f32 = 216.0;
+const FOOT: f32 = 40.0;
+/// Seconds of use kept for the graph.
+const HISTORY: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Page {
+    Dashboard,
+    Processor,
+    Graphics,
+    General,
+    Storage,
+    Pc,
+    Settings,
+    New,
+}
+
+/// What a click does.
+#[derive(Clone)]
+enum Act {
+    Choose(PathBuf),
+    Go(Page),
+    Start,
+    Show,
+    Stop,
+    Delete,
+    Set(Instance),
+    Rename,
+    Create,
+    OpenFolder(PathBuf),
+    OpenLog,
+    PickAndroid,
+    PickAngle,
+}
+
+struct Shown {
+    dir: PathBuf,
+    i: Instance,
+    /// Its process, and whether its window is open yet.
+    running: Option<(u32, bool)>,
+}
+
+/// How much of the PC an instance used: each second's share of the whole
+/// processor (0..1), and memory now.
+#[derive(Default)]
+struct Use {
+    pid: u32,
+    last: Option<(Instant, f64)>,
+    cpu: VecDeque<f32>,
+    memory: u64,
+}
+
+struct App {
+    home: Home,
+    settings: Settings,
+    list: Vec<Shown>,
+    chosen: Option<PathBuf>,
+    cards: Vec<(String, u64)>,
+    ram: u32,
+    threads: u32,
+    page: Page,
+    /// The instance being made.
+    draft: Instance,
+    /// The name being typed.
+    name: String,
+    using: HashMap<PathBuf, Use>,
+    /// Size of each instance's files, counted aside; `None` while it is.
+    sizes: Arc<Mutex<HashMap<PathBuf, Option<u64>>>>,
+    spots: Vec<(RectF, Act)>,
+    mouse: (f32, f32),
+    /// How far the tabs are scrolled, and can be.
+    scroll: f32,
+    over: f32,
+    problem: String,
+}
+
+thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+
+pub fn main() {
+    let home = Home::find();
+    let mut settings = home.settings();
+    // What lies beside this program needs no choosing.
+    if settings.android.is_none() {
+        settings.android = beside("android").filter(|d| config::is_android(d));
+    }
+    if settings.angle.is_none() {
+        settings.angle = std::env::var_os("HF_ANGLE_DIR").map(PathBuf::from).filter(|d| config::is_angle(d));
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let mut a = App {
+        home,
+        settings,
+        list: vec![],
+        chosen: None,
+        cards: win::cards(),
+        ram: win::ram_gb(),
+        threads,
+        page: Page::Dashboard,
+        draft: Instance::default(),
+        name: String::new(),
+        using: HashMap::new(),
+        sizes: Default::default(),
+        spots: vec![],
+        mouse: (-1.0, -1.0),
+        scroll: 0.0,
+        over: 0.0,
+        problem: String::new(),
+    };
+    a.refresh();
+    if a.list.is_empty() {
+        a.go(Page::New);
+    }
+    APP.set(Some(a));
+    win::run("HyperFluid Manager", 1080, 760, window);
+}
+
+fn beside(name: &str) -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name(name))
+}
+
+unsafe extern "system" fn window(h: Handle, m: u32, w: usize, l: isize) -> isize {
+    let at = || ((l & 0xffff) as i16 as f32 / win::scale(h), (l >> 16 & 0xffff) as i16 as f32 / win::scale(h));
+    // (Windows calls this from inside a message box or a picker too, which
+    // are open while the app is in use: then only drawing waits.)
+    let with = |f: &mut dyn FnMut(&mut App)| {
+        APP.with(|a| {
+            if let Ok(mut a) = a.try_borrow_mut() {
+                if let Some(a) = a.as_mut() {
+                    f(a);
+                }
+            }
+        })
+    };
+    match m {
+        0x0f => win::paint(h, |c| with(&mut |a| a.draw(c))),
+        0x14 => return 1, // WM_ERASEBKGND: drawn whole
+        0x05 => win::redraw(h),
+        0x02 => unsafe { win::PostQuitMessage(0) },
+        0x24 => {
+            // WM_GETMINMAXINFO: the smallest size, its fourth point
+            let k = win::scale(h);
+            let p = l as *mut i32;
+            unsafe {
+                *p.add(6) = (960.0 * k) as i32;
+                *p.add(7) = (740.0 * k) as i32;
+            }
+        }
+        0x113 => {
+            with(&mut |a| {
+                a.refresh();
+                a.measure();
+            });
+            win::redraw(h);
+        }
+        0x200 => with(&mut |a| {
+            let hot = |a: &App| a.spots.iter().rposition(|s| s.0.has(a.mouse.0, a.mouse.1));
+            let was = hot(a);
+            a.mouse = at();
+            if hot(a) != was {
+                win::redraw(h);
+            }
+        }),
+        0x20 if l & 0xffff == 1 => {
+            // WM_SETCURSOR, over the contents
+            let mut over = false;
+            with(&mut |a| over = a.spots.iter().any(|s| s.0.has(a.mouse.0, a.mouse.1)));
+            if over {
+                win::hand_cursor();
+                return 1;
+            }
+            return unsafe { win::DefWindowProcW(h, m, w, l) };
+        }
+        0x202 => {
+            let (x, y) = at();
+            let mut act = None;
+            with(&mut |a| act = a.spots.iter().rev().find(|s| s.0.has(x, y)).map(|s| s.1.clone()));
+            if let Some(act) = act {
+                perform(h, act);
+            }
+        }
+        0x20a => with(&mut |a| {
+            a.scroll = (a.scroll - (w >> 16) as i16 as f32 * 0.6).clamp(0.0, a.over);
+            win::redraw(h);
+        }),
+        0x102 => {
+            let c = char::from_u32(w as u32).unwrap_or('\0');
+            let mut act = None;
+            with(&mut |a| {
+                let typing = matches!(a.page, Page::New | Page::General);
+                match c {
+                    '\r' if a.page == Page::New => act = Some(Act::Create),
+                    '\r' if typing => act = Some(Act::Rename),
+                    '\x1b' if a.chosen.is_some() => act = Some(Act::Go(Page::Dashboard)),
+                    '\x08' if typing => _ = a.name.pop(),
+                    c if typing && !c.is_control() && a.name.chars().count() < 40 => a.name.push(c),
+                    _ => {}
+                }
+            });
+            if let Some(act) = act {
+                perform(h, act);
+            }
+            win::redraw(h);
+        }
+        _ => return unsafe { win::DefWindowProcW(h, m, w, l) },
+    }
+    0
+}
+
+/// Do what was clicked. Questions are asked with the app put aside.
+fn perform(h: Handle, act: Act) {
+    let Some(mut a) = APP.take() else { return };
+    a.problem.clear();
+    match act {
+        Act::Choose(dir) => {
+            a.chosen = Some(dir);
+            // (A page about the PC or a new instance isn't this one's.)
+            let page = if matches!(a.page, Page::New | Page::Pc | Page::Settings) { Page::Dashboard } else { a.page };
+            a.go(page);
+        }
+        Act::Go(p) => a.go(p),
+        Act::Set(i) if a.page == Page::New => a.draft = i,
+        Act::Set(i) => {
+            if let Some(dir) = a.chosen.clone() {
+                a.keep(&dir, &i);
+            }
+        }
+        Act::Rename => {
+            if let Some((dir, mut i)) = a.current().map(|s| (s.dir.clone(), s.i.clone())) {
+                i.name = a.name.trim().into();
+                if a.name_fits(Some(&dir)) {
+                    a.keep(&dir, &i);
+                }
+            }
+        }
+        Act::Create => {
+            if a.name_fits(None) {
+                a.draft.name = a.name.trim().into();
+                match a.home.create(&a.draft) {
+                    Ok(dir) => {
+                        a.chosen = Some(dir);
+                        a.refresh();
+                        a.go(Page::Dashboard);
+                    }
+                    Err(e) => a.problem = format!("It could not be created: {e}"),
+                }
+            }
+        }
+        Act::Start => {
+            if let Err(e) = a.start() {
+                a.problem = e;
+            }
+        }
+        Act::Show => {
+            if let Some(w) = a.current().and_then(|s| s.running).and_then(|r| win::phone_window(r.0)) {
+                win::show_window(w);
+            }
+        }
+        Act::Stop => {
+            if let Some((dir, pid)) = a.current().and_then(|s| Some((s.dir.clone(), s.running?.0))) {
+                match win::phone_window(pid) {
+                    Some(w) => win::close_window(w),
+                    None if win::ask(h, "This instance is still starting. Stop it anyway?") => {
+                        // (It may have ended, or opened, while being asked.)
+                        match (running(&dir), win::phone_window(pid)) {
+                            (Some(p), None) if p == pid => win::end_process(pid),
+                            (_, Some(w)) => win::close_window(w),
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        Act::Delete => {
+            if let Some((dir, name)) = a.current().map(|s| (s.dir.clone(), s.i.name.clone())) {
+                let text = format!("Delete \"{name}\" with its apps, accounts and files?\n\nIt goes to the Recycle Bin if it fits there; otherwise Windows asks before deleting it for good.");
+                if win::ask(h, &text) {
+                    if running(&dir).is_some() {
+                        a.problem = "It is running: stop it first.".into();
+                    } else if !win::recycle(h, &dir) {
+                        a.problem = format!("\"{name}\" was not deleted.");
+                    }
+                }
+            }
+        }
+        Act::OpenFolder(dir) => _ = Command::new("explorer").arg(dir).spawn(),
+        Act::OpenLog => {
+            if let Some(s) = a.current() {
+                let _ = Command::new("notepad").arg(s.dir.join("log.txt")).spawn();
+            }
+        }
+        Act::PickAndroid => {
+            if let Some(d) = win::pick_folder(h, "Choose the folder with Android's unpacked system (it has a \"system\" folder in it)") {
+                if config::is_android(&d) {
+                    a.settings.android = Some(d);
+                    a.keep_settings();
+                } else {
+                    a.problem = "There is no Android in that folder (no system\\bin\\init).".into();
+                }
+            }
+        }
+        Act::PickAngle => {
+            if let Some(d) = win::pick_folder(h, "Choose the folder with libEGL.dll and libGLESv2.dll") {
+                if config::is_angle(&d) {
+                    a.settings.angle = Some(d);
+                    a.keep_settings();
+                } else {
+                    a.problem = "libEGL.dll and libGLESv2.dll aren't both in that folder.".into();
+                }
+            }
+        }
+    }
+    a.refresh();
+    APP.set(Some(a));
+    win::redraw(h);
+}
+
+/// The process an instance runs as. `running` names it: its number, and
+/// when it was made (numbers are used again).
+fn running(dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(dir.join("running")).ok()?;
+    let (pid, made) = text.split_once(' ')?;
+    let pid = pid.parse().ok()?;
+    (win::process_time(pid)? == made.parse::<u64>().ok()?).then_some(pid)
+}
+
+/// Bytes in a folder.
+fn folder_size(dir: &Path) -> u64 {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.metadata().map_or(0, |m| if m.is_dir() { folder_size(&e.path()) } else { m.len() })).sum()
+}
+
+/// "640 MB", "2.9 GB".
+fn bytes(n: u64) -> String {
+    let mb = n as f64 / (1 << 20) as f64;
+    if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{:.1} GB", mb / 1024.0) }
+}
+
+/// "just now", "5 minutes ago"...
+fn ago(t: SystemTime) -> String {
+    let m = t.elapsed().map_or(0, |d| d.as_secs() / 60);
+    let say = |n: u64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
+    match m {
+        0 => "Just now".into(),
+        1..60 => say(m, "minute"),
+        60..1440 => say(m / 60, "hour"),
+        _ => say(m / 1440, "day"),
+    }
+}
+
+/// A color between two, `t` of the way.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    (0..4).map(|k| ((a >> (8 * k) & 255) as f32 * (1.0 - t) + (b >> (8 * k) & 255) as f32 * t) as u32).enumerate().map(|(k, v)| v << (8 * k)).sum()
+}
+
+fn gpu_name(g: &Gpu) -> String {
+    match g {
+        Gpu::Auto => "Automatic".into(),
+        Gpu::Software => "None".into(),
+        Gpu::Card(n) => n.replace("(R)", "").replace("(TM)", "").split_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
+fn screen_size(i: &Instance) -> String {
+    i.screen().split('@').next().unwrap().replace('x', " × ")
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> RectF {
+    RectF { x, y, w, h }
+}
+
+impl App {
+    fn current(&self) -> Option<&Shown> {
+        self.list.iter().find(|s| Some(&s.dir) == self.chosen.as_ref())
+    }
+
+    fn go(&mut self, p: Page) {
+        self.page = p;
+        if p == Page::New {
+            let names: Vec<_> = self.list.iter().map(|s| s.i.name.clone()).collect();
+            self.name = (1..).map(|n| if n == 1 { "Phone".to_string() } else { format!("Phone {n}") }).find(|n| config::check_name(n, &names).is_ok()).unwrap();
+            self.draft = Instance { ram_gb: if self.ram < 8 { 2 } else { 4 }, ..Default::default() };
+        } else {
+            self.name = self.current().map(|s| s.i.name.clone()).unwrap_or_default();
+        }
+        if let (Page::Dashboard | Page::Storage, Some(dir)) = (p, self.chosen.clone()) {
+            // Count its files aside: there are thousands.
+            let sizes = self.sizes.clone();
+            if sizes.lock().unwrap().insert(dir.clone(), None) != Some(None) {
+                std::thread::spawn(move || {
+                    let n = folder_size(&dir);
+                    sizes.lock().unwrap().insert(dir, Some(n));
+                });
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        let list = self.home.instances();
+        self.list = list.into_iter().map(|(dir, i)| Shown { running: running(&dir).map(|p| (p, win::phone_window(p).is_some())), dir, i }).collect();
+        if self.current().is_none() {
+            self.chosen = self.list.first().map(|s| s.dir.clone());
+            match (&self.chosen, self.page) {
+                (_, Page::New | Page::Pc | Page::Settings) => {}
+                (Some(_), p) => self.go(p),
+                (None, _) => self.go(Page::New),
+            }
+        }
+    }
+
+    /// Note what each running instance uses.
+    fn measure(&mut self) {
+        for s in &self.list {
+            let Some((pid, _)) = s.running else {
+                self.using.remove(&s.dir);
+                continue;
+            };
+            let Some((cpu, memory)) = win::process_use(pid) else { continue };
+            let u = self.using.entry(s.dir.clone()).or_default();
+            if u.pid != pid {
+                *u = Use { pid, ..Default::default() };
+            }
+            let now = Instant::now();
+            if let Some((t, was)) = u.last.replace((now, cpu)) {
+                let share = (cpu - was) / now.duration_since(t).as_secs_f64().max(0.01) / self.threads as f64;
+                u.cpu.push_back(share.clamp(0.0, 1.0) as f32);
+                if u.cpu.len() > HISTORY {
+                    u.cpu.pop_front();
+                }
+            }
+            u.memory = memory;
+        }
+    }
+
+    fn keep(&mut self, dir: &Path, i: &Instance) {
+        if let Err(e) = config::save(dir, i) {
+            self.problem = format!("It could not be saved: {e}");
+        }
+    }
+
+    fn keep_settings(&mut self) {
+        if let Err(e) = self.home.save_settings(&self.settings) {
+            self.problem = format!("The settings could not be saved: {e}");
+        }
+    }
+
+    /// Can the instance at `dir` (`None`: a new one) have the typed name?
+    fn name_fits(&mut self, dir: Option<&PathBuf>) -> bool {
+        let others: Vec<_> = self.list.iter().filter(|s| Some(&s.dir) != dir).map(|s| s.i.name.clone()).collect();
+        let r = config::check_name(&self.name, &others);
+        if let Err(e) = r {
+            self.problem = e.into();
+        }
+        r.is_ok()
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.cards = win::cards();
+        let Some(Shown { dir, i, .. }) = self.current() else { return Ok(()) };
+        if running(dir).is_some() {
+            return Ok(());
+        }
+        let hf = beside("hf.exe").filter(|p| p.is_file()).ok_or("hf.exe must be in the same folder as the manager.")?;
+        let card = match &i.gpu {
+            Gpu::Card(c) => self.cards.iter().find(|x| x.0 == *c).map(|x| x.1),
+            _ => None,
+        };
+        let (args, env) = config::command(i, dir, &self.settings, card)?;
+        let log = fs::File::create(dir.join("log.txt")).map_err(|e| format!("Its log could not be written: {e}"))?;
+        let err = log.try_clone().map_err(|e| e.to_string())?;
+        // CREATE_NO_WINDOW: its console, not the phone's window.
+        let child = Command::new(hf).args(args).envs(env).current_dir(dir).stdin(std::process::Stdio::null()).stdout(log).stderr(err).creation_flags(0x0800_0000).spawn();
+        let mut child = child.map_err(|e| format!("hf.exe did not start: {e}"))?;
+        let made = win::process_time(child.id()).ok_or("The instance stopped at once. See its log.")?;
+        if let Err(e) = fs::write(dir.join("running"), format!("{} {made}", child.id())) {
+            // It could be neither shown nor stopped, and be started twice.
+            let _ = child.kill();
+            return Err(format!("It could not be started: {e}"));
+        }
+        Ok(())
+    }
+
+    fn hot(&self, r: RectF) -> bool {
+        r.has(self.mouse.0, self.mouse.1)
+    }
+
+    /// A rounded button: filled, or only outlined.
+    fn button(&mut self, c: &Canvas, r: RectF, label: &str, color: u32, filled: bool, act: Act) {
+        let hot = self.hot(r);
+        if filled {
+            c.fill(r, r.h / 2.0, if hot { mix(color, 0xffff_ffff, 0.14) } else { color });
+        } else {
+            c.fill(r, r.h / 2.0, if hot { mix(PANEL, color, 0.3) } else { PANEL });
+            c.outline(r, r.h / 2.0, color, 1.2);
+        }
+        c.text(label, r, 13.0, true, TEXT, Align::Center, false);
+        self.spots.push((r, act));
+    }
+
+    fn draw(&mut self, c: &Canvas) {
+        self.spots.clear();
+        c.fill(rect(-4.0, -4.0, c.w + 8.0, c.h + 8.0), 0.0, BACK);
+        self.draw_menu(c);
+        self.draw_tabs(c);
+        let area = rect(MENU + 28.0, TABS + 24.0, c.w - MENU - 56.0, c.h - TABS - FOOT - 24.0);
+        match self.page {
+            Page::New => self.draw_new(c, area),
+            Page::Pc => self.draw_pc(c, area),
+            Page::Settings => self.draw_settings(c, area),
+            page => {
+                let Some(s) = self.current() else { return };
+                let (dir, i, run) = (s.dir.clone(), s.i.clone(), s.running);
+                let body = self.draw_head(c, area, &i, run);
+                match page {
+                    Page::Dashboard => self.draw_dashboard(c, body, &dir, &i, run),
+                    Page::Processor => {
+                        let y = self.processor(c, body, &i);
+                        self.later(c, body.x, y, run.is_some());
+                    }
+                    Page::Graphics => {
+                        let y = self.graphics(c, body, &i);
+                        self.later(c, body.x, y, run.is_some());
+                    }
+                    Page::General => self.draw_general(c, body, &i, run),
+                    _ => self.draw_storage(c, body, &dir, run),
+                }
+            }
+        }
+        self.draw_foot(c);
+        if !self.problem.is_empty() {
+            let r = rect(MENU + 28.0, c.h - FOOT - 56.0, c.w - MENU - 56.0, 42.0);
+            c.fill(r, 3.0, 0xff3d_1f2c);
+            c.fill(rect(r.x, r.y, 3.0, r.h), 0.0, RED);
+            c.text(&self.problem, rect(r.x + 18.0, r.y, r.w - 36.0, r.h), 13.0, false, TEXT, Align::Left, false);
+        }
+    }
+
+    fn draw_tabs(&mut self, c: &Canvas) {
+        c.fill(rect(0.0, 0.0, c.w, TABS), 0.0, WELL);
+        let end = c.w - 130.0;
+        let mut x = 12.0 - self.scroll;
+        for s in &self.list {
+            let name = &s.i.name;
+            let state = match s.running {
+                None => ("Off", DIM),
+                Some((_, false)) => ("Starting", AMBER),
+                Some((_, true)) => ("On", GREEN),
+            };
+            // (Drawn out of sight, to learn the widths.)
+            let wide = |t: &str, bold| c.text(t, rect(-4000.0, 0.0, 170.0, 20.0), 13.0, bold, TEXT, Align::Left, false);
+            let (n, m) = (wide(name, true), wide(state.0, false));
+            let r = rect(x, 0.0, n + m + 58.0, TABS);
+            let on = Some(&s.dir) == self.chosen.as_ref() && self.page != Page::New;
+            if r.x < end {
+                let hot = r.has(self.mouse.0, self.mouse.1);
+                c.text(name, rect(r.x + 14.0, 0.0, n + 4.0, TABS), 13.0, true, if on || hot { TEXT } else { SOFT }, Align::Left, false);
+                c.arc(r.x + n + 30.0, TABS / 2.0 + 0.5, 4.0, 2.2, 0.0, 360.0, state.1);
+                c.text(state.0, rect(r.x + n + 41.0, 0.0, m + 4.0, TABS), 13.0, false, if on { SOFT } else { DIM }, Align::Left, false);
+                if on {
+                    c.blend(rect(r.x + 8.0, TABS - 3.0, r.w - 16.0, 3.0), 0.0, BLUE, TEAL);
+                }
+                c.fill(rect(r.x + r.w, 15.0, 1.0, TABS - 30.0), 0.0, LINE);
+                self.spots.push((rect(r.x, r.y, r.w.min(end - r.x), r.h), Act::Choose(s.dir.clone())));
+            }
+            x += r.w + 1.0;
+        }
+        self.over = (x + self.scroll - end).max(0.0);
+        self.scroll = self.scroll.min(self.over);
+        c.fill(rect(end, 0.0, c.w - end, TABS), 0.0, WELL);
+        self.button(c, rect(c.w - 122.0, 9.0, 106.0, 28.0), "+  New", BLUE, self.page == Page::New, Act::Go(Page::New));
+    }
+
+    fn draw_menu(&mut self, c: &Canvas) {
+        c.fill(rect(0.0, TABS, MENU, c.h - TABS), 0.0, SIDE);
+        let mut y = TABS + 26.0;
+        let instance = [("Dashboard", Page::Dashboard), ("Processor and memory", Page::Processor), ("Graphics and screen", Page::Graphics), ("Name and mode", Page::General), ("Storage", Page::Storage)];
+        let program = [("This PC", Page::Pc), ("Settings", Page::Settings)];
+        for (title, items) in [("INSTANCE", &instance[..]), ("PROGRAM", &program[..])] {
+            if title == "INSTANCE" && self.list.is_empty() {
+                continue;
+            }
+            c.text(title, rect(22.0, y, 180.0, 20.0), 11.0, true, DIM, Align::Left, false);
+            y += 26.0;
+            for &(label, page) in items {
+                let r = rect(0.0, y, MENU, 32.0);
+                let on = self.page == page;
+                if on {
+                    c.blend(r, 0.0, BLUE, mix(BLUE, SIDE, 0.45));
+                } else if self.hot(r) {
+                    c.fill(r, 0.0, mix(SIDE, BLUE, 0.25));
+                }
+                c.text(label, rect(28.0, y, MENU - 40.0, r.h), 13.5, on, if on { TEXT } else { SOFT }, Align::Left, false);
+                self.spots.push((r, Act::Go(page)));
+                y += 32.0;
+            }
+            y += 24.0;
+        }
+    }
+
+    fn draw_foot(&mut self, c: &Canvas) {
+        let y = c.h - FOOT;
+        c.fill(rect(0.0, y, c.w, FOOT), 0.0, WELL);
+        let on = self.list.iter().filter(|s| s.running.is_some()).count();
+        let n = self.list.len();
+        c.text(&format!("{n} instance{}, {on} running", if n == 1 { "" } else { "s" }), rect(22.0, y, 300.0, FOOT), 12.0, false, SOFT, Align::Left, false);
+        c.text(concat!("HyperFluid ", env!("CARGO_PKG_VERSION")), rect(c.w - 222.0, y, 200.0, FOOT), 12.0, false, DIM, Align::Right, false);
+    }
+
+    /// The instance's name and its buttons. Returns what is left below.
+    fn draw_head(&mut self, c: &Canvas, a: RectF, i: &Instance, run: Option<(u32, bool)>) -> RectF {
+        let (w, h) = if i.desktop { (30.0, 20.0) } else { (16.0, 28.0) };
+        let icon = rect(a.x + 15.0 - w / 2.0, a.y + 18.0 - h / 2.0, w, h);
+        c.outline(icon, 3.0, TEAL, 1.8);
+        c.fill(rect(icon.x + w / 2.0 - 3.0, icon.y + h - 4.5, 6.0, 1.5), 0.0, TEAL);
+        let n = c.text(&i.name, rect(a.x + 42.0, a.y, a.w - 380.0, 36.0), 21.0, true, TEXT, Align::Left, false);
+        let system = self.settings.android.as_deref().and_then(config::android_version).unwrap_or("No Android chosen".into());
+        c.fill(rect(a.x + 42.0 + n + 12.0, a.y + 12.0, 1.0, 14.0), 0.0, LINE);
+        c.text(&system, rect(a.x + 42.0 + n + 24.0, a.y + 1.0, 160.0, 36.0), 13.0, false, DIM, Align::Left, false);
+        let right = a.x + a.w;
+        match run {
+            None if self.settings.android.is_none() => self.button(c, rect(right - 170.0, a.y + 2.0, 170.0, 32.0), "Choose Android's files", BLUE, true, Act::PickAndroid),
+            None => self.button(c, rect(right - 120.0, a.y + 2.0, 120.0, 32.0), "Start", BLUE, true, Act::Start),
+            Some((_, open)) => {
+                self.button(c, rect(right - 100.0, a.y + 2.0, 100.0, 32.0), "Stop", RED, false, Act::Stop);
+                if open {
+                    self.button(c, rect(right - 230.0, a.y + 2.0, 120.0, 32.0), "Show window", BLUE, true, Act::Show);
+                }
+            }
+        }
+        rect(a.x, a.y + 54.0, a.w, a.h - 54.0)
+    }
+
+    fn draw_dashboard(&mut self, c: &Canvas, a: RectF, dir: &Path, i: &Instance, run: Option<(u32, bool)>) {
+        let u = self.using.get(dir);
+        let p = rect(a.x, a.y, a.w, 236.0);
+        c.fill(p, 3.0, PANEL);
+        // Memory, as a ring.
+        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 160.0, 22.0), 13.5, true, TEXT, Align::Left, false);
+        let (x, y, r) = (p.x + 126.0, p.y + 134.0, 72.0);
+        c.arc(x, y, r, 11.0, 0.0, 360.0, 0xff24_3450);
+        let used = u.map_or(0, |u| u.memory);
+        let part = (used as f32 / ((i.ram_gb as u64) << 30) as f32).min(1.0);
+        let steps = (part * 90.0).ceil() as u32;
+        for k in 0..steps {
+            // (Each a little longer, so that no gaps show.)
+            c.arc(x, y, r, 11.0, k as f32 * 4.0, 4.6f32.min(part * 360.0 - k as f32 * 4.0 + 0.6), mix(VIOLET, TEAL, k as f32 / steps as f32));
+        }
+        let (top, big, low) = match run {
+            None => ("Off", "—".to_string(), format!("{} GB when on", i.ram_gb)),
+            Some((_, open)) => (if open { "In use" } else { "Starting" }, bytes(used), format!("of {} GB", i.ram_gb)),
+        };
+        c.text(top, rect(x - 60.0, y - 38.0, 120.0, 18.0), 12.0, false, SOFT, Align::Center, false);
+        c.text(&big, rect(x - 64.0, y - 19.0, 128.0, 34.0), 23.0, true, TEXT, Align::Center, false);
+        c.text(&low, rect(x - 60.0, y + 17.0, 120.0, 18.0), 12.0, false, DIM, Align::Center, false);
+        // The processor, over time.
+        let g = rect(p.x + 270.0, p.y + 52.0, p.w - 270.0 - 24.0, 140.0);
+        c.text("Processor", rect(g.x, p.y + 14.0, 160.0, 22.0), 13.5, true, TEXT, Align::Left, false);
+        let cpu = u.map(|u| &u.cpu).filter(|v| !v.is_empty());
+        let now = cpu.map_or("—".into(), |v| format!("{:.0}% of this PC", v[v.len() - 1] * 100.0));
+        c.text(&now, rect(g.x + g.w - 200.0, p.y + 14.0, 200.0, 22.0), 13.5, true, TEAL, Align::Right, false);
+        // The scale fits what is shown: 25, 50 or 100%.
+        let most = cpu.map_or(0.0, |v| v.iter().cloned().fold(0.0, f32::max));
+        let scale = [0.25, 0.5, 1.0].into_iter().find(|s| most <= *s).unwrap_or(1.0);
+        for k in 0..=2 {
+            let y = g.y + g.h * k as f32 / 2.0;
+            c.fill(rect(g.x + 38.0, y, g.w - 38.0, 1.0), 0.0, LINE);
+            c.text(&format!("{:.0}%", scale * 50.0 * (2 - k) as f32), rect(g.x, y - 9.0, 32.0, 18.0), 11.0, false, DIM, Align::Left, false);
+        }
+        if let Some(v) = cpu {
+            let w = g.w - 38.0;
+            let points: Vec<_> = v.iter().enumerate().map(|(k, s)| (g.x + g.w - (v.len() - 1 - k) as f32 * w / (HISTORY - 1) as f32, g.y + g.h * (1.0 - s / scale))).collect();
+            if points.len() > 1 {
+                c.graph(&points, g.y + g.h, TEAL, 0x302f_c9d0);
+            }
+            let &(px, py) = points.last().unwrap();
+            c.fill(rect(px - 3.5, py - 3.5, 7.0, 7.0), 3.5, TEXT);
+        } else {
+            c.fill(rect(g.x + g.w / 2.0 - 100.0, g.y + g.h / 2.0 - 12.0, 238.0, 24.0), 0.0, PANEL);
+            c.text(if run.is_some() { "Measuring…" } else { "The graph appears when it is on." }, rect(g.x + 38.0, g.y, g.w - 38.0, g.h), 13.0, false, DIM, Align::Center, false);
+        }
+        c.text("2 minutes ago", rect(g.x + 38.0, g.y + g.h + 6.0, 120.0, 18.0), 11.0, false, DIM, Align::Left, false);
+        c.text("Now", rect(g.x + g.w - 80.0, g.y + g.h + 6.0, 80.0, 18.0), 11.0, false, DIM, Align::Right, false);
+
+        // Its share of the PC.
+        let y = p.y + p.h + 22.0;
+        c.text("Its share of this PC", rect(a.x, y, 300.0, 22.0), 13.5, true, TEXT, Align::Left, false);
+        let w = (a.w - 24.0) / 2.0;
+        let shares = [
+            ("Processor", format!("{} of {} cores", i.cores, self.threads), i.cores as f32 / self.threads as f32, BLUE),
+            ("Memory", format!("{} of {} GB", i.ram_gb, self.ram), i.ram_gb as f32 / self.ram as f32, TEAL),
+        ];
+        for (k, (label, value, part, color)) in shares.into_iter().enumerate() {
+            let x = a.x + k as f32 * (w + 24.0);
+            c.text(label, rect(x, y + 28.0, w, 18.0), 12.0, false, DIM, Align::Left, false);
+            let r = rect(x, y + 48.0, w, 24.0);
+            c.fill(r, 2.0, 0xff24_3450);
+            c.blend(rect(r.x, r.y, r.w * part.min(1.0), r.h), 2.0, mix(color, BACK, 0.25), color);
+            c.text(&value, rect(r.x + 10.0, r.y, r.w - 20.0, r.h), 12.0, true, TEXT, Align::Left, false);
+        }
+
+        // What else it is set to.
+        let y = y + 92.0;
+        let size = match self.sizes.lock().unwrap().get(dir) {
+            Some(Some(n)) => bytes(*n),
+            _ => "Counting…".into(),
+        };
+        let last = fs::metadata(dir.join("running")).and_then(|m| m.modified()).map_or("Never".into(), ago);
+        let tiles = [("Graphics card", gpu_name(&i.gpu), Page::Graphics), ("Screen", screen_size(i), Page::Graphics), ("Storage", size, Page::Storage), ("Last start", last, Page::Storage)];
+        let w = (a.w - 36.0) / 4.0;
+        for (k, (label, value, page)) in tiles.into_iter().enumerate() {
+            let r = rect(a.x + k as f32 * (w + 12.0), y, w, 66.0);
+            c.fill(r, 3.0, if self.hot(r) { mix(PANEL, BLUE, 0.25) } else { PANEL });
+            c.text(&format!("{label}  ›"), rect(r.x + 14.0, r.y + 10.0, w - 24.0, 18.0), 12.0, false, SOFT, Align::Left, false);
+            c.text(&value, rect(r.x + 14.0, r.y + 32.0, w - 24.0, 22.0), 14.5, true, TEXT, Align::Left, false);
+            self.spots.push((r, Act::Go(page)));
+        }
+    }
+
+    /// Settings of a running instance count from its next start.
+    fn later(&self, c: &Canvas, x: f32, y: f32, on: bool) {
+        if on {
+            c.fill(rect(x, y + 7.0, 6.0, 6.0), 3.0, AMBER);
+            c.text("It is running: changes take effect the next time it starts.", rect(x + 14.0, y, 500.0, 20.0), 12.5, false, AMBER, Align::Left, false);
+        }
+    }
+
+    /// A scale with stops: (label, what choosing it gives; `None`: it can't
+    /// be).
+    fn scale(&mut self, c: &Canvas, r: RectF, stops: Vec<(String, Option<Instance>)>, on: usize) {
+        let (x, w, y) = (r.x + 14.0, r.w - 28.0, r.y + 14.0);
+        let step = w / (stops.len() - 1) as f32;
+        c.fill(rect(x, y - 3.0, w, 6.0), 3.0, 0xff24_3450);
+        c.blend(rect(x, y - 3.0, (step * on as f32).max(6.0), 6.0), 3.0, BLUE, TEAL);
+        for (k, (label, to)) in stops.into_iter().enumerate() {
+            let at = x + step * k as f32;
+            let spot = rect(at - step.min(90.0) / 2.0, r.y - 6.0, step.min(90.0), 58.0);
+            let hot = to.is_some() && self.hot(spot);
+            if k == on {
+                c.fill(rect(at - 10.0, y - 10.0, 20.0, 20.0), 10.0, TEAL);
+                c.fill(rect(at - 6.0, y - 6.0, 12.0, 12.0), 6.0, TEXT);
+            } else {
+                let s = if hot { 7.0 } else { 5.0 };
+                c.fill(rect(at - s, y - s, s * 2.0, s * 2.0), s, if to.is_none() { 0xff24_3450 } else if k < on { TEAL } else { 0xff4a_5f85 });
+            }
+            c.text(&label, rect(at - 45.0, y + 16.0, 90.0, 20.0), 13.0, k == on, if k == on { TEXT } else if to.is_none() { 0xff47_546c } else { SOFT }, Align::Center, false);
+            if let Some(i) = to {
+                self.spots.push((spot, Act::Set(i)));
+            }
+        }
+    }
+
+    fn processor(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
+        let with = |f: &dyn Fn(&mut Instance)| {
+            let mut n = i.clone();
+            f(&mut n);
+            n
+        };
+        let p = rect(a.x, a.y, a.w, 146.0);
+        c.fill(p, 3.0, PANEL);
+        c.text("CPU cores", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text(&format!("This PC has {}", self.threads), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right, false);
+        let stops = CORES.iter().map(|&n| (n.to_string(), (n <= self.threads).then(|| with(&|i| i.cores = n)))).collect();
+        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, CORES.iter().position(|n| *n == i.cores).unwrap());
+        c.text("Android runs on 1 core in this version. A higher choice is kept for when more work.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, AMBER, Align::Left, false);
+        let p = rect(a.x, a.y + 158.0, a.w, 146.0);
+        c.fill(p, 3.0, PANEL);
+        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text(&format!("This PC has {} GB", self.ram), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right, false);
+        let stops = RAM_GB.iter().map(|&n| (format!("{n} GB"), (n < self.ram).then(|| with(&|i| i.ram_gb = n)))).collect();
+        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, RAM_GB.iter().position(|n| *n == i.ram_gb).unwrap());
+        c.text("Android 17 is best with 4 GB or more.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        p.y + p.h + 16.0
+    }
+
+    /// One of several: a row with a mark, a name and what it means.
+    fn option(&mut self, c: &Canvas, r: RectF, label: &str, note: &str, on: bool, to: Instance) {
+        if on {
+            c.fill(r, 3.0, mix(PANEL, BLUE, 0.35));
+            c.fill(rect(r.x, r.y, 3.0, r.h), 0.0, TEAL);
+        } else {
+            c.fill(r, 3.0, if self.hot(r) { mix(PANEL, BLUE, 0.18) } else { PANEL });
+        }
+        let y = r.y + r.h / 2.0;
+        c.arc(r.x + 24.0, y, 6.5, 1.6, 0.0, 360.0, if on { TEAL } else { DIM });
+        if on {
+            c.fill(rect(r.x + 20.5, y - 3.5, 7.0, 7.0), 3.5, TEAL);
+        }
+        let n = c.text(label, rect(r.x + 44.0, r.y, r.w - 56.0, r.h), 13.5, true, TEXT, Align::Left, false);
+        // (Not cut short: whole or not at all.)
+        if c.text(note, rect(-4000.0, 0.0, 900.0, 20.0), 12.0, false, DIM, Align::Left, false) < r.w - 74.0 - n {
+            c.text(note, rect(r.x + 44.0 + n + 14.0, r.y, r.w - 58.0 - n, r.h), 12.0, false, DIM, Align::Left, false);
+        }
+        self.spots.push((r, Act::Set(to)));
+    }
+
+    fn graphics(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
+        let mut y = a.y;
+        c.text("Graphics card", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        y += 30.0;
+        let mut all = vec![("Automatic".to_string(), "The one Windows prefers", Gpu::Auto)];
+        all.extend(self.cards.iter().map(|x| (gpu_name(&Gpu::Card(x.0.clone())), "", Gpu::Card(x.0.clone()))));
+        if matches!(&i.gpu, Gpu::Card(n) if !self.cards.iter().any(|x| x.0 == *n)) {
+            all.push((gpu_name(&i.gpu), "Not in this PC any more", i.gpu.clone()));
+        }
+        all.push(("None".into(), "Drawn by the processor: slow, but works everywhere", Gpu::Software));
+        for (name, note, gpu) in all {
+            let on = i.gpu == gpu;
+            self.option(c, rect(a.x, y, a.w, 40.0), &name, note, on, Instance { gpu, ..i.clone() });
+            y += 44.0;
+        }
+        y += 18.0;
+        c.text("Screen", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        y += 30.0;
+        let w = (a.w - 8.0) / 2.0;
+        for (k, (name, sharp)) in [("Fast", false), ("Sharp", true)].into_iter().enumerate() {
+            let to = Instance { sharp, ..i.clone() };
+            self.option(c, rect(a.x + k as f32 * (w + 8.0), y, w, 40.0), name, &format!("{} pixels", screen_size(&to)), i.sharp == sharp, to);
+        }
+        y + 56.0
+    }
+
+    fn mode(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
+        c.text("Mode", rect(a.x, a.y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        let w = (a.w - 8.0) / 2.0;
+        for (k, (name, note, desktop)) in [("Phone", "Upright, one app at a time", false), ("Desktop", "Wide, apps in windows", true)].into_iter().enumerate() {
+            self.option(c, rect(a.x + k as f32 * (w + 8.0), a.y + 30.0, w, 40.0), name, note, i.desktop == desktop, Instance { desktop, ..i.clone() });
+        }
+        a.y + 86.0
+    }
+
+    fn name_field(&mut self, c: &Canvas, x: f32, y: f32, w: f32) {
+        c.text("Name", rect(x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        let r = rect(x, y + 30.0, w, 40.0);
+        c.fill(r, 3.0, WELL);
+        c.outline(r, 3.0, BLUE, 1.3);
+        let n = if self.name.is_empty() { 0.0 } else { c.text(&self.name, rect(r.x + 14.0, r.y, r.w - 28.0, r.h), 14.5, false, TEXT, Align::Left, false) };
+        c.fill(rect(r.x + 15.0 + n, r.y + 11.0, 1.4, 18.0), 0.0, TEAL);
+    }
+
+    fn draw_general(&mut self, c: &Canvas, a: RectF, i: &Instance, run: Option<(u32, bool)>) {
+        self.name_field(c, a.x, a.y, 380.0);
+        if self.name.trim() != i.name {
+            self.button(c, rect(a.x + 396.0, a.y + 34.0, 100.0, 32.0), "Rename", BLUE, true, Act::Rename);
+        }
+        let y = self.mode(c, rect(a.x, a.y + 94.0, a.w, 0.0), i);
+        self.later(c, a.x, y, run.is_some());
+    }
+
+    fn draw_storage(&mut self, c: &Canvas, a: RectF, dir: &Path, run: Option<(u32, bool)>) {
+        let p = rect(a.x, a.y, a.w, 118.0);
+        c.fill(p, 3.0, PANEL);
+        c.text("Apps, accounts and files", rect(p.x + 20.0, p.y + 14.0, 300.0, 20.0), 12.5, false, SOFT, Align::Left, false);
+        let size = match self.sizes.lock().unwrap().get(dir) {
+            Some(Some(n)) => bytes(*n),
+            _ => "Counting…".into(),
+        };
+        c.text(&size, rect(p.x + 20.0, p.y + 36.0, 300.0, 36.0), 25.0, true, TEXT, Align::Left, false);
+        c.text(&dir.display().to_string(), rect(p.x + 20.0, p.y + 82.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        let right = p.x + p.w - 20.0;
+        self.button(c, rect(right - 120.0, p.y + 20.0, 120.0, 32.0), "Open folder", BLUE, false, Act::OpenFolder(dir.to_path_buf()));
+        if dir.join("log.txt").is_file() {
+            self.button(c, rect(right - 250.0, p.y + 20.0, 120.0, 32.0), "Open log", BLUE, false, Act::OpenLog);
+        }
+        let p = rect(a.x, p.y + p.h + 12.0, a.w, 78.0);
+        c.fill(p, 3.0, PANEL);
+        c.text("Delete this instance", rect(p.x + 20.0, p.y + 16.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text(if run.is_some() { "Stop it first." } else { "Its apps, accounts and files go to the Recycle Bin. Other instances are not touched." }, rect(p.x + 20.0, p.y + 40.0, p.w - 180.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        if run.is_none() {
+            self.button(c, rect(p.x + p.w - 120.0, p.y + 23.0, 100.0, 32.0), "Delete", RED, false, Act::Delete);
+        }
+    }
+
+    fn title(&self, c: &Canvas, a: RectF, title: &str) {
+        c.text(title, rect(a.x, a.y, a.w, 36.0), 21.0, true, TEXT, Align::Left, false);
+    }
+
+    fn draw_new(&mut self, c: &Canvas, a: RectF) {
+        self.title(c, a, "New instance");
+        let i = self.draft.clone();
+        let y = a.y + 48.0;
+        let w = (a.w - 24.0) / 2.0;
+        self.name_field(c, a.x, y, w);
+        let _ = self.mode(c, rect(a.x + w + 24.0, y, w, 0.0), &i);
+        let y = self.processor(c, rect(a.x, y + 86.0, a.w, 0.0), &i);
+        c.text("Graphics card", rect(a.x, y - 4.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        let all: Vec<_> = [Gpu::Auto].into_iter().chain(self.cards.iter().map(|x| Gpu::Card(x.0.clone()))).chain([Gpu::Software]).collect();
+        let w = (a.w - 8.0 * (all.len() - 1) as f32) / all.len() as f32;
+        for (k, gpu) in all.into_iter().enumerate() {
+            self.option(c, rect(a.x + k as f32 * (w + 8.0), y + 24.0, w, 40.0), &gpu_name(&gpu), "", i.gpu == gpu, Instance { gpu, ..i.clone() });
+        }
+        let y = y + 48.0;
+        self.button(c, rect(a.x, y + 32.0, 130.0, 34.0), "Create", BLUE, true, Act::Create);
+        if self.chosen.is_some() {
+            self.button(c, rect(a.x + 142.0, y + 32.0, 110.0, 34.0), "Cancel", BLUE, false, Act::Go(Page::Dashboard));
+        }
+    }
+
+    fn draw_pc(&mut self, c: &Canvas, a: RectF) {
+        self.title(c, a, "This PC");
+        let on: u32 = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.i.ram_gb).sum();
+        let mut rows = vec![("Processor".to_string(), format!("{} threads", self.threads)), ("Memory".into(), format!("{} GB", self.ram)), ("Given to running instances".into(), format!("Up to {on} GB"))];
+        rows.extend(self.cards.iter().enumerate().map(|(k, x)| (format!("Graphics card {}", k + 1), x.0.clone())));
+        for (k, (label, value)) in rows.into_iter().enumerate() {
+            let r = rect(a.x, a.y + 54.0 + k as f32 * 46.0, a.w, 42.0);
+            c.fill(r, 3.0, PANEL);
+            c.text(&label, rect(r.x + 20.0, r.y, 220.0, r.h), 13.0, false, SOFT, Align::Left, false);
+            c.text(&value, rect(r.x + 250.0, r.y, r.w - 270.0, r.h), 13.5, true, TEXT, Align::Left, false);
+        }
+    }
+
+    fn draw_settings(&mut self, c: &Canvas, a: RectF) {
+        self.title(c, a, "Settings");
+        let android = self.settings.android.clone();
+        let angle = self.settings.angle.clone();
+        let version = android.as_deref().and_then(config::android_version).map_or(String::new(), |v| v + ". ");
+        let near = beside("").is_some_and(|d| config::is_angle(&d));
+        let rows = [
+            ("Android's files", format!("{version}All instances share them; each keeps its own apps and data."), android, "Not chosen", Act::PickAndroid),
+            ("Graphics files (ANGLE)", "libEGL.dll and libGLESv2.dll. Nothing is drawn without them.".to_string(), angle, if near { "Beside the program" } else { "Not chosen" }, Act::PickAngle),
+        ];
+        let mut y = a.y + 54.0;
+        for (title, note, dir, none, act) in rows {
+            let r = rect(a.x, y, a.w, 98.0);
+            c.fill(r, 3.0, PANEL);
+            let w = r.w - 170.0;
+            c.text(title, rect(r.x + 20.0, y + 13.0, w, 22.0), 14.0, true, TEXT, Align::Left, false);
+            c.text(&dir.map_or(none.into(), |d| d.display().to_string()), rect(r.x + 20.0, y + 38.0, w, 20.0), 13.0, false, SOFT, Align::Left, false);
+            c.text(&note, rect(r.x + 20.0, y + 63.0, w, 20.0), 12.0, false, DIM, Align::Left, false);
+            self.button(c, rect(r.x + r.w - 120.0, y + 33.0, 100.0, 32.0), "Choose", BLUE, false, act);
+            y += 110.0;
+        }
+        c.text(&format!("Instances are kept in {}", self.home.0.display()), rect(a.x, y + 4.0, a.w, 20.0), 12.0, false, DIM, Align::Left, false);
+    }
+}

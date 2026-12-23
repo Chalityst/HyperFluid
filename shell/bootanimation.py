@@ -80,7 +80,11 @@ def write(path):
     The part repeats until Android has started ("p 0 0")."""
     alpha = mask()
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
-        files = [("desc.txt", f"{W} {H} {FPS}\np 0 0 part0\n".encode())]
+        # Android 17 stretches the whole picture over the screen, so its shape
+        # must be the screen's: HyperFluid writes the size, and where the
+        # word goes in it, over these numbers (desktop.rs, fit_animation).
+        files = [("desc.txt", f"{W:04} {H:04} {FPS}\np 0 0 part0\n".encode())]
+        files += [("part0/trim.txt", f"{W:04}x{H:04}+0000+0000\n".encode() * FRAMES)]
         files += [(f"part0/{i:03}.png", frame(alpha, i / FRAMES)) for i in range(FRAMES)]
         for name, data in files:
             z.writestr(zipfile.ZipInfo(name), data)  # (the same bytes each time)

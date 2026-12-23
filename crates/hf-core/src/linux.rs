@@ -884,6 +884,7 @@ impl Process {
                 Ready::Bt(_) => "bluetooth".into(),
                 Ready::Fuse(_) => "fuse".into(),
                 Ready::Watch(_) => "inotify".into(),
+                Ready::Net(n) => format!("internet {:?}", n.borrow().peer()),
                 Ready::Input(_) => "input".into(),
             };
             format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
@@ -985,7 +986,7 @@ impl Process {
             p.threads[0].tid = 1;
             p.vfs.props = None;
             p.vfs.logd = None;
-            if let Some(r) = p.vfs.root() {
+            if let Some(r) = p.vfs.own_root() {
                 crate::desktop::booting(r, crate::device::current().desktop, crate::desktop::theme());
             }
         }
@@ -1695,6 +1696,7 @@ impl Process {
                 return true; // the run loop ends the run
             }
             let t0 = crate::hv::stats::on().then(std::time::Instant::now);
+            crate::inet::poll();
             self.wake_ready();
             if let Some(t0) = t0 {
                 crate::hv::stats::add(&crate::hv::stats::WAKE, 1);
@@ -2480,7 +2482,7 @@ impl Process {
                 n if (n & 0xff00) == 0x7700 && self.vfs.fd(fd).is_ok_and(|f| f.path == "/dev/ashmem") => self.ashmem_ioctl(fd, n, a[2]),
                 n if (n & 0xff00) == 0x4700 && self.vfs.addr_space(fd).is_ok() => self.addr_space_ioctl(fd, n, a[2]),
                 n if matches!(n & 0xff00, 0x4000 | 0x3e00) && self.vfs.is_sync(fd) => self.sync_ioctl(fd, n, a[2]),
-                n @ 0x8910..=0x894f if self.vfs.inet_of(fd).is_some() || self.vfs.tcp_family(fd).is_some() => self.netif_ioctl(n, a[2]),
+                n @ 0x8910..=0x894f if self.vfs.inet_of(fd).is_some() || self.vfs.net_of(fd).is_some() || self.vfs.tcp_family(fd).is_some() => self.netif_ioctl(n, a[2]),
                 n if n >> 8 & 0xff == 0x54 && self.vfs.tun(fd).is_some() => {
                     let t = self.vfs.tun(fd).unwrap();
                     self.tun_ioctl(&t, n, a[2])
@@ -2845,6 +2847,9 @@ impl Process {
             nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => Flow::Ret(if a[0] == 1 || a[0] == 2 { if n == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 } } else { 0 }),
             // Owners and modes: kept by the Vfs (the host has neither) and
             // reported by stat; not enforced (the guest owns every file).
+            // A socket's owner (netd gives it to the app a name is looked
+            // up for): nothing here asks for it.
+            nr::FCHMOD | nr::FCHOWN if self.vfs.net_of(fd).is_some() || self.vfs.inet_of(fd).is_some() || self.vfs.tcp_family(fd).is_some() => Flow::Ret(0),
             nr::FCHMOD | nr::FCHOWN | nr::FCHMODAT | nr::FCHMODAT2 | nr::FCHOWNAT => r((|| {
                 let g = if matches!(n, nr::FCHMOD | nr::FCHOWN) {
                     self.vfs.fd(fd)?.path.clone()
@@ -3162,7 +3167,8 @@ impl Process {
             nr::TIMERFD_SETTIME | nr::TIMERFD_GETTIME => r(self.timerfd_time(n, a)),
             nr::SOCKET => r(match a[0] {
                 1 => self.vfs.socket(a[1]), // AF_UNIX
-                2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6 (no network yet)
+                2 | 10 if !self.vfs.may_internet(self.cred.uid[1]) => Err(EPERM),
+                2 | 10 => self.vfs.inet(a[0], a[1]), // AF_INET, AF_INET6
                 16 => self.vfs.netlink(a[1], a[2] as u32, self.pid as u32), // AF_NETLINK
                 40 => self.vfs.inet(a[0], a[1]), // AF_VSOCK: see CONNECT
                 // AF_KEY: IPsec keys. (Android's BPF code opens and closes one
@@ -3215,8 +3221,27 @@ impl Process {
                 }
                 r(self.inet_call(n, fd, a))
             }
-            // Their address is given; groups announce nothing.
-            nr::BIND | nr::CONNECT if self.vfs.netlink_of(fd).is_some() => Flow::Ret(0),
+            nr::BIND | nr::LISTEN | nr::CONNECT | nr::ACCEPT | nr::ACCEPT4 | nr::GETSOCKNAME | nr::GETPEERNAME | nr::SENDTO | nr::SENDMSG | nr::RECVFROM | nr::RECVMSG | nr::SHUTDOWN | nr::SETSOCKOPT | nr::GETSOCKOPT
+                if self.vfs.net_of(fd).is_some() =>
+            {
+                self.net_call(n, fd, a)
+            }
+            // TCP to another machine.
+            nr::CONNECT if self.vfs.tcp_family(fd).is_some() && self.read_inet_addr(a[1], a[2]).is_ok_and(|a| !a.0) => match self.vfs.tcp_out(fd) {
+                Ok(()) => self.net_call(n, fd, a),
+                Err(e) => Flow::Ret(-e),
+            },
+            // Their address is given; a sockaddr_nl also has groups.
+            nr::BIND if self.vfs.netlink_of(fd).is_some() => r(self.read_bytes(a[1], 12).and_then(|b| {
+                let groups = u32::from_le_bytes(b[8..].try_into().unwrap());
+                self.vfs.netlink_groups(fd, groups as u64, 0).map(|_| 0)
+            })),
+            nr::CONNECT if self.vfs.netlink_of(fd).is_some() => Flow::Ret(0),
+            // SOL_NETLINK: NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP
+            nr::SETSOCKOPT if self.vfs.netlink_of(fd).is_some() && a[1] == 270 && matches!(a[2], 1 | 2) => r(self.read_u32(a[3]).and_then(|g| {
+                let bit = if (1..=64).contains(&g) { 1 << (g - 1) } else { 0 };
+                self.vfs.netlink_groups(fd, if a[2] == 1 { bit } else { 0 }, if a[2] == 2 { bit } else { 0 }).map(|_| 0)
+            })),
             nr::BIND => r((|| {
                 let name = if self.vfs.tcp_family(fd).is_some() {
                     let (local, port) = self.read_inet_addr(a[1], a[2])?;
@@ -3244,7 +3269,7 @@ impl Process {
                 let name = if self.vfs.tcp_family(fd).is_some() {
                     let (local, port) = self.read_inet_addr(a[1], a[2])?;
                     if !local {
-                        return Err(ENETUNREACH); // no network but this machine
+                        return Err(ENETUNREACH); // (went out above)
                     }
                     self.vfs.tcp_autobind(fd)?;
                     format!("tcp:{port}")
@@ -4079,6 +4104,14 @@ impl Process {
             // already (see INIT_RC_EXTRA for what mounting /data would do).
             return Some(b"# HyperFluid: everything is mounted.\n".to_vec());
         }
+        // (/proc/net is the asking process's own.)
+        match g.strip_prefix("/proc/").and_then(|p| p.strip_prefix("net/").or_else(|| p.split_once("/net/").map(|p| p.1))) {
+            // How long a scheduler's tick is: in packet scheduling, 64 ns.
+            Some("psched") => return Some(b"000003e8 00000040 000f4240 3b9aca00\n".to_vec()),
+            // IPv6's only address is loopback's.
+            Some("if_inet6") => return Some(b"00000000000000000000000000000001 01 80 10 80       lo\n".to_vec()),
+            _ => {}
+        }
         if g == "/proc/filesystems" {
             let nodev = ["sysfs", "tmpfs", "bdev", "proc", "cgroup", "cgroup2", "devtmpfs", "binder", "configfs", "debugfs", "tracefs", "securityfs", "selinuxfs", "bpf", "pipefs", "ramfs", "devpts", "overlay", "functionfs", "incremental-fs", "fuse", "fusectl"];
             let mut s: String = nodev.iter().map(|f| format!("nodev\t{f}\n")).collect();
@@ -4457,7 +4490,8 @@ impl Process {
     /// system calls take). False if nothing would ever run again.
     fn idle(&mut self, next: Option<u64>) -> bool {
         let now = self.clock.get();
-        if !crate::input::active() || !self.boot_done {
+        if !(crate::input::active() && self.boot_done) && !crate::inet::expecting() {
+            self.pace = None;
             return match next {
                 Some(d) if d > now => {
                     self.clock.set(d);
@@ -5242,7 +5276,7 @@ impl Process {
             return Err(EINVAL);
         }
         let b = self.read_bytes(addr, len)?;
-        let v4 = |a: &[u8]| a[0] == 127 || a == [0; 4];
+        let v4 = |a: &[u8]| crate::inet::local(<[u8; 4]>::try_from(a).unwrap().into());
         let local = match u16::from_le_bytes([b[0], b[1]]) {
             2 => v4(&b[4..8]),
             10 if len >= 24 => {
@@ -5297,17 +5331,23 @@ impl Process {
         const SIOCGIFCONF: u64 = 0x8912;
         if cmd == SIOCGIFCONF {
             // struct ifconf { len, buf }: entries of 40 bytes, for those
-            // with an IPv4 address (loopback)
+            // with an IPv4 address
             let buf = u64::from_le_bytes(self.read_bytes(arg + 8, 8)?.try_into().unwrap());
-            let n = if buf == 0 || self.read_u32(arg)? >= 40 { 40u32 } else { 0 };
-            if buf != 0 && n != 0 {
+            let mut all = Vec::new();
+            let net = self.vfs.net();
+            for (l, (ip, _)) in net.links.iter().filter_map(|l| Some((l, net.address(l.index)?))) {
                 let mut e = [0u8; 40];
-                e[..2].copy_from_slice(b"lo");
+                e[..l.name.len()].copy_from_slice(l.name.as_bytes());
                 e[16] = 2;
-                e[20..24].copy_from_slice(&[127, 0, 0, 1]);
-                self.write_bytes(buf, &e)?;
+                e[20..24].copy_from_slice(&ip);
+                all.extend(e);
             }
-            return self.write_bytes(arg, &n.to_le_bytes()).map(|_| 0);
+            drop(net);
+            if buf != 0 {
+                all.truncate(self.read_u32(arg)? as usize / 40 * 40);
+                self.write_bytes(buf, &all)?;
+            }
+            return self.write_bytes(arg, &(all.len() as u32).to_le_bytes()).map(|_| 0);
         }
         let req = self.read_bytes(arg, 32)?;
         let word = u32::from_le_bytes(req[16..20].try_into().unwrap());
@@ -5321,19 +5361,21 @@ impl Process {
             return self.write_bytes(arg, &v).map(|_| 0);
         }
         let name = req[..16].split(|&c| c == 0).next().unwrap_or(&[]);
-        let l = std::str::from_utf8(name).ok().and_then(|n| net.link_named(n)).ok_or(ENODEV)?;
+        let index = std::str::from_utf8(name).ok().and_then(|n| net.link_named(n)).ok_or(ENODEV)?.index;
+        let address = net.address(index);
+        let l = net.links.iter_mut().find(|l| l.index == index).unwrap();
         match cmd {
             0x8913 => v[..2].copy_from_slice(&(l.flags as u16).to_le_bytes()), // SIOCGIFFLAGS
             0x8914 => {
                 // SIOCSIFFLAGS
-                l.set_flags(word & 0xffff, 0xffff);
+                net.set_flags(index, word & 0xffff, 0xffff);
                 return Ok(0);
             }
-            0x8915 | 0x891b if l.index != 1 => return Err(99), // EADDRNOTAVAIL
             0x8915 | 0x891b => {
                 // SIOCGIFADDR, SIOCGIFNETMASK
+                let (ip, prefix) = address.ok_or(99i64)?; // EADDRNOTAVAIL
                 v[0] = 2;
-                v[4..8].copy_from_slice(if cmd == 0x8915 { &[127, 0, 0, 1] } else { &[255, 0, 0, 0] });
+                v[4..8].copy_from_slice(&if cmd == 0x8915 { ip } else { u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0).to_be_bytes() });
             }
             0x8921 => v[..4].copy_from_slice(&l.mtu.to_le_bytes()), // SIOCGIFMTU
             0x8922 => {
@@ -5341,7 +5383,11 @@ impl Process {
                 l.mtu = word;
                 return Ok(0);
             }
-            0x8927 => v[..2].copy_from_slice(&l.kind.to_le_bytes()), // SIOCGIFHWADDR
+            0x8927 => {
+                // SIOCGIFHWADDR
+                v[..2].copy_from_slice(&l.kind.to_le_bytes());
+                v[2..8].copy_from_slice(&l.mac());
+            }
             0x8933 => v[..4].copy_from_slice(&l.index.to_le_bytes()), // SIOCGIFINDEX
             0x8916 | 0x891c => return Ok(0), // setting address, mask
             _ => return Err(EINVAL),
@@ -5537,9 +5583,188 @@ impl Process {
         Ok(0)
     }
 
-    /// A socket call on an internet socket. With no network, sockets can
-    /// be bound and configured but reach nothing; raw sockets carry
-    /// netfilter's table interface (`iptables`).
+    /// Store `struct sockaddr` bytes at `addr`, their length at `lenp`.
+    fn put_name(&mut self, addr: u64, lenp: u64, b: &[u8]) -> Result<(), i64> {
+        if addr == 0 || lenp == 0 {
+            return Ok(());
+        }
+        let cap = self.read_u32(lenp)? as usize;
+        self.write_bytes(addr, &b[..b.len().min(cap)])?;
+        self.write_bytes(lenp, &(b.len() as u32).to_le_bytes())
+    }
+
+    /// A socket call on UDP, or on TCP to another machine (see
+    /// [`crate::inet`]).
+    fn net_call(&mut self, n: u64, fd: i64, a: [u64; 6]) -> Flow {
+        use crate::inet;
+        const MSG_TRUNC: u64 = 0x20;
+        let net = self.vfs.net_of(fd).unwrap();
+        let (family, stream) = (net.borrow().family, net.borrow().is_stream());
+        let flags = match n {
+            nr::SENDTO | nr::RECVFROM => a[3],
+            nr::SENDMSG | nr::RECVMSG => a[2],
+            _ => 0,
+        };
+        let nb = flags & Self::MSG_DONTWAIT != 0 || self.vfs.fd(fd).is_ok_and(|f| f.flags & crate::vfs::O_NONBLOCK != 0);
+        let out_of_time = std::mem::take(&mut self.threads[self.cur].timed_out);
+        let addr = |s: &Self, p: u64, len: u64| if len > 128 { Err(EINVAL) } else { inet::parse(&s.read_bytes(p, len)?) };
+        // Somewhere else, with no way there?
+        let cut_off = |s: &Self, to: Option<std::net::SocketAddrV4>| to.is_some_and(|t| !inet::local(*t.ip())) && !s.vfs.net().online();
+        let ret = |r: Result<i64, i64>| Flow::Ret(r.unwrap_or_else(|e| -e));
+        match n {
+            nr::BIND => ret(addr(self, a[1], a[2]).map_err(|e| if e == ENETUNREACH { EADDRNOTAVAIL } else { e }).and_then(|to| {
+                let to = to.ok_or(EINVAL)?;
+                if stream {
+                    return Err(EINVAL);
+                }
+                if !inet::local(*to.ip()) && !to.ip().is_multicast() && !to.ip().is_broadcast() {
+                    return Err(EADDRNOTAVAIL);
+                }
+                inet::bind(&net, to.port()).map(|_| 0)
+            })),
+            nr::CONNECT => {
+                if net.borrow().waiting {
+                    // This call started it before, and waited.
+                    let done = net.borrow_mut().connected();
+                    let Some(r) = done else { return self.io_result(fd, -EBLOCK, 0, true) };
+                    net.borrow_mut().waiting = false;
+                    return ret(r.map(|_| 0));
+                }
+                let to = match addr(self, a[1], a[2]) {
+                    Ok(to) => to,
+                    Err(e) => return Flow::Ret(-e),
+                };
+                if cut_off(self, to) {
+                    return Flow::Ret(-ENETUNREACH);
+                }
+                if !stream && to.is_some() && net.borrow().name().port() == 0 {
+                    if let Err(e) = inet::bind(&net, 0) {
+                        return Flow::Ret(-e);
+                    }
+                }
+                let r = net.borrow_mut().connect(to);
+                if r == Err(inet::EINPROGRESS) && !nb {
+                    net.borrow_mut().waiting = true;
+                    return self.io_result(fd, -EBLOCK, 0, true);
+                }
+                ret(r.map(|_| 0))
+            }
+            nr::GETSOCKNAME | nr::GETPEERNAME => {
+                let name = if n == nr::GETSOCKNAME { Ok(net.borrow().name()) } else { net.borrow().peer() };
+                ret(name.and_then(|name| self.put_name(a[1], a[2], &inet::sockaddr(family, name))).map(|_| 0))
+            }
+            nr::SENDTO | nr::SENDMSG => {
+                let what = if n == nr::SENDTO {
+                    self.read_bytes(a[1], a[2].min(1 << 24)).map(|b| (b, a[4], a[5]))
+                } else {
+                    self.read_msghdr(a[1]).and_then(|(iov, _)| {
+                        let h = self.read_bytes(a[1], 12)?;
+                        Ok((self.gather(&iov)?, u64::from_le_bytes(h[..8].try_into().unwrap()), u32::from_le_bytes(h[8..].try_into().unwrap()) as u64))
+                    })
+                };
+                let r = what.and_then(|(data, name, len)| {
+                    let to = if stream || name == 0 || len == 0 { None } else { addr(self, name, len)? };
+                    if cut_off(self, to.or(net.borrow().peer().ok())) {
+                        return Err(ENETUNREACH);
+                    }
+                    if stream { inet::send(&net, &data) } else { inet::send_to(&net, &data, to) }
+                });
+                match r {
+                    Ok(n) => Flow::Ret(n as i64),
+                    Err(EAGAIN) if !nb => self.io_result(fd, -EBLOCK, 0, true),
+                    Err(EPIPE) if flags & Self::MSG_NOSIGNAL == 0 => self.io_result(fd, -EPIPE, 0, true),
+                    Err(e) => Flow::Ret(-e),
+                }
+            }
+            nr::RECVFROM | nr::RECVMSG => {
+                let iov = if n == nr::RECVFROM { Ok(vec![(a[1], a[2])]) } else { self.read_msghdr(a[1]).map(|m| m.0) };
+                let iov = match iov {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Ret(-e),
+                };
+                let mut buf = vec![0; iov.iter().map(|v| v.1).sum::<u64>().min(1 << 20) as usize];
+                let r = net.borrow_mut().recv(&mut buf, flags & 2 != 0); // MSG_PEEK
+                let (full, from) = match r {
+                    Ok(r) => r,
+                    Err(EAGAIN) if !nb && !out_of_time => {
+                        let patience = net.borrow().patience;
+                        let wait = self.vfs.wait_on(fd, false).into_iter().collect();
+                        let deadline = (patience != 0).then(|| self.clock.get() + patience);
+                        return self.block(Block::Poll { waits: wait, deadline });
+                    }
+                    Err(e) => return Flow::Ret(-e),
+                };
+                buf.truncate(full);
+                let from = from.map(|f| inet::sockaddr(family, f));
+                let len = if flags & MSG_TRUNC != 0 { full } else { buf.len() };
+                ret(self.scatter(&iov, &buf).and_then(|_| {
+                    if n == nr::RECVFROM {
+                        if let Some(f) = from {
+                            self.put_name(a[4], a[5], &f)?;
+                        }
+                        return Ok(len as i64);
+                    }
+                    let name = u64::from_le_bytes(self.read_bytes(a[1], 8)?.try_into().unwrap());
+                    match from {
+                        Some(f) if name != 0 => self.put_name(name, a[1] + 8, &f)?,
+                        _ => self.write_bytes(a[1] + 8, &0u32.to_le_bytes())?,
+                    }
+                    self.write_bytes(a[1] + 40, &0u64.to_le_bytes())?; // no control messages
+                    self.write_bytes(a[1] + 48, &(if full > buf.len() { MSG_TRUNC as u32 } else { 0 }).to_le_bytes())?;
+                    Ok(len as i64)
+                }))
+            }
+            nr::SHUTDOWN => ret(net.borrow_mut().shutdown(a[1]).map(|_| 0)),
+            // UDP's segmentation offloads: not here.
+            nr::SETSOCKOPT | nr::GETSOCKOPT if a[1] == 17 => Flow::Ret(-92), // ENOPROTOOPT
+            nr::SETSOCKOPT if (a[1], a[2]) == (1, 20) || (a[1], a[2]) == (1, 66) => ret(self.read_bytes(a[3], 16).map(|b| {
+                // SO_RCVTIMEO: struct timeval
+                let w = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                net.borrow_mut().patience = w(0).saturating_mul(1_000_000_000).saturating_add(w(8).saturating_mul(1000));
+                0
+            })),
+            nr::SETSOCKOPT => Flow::Ret(0),
+            nr::GETSOCKOPT => {
+                let val: Vec<u8> = match (a[1], a[2]) {
+                    // netd's program and SO_COOKIE.
+                    (1, 0x0ad0_1d01) => vec![0; 8],
+                    (1, 57) => self.sock_cookie(fd).to_vec(),
+                    (1, 20) => {
+                        let p = net.borrow().patience;
+                        [(p / 1_000_000_000).to_le_bytes(), (p % 1_000_000_000 / 1000).to_le_bytes()].concat()
+                    }
+                    // TCP_INFO: established, and nothing measured.
+                    (6, 11) => [vec![1], vec![0; 231]].concat(),
+                    (l, o) => {
+                        let v = match (l, o) {
+                            (1, 3) => 2 - stream as i64,                    // SO_TYPE
+                            (1, 4) => net.borrow_mut().take_error(),        // SO_ERROR
+                            (1, 7 | 8) => 212_992,                          // SO_SNDBUF, SO_RCVBUF
+                            (1, 38) => if stream { 6 } else { 17 },         // SO_PROTOCOL
+                            (1, 39) => family as i64,                       // SO_DOMAIN
+                            (6, 2) => 1448,                                 // TCP_MAXSEG
+                            (0, 14) | (41, 24) => 1500,                     // IP_MTU, IPV6_MTU
+                            _ => 0,
+                        };
+                        (v as i32).to_le_bytes().to_vec()
+                    }
+                };
+                ret(self.read_u32(a[4]).and_then(|cap| {
+                    let k = val.len().min(cap as usize);
+                    if a[2] == 0x0ad0_1d01 && k < 8 {
+                        return Err(EPERM);
+                    }
+                    self.write_bytes(a[3], &val[..k])?;
+                    self.write_bytes(a[4], &(k as u32).to_le_bytes()).map(|_| 0)
+                }))
+            }
+            _ => Flow::Ret(if stream { -EINVAL } else { -EOPNOTSUPP }), // listen, accept
+        }
+    }
+
+    /// A socket call on a raw internet socket: it can be bound and
+    /// configured but reaches nothing; it carries netfilter's table
+    /// interface (`iptables`).
     fn inet_call(&mut self, n: u64, fd: i64, a: [u64; 6]) -> Result<i64, i64> {
         const SOL_IP: u64 = 0;
         const SOL_IPV6: u64 = 41;

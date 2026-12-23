@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hf-core", "crates/hf-cli"]
+members = ["crates/hf-core", "crates/hf-cli", "crates/hf-manager"]
 exclude = ["guest"]
 
 [workspace.package]

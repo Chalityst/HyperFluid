@@ -12,3 +12,7 @@ dependencies = [
 [[package]]
 name = "hf-core"
 version = "0.1.0"
+
+[[package]]
+name = "hf-manager"
+version = "0.1.0"

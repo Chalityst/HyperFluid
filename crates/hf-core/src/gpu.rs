@@ -818,8 +818,18 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
             }
             (vec![], 0)
         }
-        10026 => (vec![], h.id() as i64),
-        10027 => (vec![], 1),
+        10026 => {
+            let id = h.id();
+            // EGL_GL_TEXTURE_2D_KHR: browsers show pages this way.
+            if a[1].u() == 0x30B1 {
+                crate::gles::create_image(h, id, a[2].u());
+            }
+            (vec![], id as i64)
+        }
+        10027 => {
+            crate::gles::destroy_image(h, a[0].u());
+            (vec![], 1)
+        }
         10029 => {
             let s = h.id() as u64;
             (vec![s.to_le_bytes().to_vec(), s.to_le_bytes().to_vec()], 0)

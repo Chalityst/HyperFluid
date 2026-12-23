@@ -65,6 +65,12 @@ pub struct State {
     /// Guest texture / renderbuffer name -> the color buffer texture it shows.
     tex_alias: HashMap<u32, u32>,
     rb_alias: HashMap<u32, u32>,
+    /// EGLImages made of a texture (`eglCreateImageKHR` with
+    /// `EGL_GL_TEXTURE_2D_KHR`): image -> its host texture.
+    images: HashMap<u32, u32>,
+    /// Host textures whose own name is gone, while an image or another
+    /// name still shows them.
+    kept: Vec<u32>,
     post_fbo: u32,
     compose_prog: u32,
     compose_fbo: u32,
@@ -105,6 +111,11 @@ fn gen1(g: &mut Gl, name: &str) -> u32 {
 }
 
 impl State {
+    /// Does an image or another name show this host texture?
+    fn shown(&self, tex: u32) -> bool {
+        [&self.tex_alias, &self.rb_alias, &self.images].iter().any(|m| m.values().any(|t| *t == tex))
+    }
+
     /// The host GL, made on first use (`HF_GPU_HOST=0`: none).
     fn gl(&mut self) -> Option<&mut Gl> {
         if !self.tried {
@@ -186,11 +197,34 @@ pub fn delete_texture(h: &mut Host, tex: u32) {
     if tex == 0 {
         return;
     }
-    if let Some(g) = h.gles.root() {
-        gl(g, "glDeleteTextures", &[1, &tex as *const u32 as u64]);
+    h.gles.kept.push(tex);
+    sweep(h);
+}
+
+/// Delete the kept textures that nothing shows any more.
+fn sweep(h: &mut Host) {
+    let s = &mut h.gles;
+    if s.kept.is_empty() {
+        return;
     }
-    h.gles.tex_alias.retain(|_, t| *t != tex);
-    h.gles.rb_alias.retain(|_, t| *t != tex);
+    let (kept, done): (Vec<u32>, Vec<u32>) = std::mem::take(&mut s.kept).into_iter().partition(|t| s.shown(*t));
+    s.kept = kept;
+    if let (Some(g), false) = (s.root(), done.is_empty()) {
+        gl(g, "glDeleteTextures", &[done.len() as u64, done.as_ptr() as u64]);
+    }
+}
+
+/// rcCreateClientImage: `image` stands for the guest's texture `name`.
+pub fn create_image(h: &mut Host, image: u32, name: u32) {
+    let t = h.gles.tex_alias.get(&name).copied().unwrap_or(name);
+    h.gles.images.insert(image, t);
+}
+
+/// rcDestroyClientImage. (Textures it was bound to keep showing it.)
+pub fn destroy_image(h: &mut Host, image: u32) {
+    if h.gles.images.remove(&image).is_some() {
+        sweep(h);
+    }
 }
 
 /// rcUpdateColorBuffer: upload pixels.
@@ -426,6 +460,7 @@ pub fn bind_color_buffer(h: &mut Host, cur: Cur, tex: u32, renderbuffer: bool) {
         switch(g, handle);
         gl(g, "glBindTexture", &[TEXTURE_2D, tex as u64]);
     }
+    sweep(h);
 }
 
 /// GLSL ES for the host compiler.
@@ -543,15 +578,29 @@ pub(crate) fn call(h: &mut Host, cur: Cur, name: &'static str, spec: &str, a: &m
             }
         }
         "glDeleteTextures" => {
-            if let Arg::In(b) = &a[1] {
-                for n in b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)) {
-                    if h.gles.tex_alias.remove(&n).is_some() {
-                        // The alias goes; the color buffer's texture stays.
+            if let Arg::In(b) = &mut a[1] {
+                for c in b.as_chunks_mut::<4>().0 {
+                    let n = u32::from_le_bytes(*c);
+                    // The alias goes; the texture it showed stays. So does
+                    // one that others show (name 0 is skipped).
+                    h.gles.tex_alias.remove(&n);
+                    if n != 0 && h.gles.shown(n) {
+                        h.gles.kept.push(n);
+                        *c = [0; 4];
                     }
                 }
             }
+            sweep(h);
+            // (The sweep may have changed the context.)
+            switch(h.gles.gl.as_mut().unwrap(), handle);
         }
-        "glEGLImageTargetTexture2DOES" | "glEGLImageTargetRenderbufferStorageOES" => return (Vec::new(), 0),
+        // (Color buffers come by rcBindTexture and rcBindRenderbuffer.)
+        "glEGLImageTargetTexture2DOES" | "glEGLImageTargetRenderbufferStorageOES" => {
+            if let Some(&t) = h.gles.images.get(&(v(a, 1) as u32)) {
+                bind_color_buffer(h, cur, t, name.contains("Renderbuffer"));
+            }
+            return (Vec::new(), 0);
+        }
         // Saved programs don't work: the guest's encoder learns a program's
         // uniforms and attributes only when it links one itself, and with
         // a loaded one draws nothing. There are no binary formats, so apps
@@ -838,4 +887,29 @@ fn call_f(g: &mut Gl, name: &str, a: &[u64], floats: u8) -> u64 {
 #[cfg(not(windows))]
 fn call_f(_: &mut Gl, _: &str, _: &[u64], _: u8) -> u64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_texture_lives_while_something_shows_it() {
+        let mut h = Host::default();
+        // Image 5 of texture 9, which name 20 shows too.
+        create_image(&mut h, 5, 9);
+        h.gles.tex_alias.insert(20, 9);
+        // An image of a name that shows another is one of that one.
+        create_image(&mut h, 6, 20);
+        assert_eq!(h.gles.images[&6], 9);
+        delete_texture(&mut h, 9);
+        destroy_image(&mut h, 5);
+        destroy_image(&mut h, 6);
+        assert_eq!(h.gles.kept, [9], "name 20 still shows it");
+        h.gles.tex_alias.remove(&20);
+        sweep(&mut h);
+        assert!(h.gles.kept.is_empty());
+        delete_texture(&mut h, 3);
+        assert!(h.gles.kept.is_empty(), "nothing shows it");
+    }
 }

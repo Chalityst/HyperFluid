@@ -4,8 +4,9 @@
 //! with `/dev/tun`. Addresses, routes and the routing rules are
 //! kept as userspace wrote them (Android's `netd` installs its policy at
 //! boot, reads it back and removes it), and never applied: there is no
-//! packet path. Changes are acknowledged; they are not announced to the
-//! multicast groups. Families other than NETLINK_ROUTE have nothing to
+//! packet path. `eth1` is the way out: connections go through the host's
+//! sockets while it is up (see [`crate::inet`]). Changes are announced to
+//! the multicast groups. Families other than NETLINK_ROUTE have nothing to
 //! list, and accept what they are told.
 
 use std::cell::{Cell, RefCell};
@@ -137,7 +138,16 @@ pub struct Net {
     routes: Vec<Entry>,
     addrs: Vec<Entry>,
     ports: u32,
+    /// Sockets in multicast groups: protocol, address, groups (bit 0:
+    /// group 1), and where they read from.
+    listeners: Vec<(u32, u32, u64, crate::ipc::PipeEnd)>,
 }
+
+/// `eth1`'s index and hardware address. (Google's emulator images keep `eth0`
+/// for their modem, closed to apps.)
+const ETH1: u32 = 3;
+const MAC: [u8; 6] = [2, 0, 0, 0x48, 0x46, 1];
+pub const MAC_TEXT: &str = "02:00:00:48:46:01";
 
 impl Default for Net {
     fn default() -> Self {
@@ -158,12 +168,15 @@ impl Default for Net {
                 Link { index: LO, name: "lo".into(), kind: ARPHRD_LOOPBACK, flags: 8 | UP | RUNNING | LOWER_UP, mtu: 65536 },
                 // (Broadcast, no ARP; down.)
                 Link { index: 2, name: "dummy0".into(), kind: ARPHRD_ETHER, flags: 0x82, mtu: 1500 },
+                // (Broadcast, multicast; down until Android wants it.)
+                Link { index: ETH1, name: "eth1".into(), kind: ARPHRD_ETHER, flags: 0x1002, mtu: 1500 },
             ],
-            last_link: 2,
+            last_link: ETH1,
             rules: vec![rule(AF_INET, 255, 0), rule(AF_INET6, 255, 0), rule(AF_INET, 254, 32766), rule(AF_INET6, 254, 32766), rule(AF_INET, 253, 32767)],
             routes: vec![route(AF_INET, 8, &[127, 0, 0, 0]), route(AF_INET, 32, &[127, 0, 0, 1]), route(AF_INET6, 128, &one)],
             addrs: vec![v4, addr(AF_INET6, 128, &one)],
             ports: 0,
+            listeners: Vec::new(),
         }
     }
 }
@@ -175,6 +188,54 @@ impl Net {
 
     fn has_link(&self, index: u32) -> bool {
         self.links.iter().any(|l| l.index == index)
+    }
+
+    /// Is the way out of the guest open?
+    pub fn online(&self) -> bool {
+        self.links.iter().any(|l| l.index == ETH1 && l.flags & UP != 0)
+    }
+
+    /// The first IPv4 address of a link, and its prefix length.
+    pub fn address(&self, index: u32) -> Option<([u8; 4], u8)> {
+        let a = self.addrs.iter().find(|a| a.family() == AF_INET && a.head[4..8] == index.to_le_bytes())?;
+        Some((a.get(2).or(a.get(1))?.try_into().ok()?, a.head[1]))
+    }
+
+    /// The socket `port` of `protocol` joins the groups `add` and leaves
+    /// `drop`; it reads what `to` writes.
+    pub fn listen(&mut self, protocol: u32, port: u32, add: u64, drop: u64, to: impl FnOnce() -> crate::ipc::PipeEnd) {
+        match self.listeners.iter_mut().find(|l| (l.0, l.1) == (protocol, port)) {
+            Some(l) => l.2 = l.2 & !drop | add,
+            None if add != 0 => self.listeners.push((protocol, port, add, to())),
+            None => {}
+        }
+    }
+
+    /// Tell a group of NETLINK_ROUTE.
+    fn announce(&mut self, group: u32, ty: u16, body: &[u8]) {
+        let mut b = (16 + body.len() as u32).to_le_bytes().to_vec();
+        b.extend(ty.to_le_bytes());
+        b.extend([0; 10]); // no flags, sequence number or sender
+        b.extend(body);
+        // (EPIPE: its reader is gone. A full one loses it.)
+        self.listeners.retain(|l| l.0 != ROUTE || l.2 >> (group - 1) & 1 == 0 || l.3.write(&b, true) != Err(32));
+    }
+
+    /// Change a link's flags, and announce it.
+    pub fn set_flags(&mut self, index: u32, flags: u32, mask: u32) {
+        let Some(l) = self.links.iter_mut().find(|l| l.index == index) else { return };
+        let before = l.flags;
+        l.set_flags(flags, mask);
+        let (now, bytes) = (l.flags, l.bytes());
+        self.announce(1, NEWLINK, &bytes);
+        if before & UP != 0 && now & UP == 0 {
+            // Its routes go with it.
+            let (gone, stay) = std::mem::take(&mut self.routes).into_iter().partition(|r| r.u32(4) == Some(index));
+            self.routes = stay;
+            for r in gone {
+                self.announce(route_group(&r), DELROUTE, &r.bytes(12));
+            }
+        }
     }
 
     /// A new socket's address: the process id, as Linux gives the first.
@@ -271,25 +332,55 @@ impl Net {
                     _ => {}
                 }
                 let word = |i: usize| u32::from_le_bytes(e.head[i..i + 4].try_into().unwrap());
-                l.set_flags(word(4), word(8));
                 l.mtu = e.u32(4).unwrap_or(l.mtu);
+                let index = l.index;
+                self.set_flags(index, word(4), word(8));
                 Ok(Vec::new())
             }
             GETADDR => list(&self.addrs, NEWADDR, 8),
             NEWADDR | DELADDR => {
-                let e = entry(8)?;
+                let mut e = entry(8)?;
                 if !self.has_link(u32::from_le_bytes(e.head[4..8].try_into().unwrap())) {
                     return Err(ENODEV);
+                }
+                if ty == NEWADDR && e.family() == AF_INET {
+                    // As Linux shows it: with both the address and the
+                    // other end's (or the same), and the link's name.
+                    let ip = e.get(2).or(e.get(1)).ok_or(EINVAL)?.to_vec();
+                    if ip == [0; 4] {
+                        return Ok(Vec::new()); // Linux takes it, and does nothing
+                    }
+                    let index = u32::from_le_bytes(e.head[4..8].try_into().unwrap());
+                    let far = e.get(1).unwrap_or(&ip).to_vec();
+                    let label = self.links.iter().find(|l| l.index == index).map(|l| [l.name.as_bytes(), &[0]].concat());
+                    let mut attrs = vec![(1, far), (2, ip)];
+                    attrs.extend(e.get(4).filter(|b| *b != [0; 4]).map(|b| (4, b.to_vec())));
+                    attrs.extend(label.map(|l| (3, l)));
+                    attrs.extend(std::mem::take(&mut e.attrs).into_iter().filter(|a| a.0 > 4));
+                    e.attrs = attrs;
                 }
                 let own = |e: &Entry| (e.head[4..8].to_vec(), e.get(2).or(e.get(1)).map(<[u8]>::to_vec));
                 let at = self.addrs.iter().position(|o| o.family() == e.family() && o.head[1] == e.head[1] && own(o) == own(&e));
                 match (ty, at) {
                     (NEWADDR, Some(_)) if flags & F_REPLACE == 0 => return Err(EEXIST),
-                    (NEWADDR, Some(k)) => self.addrs[k] = e,
-                    (NEWADDR, None) => self.addrs.push(e),
-                    (_, Some(k)) => _ = self.addrs.remove(k),
-                    (_, None) => return Err(99), // EADDRNOTAVAIL
+                    (_, Some(k)) if ty == DELADDR => e = self.addrs.remove(k),
+                    (NEWADDR, _) => {
+                        // Permanent and usable at once, unless it says how
+                        // long it lasts.
+                        if e.get(6).is_none() {
+                            e.head[2] |= 0x80;
+                        }
+                        if e.get(8).is_none() {
+                            e.attrs.push((8, (e.head[2] as u32).to_le_bytes().to_vec()));
+                        }
+                        match at {
+                            Some(k) => self.addrs[k] = e.clone(),
+                            None => self.addrs.push(e.clone()),
+                        }
+                    }
+                    _ => return Err(99), // EADDRNOTAVAIL
                 }
+                self.announce(if e.family() == AF_INET { 5 } else { 9 }, ty, &e.bytes(8));
                 Ok(Vec::new())
             }
             GETRULE => list(&self.rules, NEWRULE, 12),
@@ -318,6 +409,8 @@ impl Net {
                     AF_INET => dst.first() == Some(&127),
                     _ => r.get(1) == Some(dst),
                 });
+                // Or the default route of any table.
+                let to = to.or_else(|| self.routes.iter().find(|r| r.family() == e.family() && r.head[1] == 0 && r.u32(4).is_some()));
                 Ok(vec![(NEWROUTE, to.ok_or(ENETUNREACH)?.bytes(12))])
             }
             NEWROUTE => {
@@ -328,11 +421,12 @@ impl Net {
                 let key = |r: &Entry| (r.family(), r.head[1], r.head[3], r.table(), r.get(1).map(<[u8]>::to_vec), r.u32(6).unwrap_or(0));
                 match self.routes.iter().position(|r| key(r) == key(&e)) {
                     Some(_) if flags & F_EXCL != 0 => return Err(EEXIST),
-                    Some(k) if flags & F_REPLACE != 0 => self.routes[k] = e,
+                    Some(k) if flags & F_REPLACE != 0 => self.routes[k] = e.clone(),
                     Some(_) if flags & F_APPEND == 0 => return Err(EEXIST),
                     None if flags & F_CREATE == 0 => return Err(ENOENT),
-                    _ => self.routes.push(e),
+                    _ => self.routes.push(e.clone()),
                 }
+                self.announce(route_group(&e), NEWROUTE, &e.bytes(12));
                 Ok(Vec::new())
             }
             DELROUTE => {
@@ -341,13 +435,19 @@ impl Net {
                     e.head[4] = 254; // the main table
                 }
                 let at = self.routes.iter().position(|r| r.head[1] == e.head[1] && r.matches(&e, &[2, 3, 5, 7])).ok_or(ESRCH)?;
-                self.routes.remove(at);
+                let r = self.routes.remove(at);
+                self.announce(route_group(&r), DELROUTE, &r.bytes(12));
                 Ok(Vec::new())
             }
             // Neighbours, queues, filters: nothing to list, changes accepted.
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The multicast group a route's changes are announced to.
+fn route_group(r: &Entry) -> u32 {
+    if r.family() == AF_INET { 7 } else { 11 }
 }
 
 /// A network interface.
@@ -375,6 +475,10 @@ impl Link {
         self.flags = if self.flags & UP != 0 { self.flags | runs } else { self.flags & !runs };
     }
 
+    pub fn mac(&self) -> [u8; 6] {
+        if self.index == ETH1 { MAC } else { [0; 6] }
+    }
+
     /// `struct ifinfomsg` and attributes.
     fn bytes(&self) -> Vec<u8> {
         let mut b = vec![0, 0];
@@ -387,7 +491,13 @@ impl Link {
         let name = [self.name.as_bytes(), &[0]].concat();
         let mut attrs = Entry::new([0; 12], &[(3, &name), (4, &self.mtu.to_le_bytes()), (13, &1000u32.to_le_bytes()), (16, &[0]), (6, b"noqueue\0")]);
         if self.kind != ARPHRD_NONE {
-            attrs.attrs.extend([(1, vec![0; 6]), (2, vec![0; 6])]);
+            let eth1 = self.index == ETH1;
+            attrs.attrs.extend([(1, if eth1 { MAC.to_vec() } else { vec![0; 6] }), (2, vec![if eth1 { 0xff } else { 0 }; 6])]);
+        }
+        if self.index == ETH1 {
+            // Up or down, and the cable is always in.
+            attrs.attrs[3].1 = vec![if self.flags & UP != 0 { 6 } else { 2 }];
+            attrs.attrs.push((33, vec![1]));
         }
         b.extend(attrs.bytes(0));
         b
@@ -463,13 +573,13 @@ mod tests {
         let up = [&[0; 4][..], &index.to_le_bytes(), &1u32.to_le_bytes(), &1u32.to_le_bytes(), &[8, 0, 4, 0, 0, 5, 0, 0]].concat();
         ask(&mut net.borrow_mut(), SETLINK, F_ACK, &up);
         let l = net.borrow_mut();
-        assert!(l.links[2].flags & (UP | RUNNING) == UP | RUNNING && l.links[2].mtu == 1280);
+        assert!(l.links[3].flags & (UP | RUNNING) == UP | RUNNING && l.links[3].mtu == 1280);
         drop(l);
         let addr = [&[AF_INET6, 64, 0, 0][..], &index.to_le_bytes(), &[20, 0, 1, 0], &[7; 16]].concat();
         ask(&mut net.borrow_mut(), NEWADDR, F_ACK | F_CREATE, &addr);
         assert_eq!(net.borrow().addrs.len(), 3);
         drop(tun);
-        assert!(net.borrow().links.len() == 2 && net.borrow().addrs.len() == 2);
+        assert!(net.borrow().links.len() == 3 && net.borrow().addrs.len() == 2);
     }
 
     fn ask(n: &mut Net, ty: u16, flags: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
@@ -527,6 +637,36 @@ mod tests {
     }
 
     #[test]
+    fn changes_are_announced() {
+        let mut n = Net::default();
+        let p = crate::ipc::Pipe::new(true);
+        let reader = crate::ipc::PipeEnd::new(&p, false);
+        // Links and IPv4 addresses and routes.
+        n.listen(ROUTE, 5, 1 | 1 << 4 | 1 << 6, 0, || crate::ipc::PipeEnd::new(&p, true));
+        let heard = || {
+            let mut b = [0; 512];
+            reader.read(&mut b, true).ok().map(|_| u16::from_le_bytes([b[4], b[5]]))
+        };
+        assert!(!n.online());
+        n.set_flags(ETH1, UP, UP);
+        assert!(n.online() && heard() == Some(NEWLINK));
+        let addr = Entry { head: [AF_INET, 24, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], attrs: vec![(2, vec![10, 0, 2, 15])] }.bytes(8);
+        assert_eq!((change(&mut n, NEWADDR, F_CREATE, &addr), heard()), (0, Some(NEWADDR)));
+        assert_eq!(n.address(ETH1), Some(([10, 0, 2, 15], 24)));
+        let route = Entry::new([AF_INET, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0], &[(15, &1003u32.to_le_bytes()), (4, &ETH1.to_le_bytes())]).bytes(12);
+        assert_eq!((change(&mut n, NEWROUTE, F_CREATE, &route), heard()), (0, Some(NEWROUTE)));
+        n.set_flags(ETH1, 0, UP);
+        assert_eq!((heard(), heard()), (Some(NEWLINK), Some(DELROUTE)), "its routes go too");
+        // Not after leaving the group, nor once the reader is gone.
+        n.listen(ROUTE, 5, 0, 1, || unreachable!());
+        n.set_flags(ETH1, UP, UP);
+        assert_eq!(heard(), None);
+        drop(reader);
+        assert_eq!(change(&mut n, DELADDR, 0, &addr), 0);
+        assert!(n.listeners.is_empty());
+    }
+
+    #[test]
     fn routes_and_links() {
         let mut n = Net::default();
         let route = |oif: u32| Entry::new([AF_INET, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0], &[(15, &1003u32.to_le_bytes()), (4, &oif.to_le_bytes())]).bytes(12);
@@ -541,12 +681,12 @@ mod tests {
         assert_eq!(change(&mut n, GETROUTE, 0, &to([8, 8, 8, 8])), ENETUNREACH);
         // Links: all, by index, one that isn't there.
         let v = ask(&mut n, GETLINK, F_DUMP, &[0; 16]);
-        assert_eq!((v.len(), v[1].0, v[2].0), (3, NEWLINK, NLMSG_DONE));
+        assert_eq!((v.len(), v[1].0, v[3].0), (4, NEWLINK, NLMSG_DONE));
         assert_eq!(v[0].1[4..8], LO.to_le_bytes());
         let mut link = [0; 16];
         link[4] = 1;
         assert_eq!(ask(&mut n, GETLINK, 0, &link).len(), 1);
-        link[4] = 3;
+        link[4] = 9;
         assert_eq!(change(&mut n, GETLINK, 0, &link), ENODEV);
         assert_eq!(ask(&mut n, GETADDR, F_DUMP, &[0; 8]).len(), 3);
         // Malformed requests don't get far.

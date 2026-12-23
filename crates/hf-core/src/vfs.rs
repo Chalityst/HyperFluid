@@ -258,10 +258,12 @@ pub enum Node {
     /// A cgroup's `cgroup.procs` or `tasks` open for writing: each pid
     /// written (0: the writer) joins the group (hierarchy, group, writer).
     CgroupProcs(&'static str, String, u64),
-    /// An internet socket (family, type). There is no network yet: it can
-    /// be bound and configured, never connected, and carries netfilter's
-    /// table interface.
+    /// A raw internet socket, or one of a family not served (family, type):
+    /// it can be bound and configured, never connected, and carries
+    /// netfilter's table interface.
     Inet(u32, u32),
+    /// UDP, or TCP to another machine (see [`crate::inet`]).
+    Net(crate::inet::Ref),
     /// A kernel transaction file (selinuxfs `create`): each write computes
     /// the answer the next read returns.
     Txn(Rc<RefCell<Vec<u8>>>, fn(&[u8]) -> Vec<u8>),
@@ -338,15 +340,19 @@ impl MetaTable {
     /// The root's table (the guest's changes, kept), then those `hf image
     /// extract` wrote in directories under it (each partition or APEX,
     /// paths relative to it; read again every run).
-    fn load(root: Option<&Path>) -> MetaTable {
-        let file = root.map(|r| r.join(META_TABLE));
+    fn load(root: Option<&Path>, own: Option<&Path>) -> MetaTable {
+        let file = own.or(root).map(|r| r.join(META_TABLE));
         let mut map = HashMap::new();
         let mut lines = 0;
-        let dirs = root.map(table_dirs).unwrap_or_default();
+        let mut dirs = root.map(table_dirs).unwrap_or_default();
+        if let Some(own) = own {
+            dirs.retain(|(g, _)| !is_own(g));
+            dirs.insert(0, (String::new(), own.to_path_buf()));
+        }
         // Subdirectory tables first: the root's (newer changes) wins.
         for (prefix, dir) in dirs.iter().rev() {
             let Ok(text) = fs::read_to_string(dir.join(META_TABLE)) else { continue };
-            let keep = prefix.is_empty();
+            let keep = prefix.is_empty() && own.is_none_or(|o| o == dir.as_path());
             for l in text.lines() {
                 let mut f = l.rsplitn(4, ' ');
                 let (Some(perm), Some(gid), Some(uid), Some(path)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
@@ -358,6 +364,9 @@ impl MetaTable {
                 let perm = if perm == "-" { None } else { u32::from_str_radix(perm, 8).ok() };
                 let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) else { continue };
                 let g = normalize("/", &format!("{prefix}{path}"));
+                if own.is_some() && !keep && is_own(&g) {
+                    continue; // another phone's
+                }
                 map.insert(g, Meta { owner: (uid, gid), perm, keep });
             }
         }
@@ -532,6 +541,9 @@ pub struct Vfs {
     pub props: Option<crate::props::ServiceRef>,
     /// Android's log daemon socket (with a guest root; shared).
     pub logd: Option<crate::logd::LogdRef>,
+    /// Where this phone's own files are, if not in the root (`HF_DATA`): so
+    /// several can run from one image. See [`OWN_DIRS`].
+    own: Option<PathBuf>,
     /// Guest directories backed by a fresh host directory for this run
     /// (`/dev`, as the tmpfs it is on a device): (guest path, directory).
     mounts: Rc<Vec<(String, Rc<TempDir>)>>,
@@ -807,19 +819,44 @@ const SYSCTL_DEFAULTS: &[(&str, &str)] = &[
     ("fs/suid_dumpable", "0"),
     ("net/core/somaxconn", "4096"),
     ("net/ipv4/ip_forward", "0"),
-    ("net/ipv4/conf/all/forwarding", "0"),
-    ("net/ipv4/conf/default/forwarding", "0"),
-    ("net/ipv4/conf/lo/forwarding", "0"),
-    ("net/ipv4/neigh/default/base_reachable_time_ms", "30000"),
-    ("net/ipv4/neigh/lo/base_reachable_time_ms", "30000"),
-    ("net/ipv6/conf/all/forwarding", "0"),
-    ("net/ipv6/conf/all/disable_ipv6", "0"),
-    ("net/ipv6/conf/default/forwarding", "0"),
-    ("net/ipv6/conf/default/disable_ipv6", "0"),
-    ("net/ipv6/conf/lo/forwarding", "0"),
-    ("net/ipv6/conf/lo/disable_ipv6", "0"),
-    ("net/ipv6/neigh/default/base_reachable_time_ms", "30000"),
-    ("net/ipv6/neigh/lo/base_reachable_time_ms", "30000"),
+    ("net/ipv4/tcp_rmem", "4096\t131072\t6291456"),
+    ("net/ipv4/tcp_wmem", "4096\t16384\t4194304"),
+];
+
+/// Those of each network interface: directory, name and value.
+const INTERFACE_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("ipv4/conf", "forwarding", "0"),
+    ("ipv4/neigh", "base_reachable_time_ms", "30000"),
+    ("ipv4/neigh", "ucast_solicit", "3"),
+    ("ipv4/neigh", "mcast_solicit", "3"),
+    ("ipv4/neigh", "mcast_resolicit", "0"),
+    ("ipv4/neigh", "retrans_time_ms", "1000"),
+    ("ipv6/conf", "forwarding", "0"),
+    ("ipv6/conf", "disable_ipv6", "0"),
+    ("ipv6/conf", "accept_ra", "1"),
+    ("ipv6/conf", "accept_ra_defrtr", "1"),
+    ("ipv6/conf", "accept_ra_info_min_plen", "0"),
+    ("ipv6/conf", "accept_ra_min_lft", "0"),
+    ("ipv6/conf", "accept_ra_rt_info_min_plen", "0"),
+    ("ipv6/conf", "accept_ra_rt_info_max_plen", "0"),
+    ("ipv6/conf", "accept_ra_rt_table", "0"),
+    ("ipv6/conf", "accept_dad", "1"),
+    ("ipv6/conf", "addr_gen_mode", "0"),
+    ("ipv6/conf", "autoconf", "1"),
+    ("ipv6/conf", "dad_transmits", "1"),
+    ("ipv6/conf", "mtu", "1500"),
+    ("ipv6/conf", "ndisc_tclass", "0"),
+    ("ipv6/conf", "optimistic_dad", "0"),
+    ("ipv6/conf", "proxy_ndp", "0"),
+    ("ipv6/conf", "router_solicitation_delay", "1"),
+    ("ipv6/conf", "stable_secret", ""),
+    ("ipv6/conf", "use_optimistic", "0"),
+    ("ipv6/conf", "use_tempaddr", "0"),
+    ("ipv6/neigh", "base_reachable_time_ms", "30000"),
+    ("ipv6/neigh", "ucast_solicit", "3"),
+    ("ipv6/neigh", "mcast_solicit", "3"),
+    ("ipv6/neigh", "mcast_resolicit", "0"),
+    ("ipv6/neigh", "retrans_time_ms", "1000"),
 ];
 
 type ListenerRef = Rc<RefCell<crate::ipc::Listener>>;
@@ -844,6 +881,15 @@ impl Drop for TempDir {
     }
 }
 
+/// Guest directories a phone writes to: each phone's own, even when it
+/// shares the root with others.
+const OWN_DIRS: [&str; 9] = ["cache", "config", "data", "data_mirror", "metadata", "mnt", "postinstall", "storage", "tmp"];
+
+/// Is this guest path in one of [`OWN_DIRS`]?
+fn is_own(path: &str) -> bool {
+    path.strip_prefix('/').and_then(|p| p.split('/').next()).is_some_and(|d| OWN_DIRS.contains(&d))
+}
+
 /// Where tables written by `hf image extract` may be: the root and each
 /// directory up to two levels under it, as (guest prefix, host dir).
 fn table_dirs(root: &Path) -> Vec<(String, PathBuf)> {
@@ -864,14 +910,25 @@ fn table_dirs(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load_links(root: Option<&Path>) -> std::collections::BTreeMap<String, String> {
+fn load_links(root: Option<&Path>, own: Option<&Path>) -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     let Some(root) = root else { return m };
-    let tables = table_dirs(root).into_iter().map(|(g, d)| (g, d.join(SYMLINK_TABLE)));
+    let mut tables: Vec<_> = table_dirs(root).into_iter().map(|(g, d)| (g, d.join(SYMLINK_TABLE))).collect();
+    if let Some(own) = own {
+        // This phone's table has all of the root's too, from its first run on.
+        let table = own.join(SYMLINK_TABLE);
+        let first = !table.exists();
+        tables.retain(|(g, _)| !is_own(g) && (first || !g.is_empty()));
+        tables.push((String::new(), table));
+    }
     for (prefix, file) in tables {
         let Ok(text) = fs::read_to_string(&file) else { continue };
         for line in text.lines() {
             if let Some((p, t)) = line.split_once(" -> ") {
+                // (Not what another phone left in the root itself.)
+                if own.is_some_and(|o| !file.starts_with(o) && is_own(&format!("{prefix}{p}"))) {
+                    continue;
+                }
                 m.insert(normalize("/", &format!("{prefix}{p}")), t.to_string());
             }
         }
@@ -891,7 +948,21 @@ impl Vfs {
     }
 
     pub fn with_clock(root: Option<PathBuf>, clock: Clock) -> Self {
+        let own = root.as_ref().and_then(|_| std::env::var_os("HF_DATA")).filter(|d| !d.is_empty()).map(PathBuf::from);
+        Self::with_own(root, own, clock)
+    }
+
+    /// As [`Vfs::with_clock`], with this phone's own files in `own`.
+    pub fn with_own(root: Option<PathBuf>, own: Option<PathBuf>, clock: Clock) -> Self {
         let root_dir = root.clone();
+        if let Some(root) = &root_dir {
+            if let Some(own) = &own {
+                for d in OWN_DIRS {
+                    let _ = fs::create_dir_all(own.join(d));
+                }
+            }
+            crate::inet::prepare(root, own.as_ref().unwrap_or(root));
+        }
         let stdio = |node, path: &str| Some(Fd { node, path: path.into(), flags: 0, cloexec: false, via: None });
         let sockets: Registry = Rc::new(RefCell::new(HashMap::new()));
         let props = root.as_deref().map(|r| crate::props::Service::from_root(r, &sockets));
@@ -910,6 +981,14 @@ impl Vfs {
                     let p = sys.0.join(path);
                     let _ = fs::create_dir_all(p.parent().unwrap());
                     let _ = fs::write(p, format!("{value}\n"));
+                }
+                for (dir, name, value) in INTERFACE_DEFAULTS {
+                    let all: &[&str] = if dir.ends_with("conf") { &["all", "default", "lo", "dummy0", "eth1"] } else { &["default", "lo", "dummy0", "eth1"] };
+                    for i in all {
+                        let p = sys.0.join("net").join(dir).join(i);
+                        let _ = fs::create_dir_all(&p);
+                        let _ = fs::write(p.join(name), format!("{value}\n"));
+                    }
                 }
                 m.push(("/proc/sys".to_string(), Rc::new(sys)));
             }
@@ -946,10 +1025,10 @@ impl Vfs {
             }
             // The network interfaces (but for tunnels).
             if let Ok(net) = TempDir::new("net") {
-                for (name, [index, flags, mtu, kind, state]) in [("lo", ["1", "0x9", "65536", "772", "unknown"]), ("dummy0", ["2", "0x82", "1500", "1", "down"])] {
+                for (name, [index, flags, mtu, kind, state]) in [("lo", ["1", "0x9", "65536", "772", "unknown"]), ("dummy0", ["2", "0x82", "1500", "1", "down"]), ("eth1", ["3", "0x1003", "1500", "1", "up"])] {
                     let dir = net.0.join(name);
                     let _ = fs::create_dir(&dir);
-                    for (f, v) in [("ifindex", index), ("flags", flags), ("mtu", mtu), ("type", kind), ("address", "00:00:00:00:00:00"), ("operstate", state)] {
+                    for (f, v) in [("ifindex", index), ("flags", flags), ("mtu", mtu), ("type", kind), ("address", if name == "eth1" { crate::netlink::MAC_TEXT } else { "00:00:00:00:00:00" }), ("operstate", state)] {
                         let _ = fs::write(dir.join(f), format!("{v}\n"));
                     }
                 }
@@ -1005,6 +1084,7 @@ impl Vfs {
         let binds = HashMap::from([("/sys/kernel/debug/tracing", "/sys/kernel/tracing"), ("/sys/class/block", "/sys/block")].map(|(a, b)| (a.to_string(), b.to_string())));
         Self {
             root,
+            own: own.clone(),
             cwd: "/".into(),
             fds: vec![stdio(Node::Stdin, ""), stdio(Node::Stdout, ""), stdio(Node::Stderr, "")],
             rng: 0x2545_f491_4f6c_dd1d,
@@ -1037,7 +1117,7 @@ impl Vfs {
             overlay: if root_dir.is_some() { crate::desktop::files(crate::device::current().desktop) } else { &[] },
             pack: Rc::new(RefCell::new(root_dir.as_deref().and_then(crate::pack::Pack::load))),
             xattrs: Default::default(),
-            meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref()))),
+            meta: Rc::new(RefCell::new(MetaTable::load(root_dir.as_deref(), own.as_deref()))),
             bpf_pins: Default::default(),
             kernel: Default::default(),
             cgroups: Default::default(),
@@ -1046,7 +1126,7 @@ impl Vfs {
             gpu: Default::default(),
             links: Rc::new(RefCell::new({
                 // (a table from an older run may hold links under /dev)
-                let mut l = load_links(root_dir.as_deref());
+                let mut l = load_links(root_dir.as_deref(), own.as_deref());
                 l.retain(|p, _| !(p.starts_with("/dev/") || p.starts_with("/proc/sys/")));
                 l
             })),
@@ -1068,6 +1148,11 @@ impl Vfs {
         self.root.as_deref()
     }
 
+    /// Where this phone's own files are.
+    pub fn own_root(&self) -> Option<&Path> {
+        self.own.as_deref().or(self.root())
+    }
+
     /// Is `g` inside one of the per-run mounts?
     fn in_mount(&self, g: &str) -> bool {
         self.mounts.iter().any(|(m, _)| under(g, m))
@@ -1084,7 +1169,10 @@ impl Vfs {
         use std::path::Component;
         let (mut p, rest) = match self.mounts.iter().find(|(m, _)| under(real, m)) {
             Some((m, dir)) => (dir.0.clone(), &real[m.len()..]),
-            None => (self.root.clone().ok_or(ENOENT)?, real),
+            None => {
+                let own = self.own.as_ref().filter(|_| is_own(real));
+                (own.or(self.root.as_ref()).cloned().ok_or(ENOENT)?, real)
+            }
         };
         for c in rest.split('/').filter(|c| !c.is_empty()) {
             let c = host_name(c);
@@ -1761,6 +1849,7 @@ impl Vfs {
             Node::Pid(p, e) => Node::Pid(*p, e.clone()),
             Node::CgroupProcs(r, d, p) => Node::CgroupProcs(r, d.clone(), *p),
             Node::Inet(f, t) => Node::Inet(*f, *t),
+            Node::Net(n) => Node::Net(n.clone()),
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Tun(t) => Node::Tun(t.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
@@ -1824,6 +1913,7 @@ impl Vfs {
     fn sharing(&self, fds: Vec<Option<Fd>>) -> Vfs {
         Vfs {
             root: self.root.clone(),
+            own: self.own.clone(),
             cwd: self.cwd.clone(),
             fds,
             rng: self.rng ^ 0x9e37_79b9,
@@ -1885,6 +1975,7 @@ impl Vfs {
             }
             Node::Txn(..) | Node::Bpf(_) | Node::CgroupProcs(..) => Ready::Always,
             Node::Inet(..) => Ready::Unconnected,
+            Node::Net(n) => Ready::Net(n.clone()),
             Node::Gpu(c) => Ready::Gpu(c.clone()),
             Node::Tun(_) => Ready::Unconnected, // (nothing to read, ever)
             Node::Bt(c) => Ready::Bt(c.clone()),
@@ -2001,6 +2092,7 @@ impl Vfs {
             Node::Signal(s) => s.borrow_mut().read(buf, nb),
             Node::Epoll(_) | Node::Binder(_) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Err(EINVAL),
             Node::Inet(..) => Err(if nb { EAGAIN } else { ENOTCONN }),
+            Node::Net(n) => n.borrow_mut().recv(buf, false).map(|r| r.0.min(buf.len())).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::Gpu(c) => c.borrow_mut().read(buf),
             Node::Tun(t) if t.name().is_none() => Err(77), // EBADFD
             Node::Tun(_) => Err(if nb { EAGAIN } else { EBLOCK }),
@@ -2071,6 +2163,7 @@ impl Vfs {
             Node::Stdin | Node::Dir(..) | Node::Image(..) | Node::Epoll(_) | Node::Timer(_) | Node::Signal(_) => Err(EBADF),
             Node::Binder(_) | Node::Bpf(_) | Node::Pid(..) => Err(EINVAL),
             Node::Inet(..) => Err(ENOTCONN),
+            Node::Net(n) => done(crate::inet::send(n, data).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e })),
             Node::CgroupProcs(root, dir, me) => {
                 let text = String::from_utf8_lossy(data);
                 let mut m = cgroups.borrow_mut();
@@ -2357,7 +2450,7 @@ impl Vfs {
             return Ok(());
         }
         let text: String = self.links.borrow().iter().filter(|(p, _)| !self.in_mount(p)).map(|(p, t)| format!("{p} -> {t}\n")).collect();
-        fs::write(root.join(SYMLINK_TABLE), text).map_err(|e| io_errno(&e))
+        fs::write(self.own.as_ref().unwrap_or(root).join(SYMLINK_TABLE), text).map_err(|e| io_errno(&e))
     }
 
     /// Hard link `to` -> the file at `from`.
@@ -2382,7 +2475,7 @@ impl Vfs {
         match &f.node {
             Node::Pipe(_) => Ok(Stat { ino: 0x7000 + fd as u64, mode: S_IFIFO | 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             Node::Sock(_) if f.path.starts_with("/dev/pt") => Ok(Stat { ino: ino(&f.path), mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 136 << 8 | pty_of(&f.path).unwrap_or(0) as u64, ..Default::default() }),
-            Node::Sock(_) | Node::Inet(..) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
+            Node::Sock(_) | Node::Inet(..) | Node::Net(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00, ..Default::default() }),
             Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
@@ -2682,6 +2775,10 @@ impl Vfs {
 
     pub fn eventfd(&mut self, initial: u64, flags: u64) -> Result<i64, i64> {
         const EFD_SEMAPHORE: u64 = 1;
+        // (Chromium tries flags that don't exist, and stops if they work.)
+        if flags & 0xffff_ffff & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
         self.install_node(Node::Event(EventFd::new(initial, flags & EFD_SEMAPHORE != 0)), "anon_inode:[eventfd]", flags)
     }
 
@@ -2794,7 +2891,54 @@ impl Vfs {
             let path = if family == 10 { TCP6 } else { TCP4 };
             return self.install_node(Node::Sock(Sock::Fresh { stype, name: None }), path, ty);
         }
+        if stype == crate::ipc::SOCK_DGRAM && matches!(family, 2 | 10) {
+            return self.install_node(Node::Net(crate::inet::open(family as u16, false)), "socket:", ty);
+        }
         self.install_node(Node::Inet(family as u32, stype), "socket:", ty)
+    }
+
+    /// The host's socket behind `fd`, if there can be one.
+    pub fn net_of(&self, fd: i64) -> Option<crate::inet::Ref> {
+        match &self.fd(fd).ok()?.node {
+            Node::Net(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    /// The TCP socket `fd` is about to connect to another machine: from now
+    /// on it is one of the host's.
+    pub fn tcp_out(&mut self, fd: i64) -> Result<(), i64> {
+        let family = self.tcp_family(fd).ok_or(EINVAL)?;
+        let port = match self.sock(fd)? {
+            Sock::Fresh { name, .. } => name.as_deref().and_then(|n| n.strip_prefix("tcp:")?.parse().ok()),
+            Sock::Connected { .. } => return Err(EISCONN),
+            _ => return Err(EINVAL),
+        };
+        let before = self.ready_of(fd)?;
+        let n = crate::inet::open(family, true);
+        n.borrow_mut().set_port(port.unwrap_or(0));
+        self.fd_mut(fd)?.node = Node::Net(n.clone());
+        let after = Ready::Net(n);
+        for f in self.fds.iter().flatten() {
+            if let Node::Epoll(e) = &f.node {
+                e.borrow_mut().moved(fd, &before, &after);
+            }
+        }
+        Ok(())
+    }
+
+    /// May this user open internet sockets? Android's packages without the
+    /// INTERNET permission may not: `netd` keeps a map of them for a BPF
+    /// program (`inet_socket_create`), whose answer this is.
+    pub fn may_internet(&self, uid: u32) -> bool {
+        const INTERNET: u8 = 4;
+        if uid % 100_000 < 10_000 {
+            return true;
+        }
+        let pins = self.bpf_pins.borrow();
+        let Some(crate::bpf::Obj::Map(m)) = pins.get("/sys/fs/bpf/netd_shared/map_netd_uid_permission_map") else { return true };
+        let v = m.borrow().lookup(&uid.to_le_bytes());
+        v.map_or(true, |v| v[0] & INTERNET != 0) // (not listed: it may)
     }
 
     /// The address family of the TCP socket `fd`, if it is one. Its names
@@ -2862,6 +3006,15 @@ impl Vfs {
         let name = Some(format!("netlink:{protocol}:{port}"));
         let s = Sock::Connected { stype: ty as u32 & 0xf, rx: Some(PipeEnd::new(&p, false)), tx: Some(PipeEnd::new(&p, true)), name, peer: None };
         self.install_node(Node::Sock(s), "socket:", ty)
+    }
+
+    /// The netlink socket `fd` joins and leaves multicast groups.
+    pub fn netlink_groups(&self, fd: i64, add: u64, drop: u64) -> Result<(), i64> {
+        let (protocol, port) = self.netlink_of(fd).ok_or(EINVAL)?;
+        if let Node::Sock(Sock::Connected { tx: Some(tx), .. }) = &self.fd(fd)?.node {
+            self.net.borrow_mut().listen(protocol, port, add, drop, || tx.clone());
+        }
+        Ok(())
     }
 
     /// The protocol and address of a netlink socket.
@@ -3159,6 +3312,7 @@ impl Vfs {
         match &mut self.fd_mut(fd)?.node {
             Node::Pipe(e) => Ok(e.pending()),
             Node::Sock(s) => Ok(s.pending()),
+            Node::Net(n) => Ok(n.borrow().pending()),
             Node::File(h) => {
                 let pos = h.stream_position().map_err(|e| io_errno(&e))?;
                 let len = h.metadata().map_err(|e| io_errno(&e))?.len();
@@ -3216,6 +3370,42 @@ mod tests {
         v.close(a).unwrap();
         v.close(b).unwrap();
         assert_eq!((names(), fs::read(dir.0.join("d/name")).unwrap()), (1, b"hello".to_vec()));
+    }
+
+    #[test]
+    fn unknown_flags_are_refused() {
+        let mut v = Vfs::new(None);
+        assert_eq!(v.eventfd(0, 0xffff_ffff), Err(EINVAL));
+        assert_eq!(v.memfd("", 0xffff_ffff), Err(EINVAL));
+        assert!(v.eventfd(0, 1 | O_NONBLOCK | O_CLOEXEC).is_ok() && v.memfd("a", 3).is_ok());
+    }
+
+    #[test]
+    fn phones_sharing_a_root() {
+        let root = TempDir::new("shared").unwrap();
+        for d in ["system", "data"] {
+            fs::create_dir(root.0.join(d)).unwrap();
+        }
+        fs::write(root.0.join("system/a"), "image").unwrap();
+        fs::write(root.0.join("data/old"), "not theirs").unwrap();
+        fs::write(root.0.join(SYMLINK_TABLE), "/etc -> /system\n/data/link -> /system\n").unwrap();
+        fs::write(root.0.join(META_TABLE), "/system/a 1 2 600\n/data/old 5 5 -\n").unwrap();
+        let dirs = [TempDir::new("one").unwrap(), TempDir::new("two").unwrap()];
+        let phone = |k: usize| Vfs::with_own(Some(root.0.clone()), Some(dirs[k].0.clone()), Default::default());
+        let one = phone(0);
+        assert_eq!(one.read_file("/etc/a").unwrap(), b"image");
+        assert_eq!(one.stat_path("/system/a").unwrap().uid, 1);
+        assert!(one.stat_path("/data/old").is_err() && one.lstat_path("/data/link").is_err());
+        one.mkdir("/data/app").unwrap();
+        one.set_meta("/data/app", Some((7, 7)), None).unwrap();
+        one.symlink("/data/app", "/data/link").unwrap();
+        drop(one);
+        let one = phone(0);
+        assert_eq!(one.stat_path("/data/link").unwrap().uid, 7, "kept");
+        assert_eq!(one.read_file("/etc/a").unwrap(), b"image");
+        assert!(phone(1).stat_path("/data/app").is_err(), "the other has its own");
+        assert!(!root.0.join("data/app").exists());
+        assert!(!fs::read_to_string(root.0.join(SYMLINK_TABLE)).unwrap().contains("app"));
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod hv;
 pub mod x86abi;
 pub mod binder;
 pub mod inflate;
+pub mod inet;
 pub mod input;
 pub mod ipc;
 pub mod jit;
