@@ -217,6 +217,13 @@ impl Process {
             return self.vfs.fstat(fd);
         }
         let g = self.vfs.resolve(fd, path)?;
+        // `/proc/self/fd/N` leads to the open file itself, also when that has
+        // no path (Android's native zygote checks its socket this way).
+        if flags & AT_SYMLINK_NOFOLLOW == 0 && self.proc_link(&g).is_some() {
+            if let Some(n) = g.rsplit_once("/fd/").and_then(|(_, n)| n.parse().ok()) {
+                return self.vfs.fstat(n).map_err(|_| ENOENT);
+            }
+        }
         if self.proc_dir(&g).is_some() {
             Ok(crate::vfs::Vfs::dir_stat(&g))
         } else if g.starts_with("/proc/") && self.proc_file(&g).is_some() {

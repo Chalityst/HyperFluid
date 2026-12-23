@@ -276,6 +276,8 @@ pub enum Ready {
     Net(crate::inet::Ref),
     /// An open input device.
     Input(crate::input::Ref),
+    /// A sound device: writable when a block's worth of room is there.
+    Snd(crate::snd::Ref, Clock),
 }
 
 impl Ready {
@@ -316,6 +318,7 @@ impl Ready {
             Ready::Watch(c) => if c.borrow().readable() { POLLIN } else { 0 },
             Ready::Net(c) => c.borrow().revents(),
             Ready::Input(c) => POLLOUT | if c.borrow().readable() { POLLIN } else { 0 },
+            Ready::Snd(c, now) => if c.borrow().room_at().is_some_and(|t| t <= now.get()) { POLLOUT } else { 0 },
             Ready::Listen(l) => {
                 if l.borrow().backlog.is_empty() {
                     0
@@ -373,6 +376,7 @@ impl Ready {
             Ready::Watch(c) => c.borrow().gen,
             Ready::Net(c) => c.borrow().gen,
             Ready::Input(c) => c.borrow().gen,
+            Ready::Snd(c, _) => c.borrow().written(),
             Ready::Always | Ready::Unconnected | Ready::Epoll(_) => 0,
         }
     }
@@ -400,6 +404,7 @@ impl Ready {
             (Ready::Watch(a), Ready::Watch(b)) => Rc::ptr_eq(a, b),
             (Ready::Net(a), Ready::Net(b)) => Rc::ptr_eq(a, b),
             (Ready::Input(a), Ready::Input(b)) => Rc::ptr_eq(a, b),
+            (Ready::Snd(a, _), Ready::Snd(b, _)) => Rc::ptr_eq(a, b),
             (Ready::Binder(a, p, t), Ready::Binder(b, q, u)) => Rc::ptr_eq(a, b) && p == q && t == u,
             (Ready::Always, Ready::Always) | (Ready::Unconnected, Ready::Unconnected) => true,
             _ => false,
@@ -425,6 +430,7 @@ impl Ready {
             Ready::Watch(_) => "inotify".into(),
             Ready::Net(_) => "internet socket".into(),
             Ready::Input(_) => "input".into(),
+            Ready::Snd(..) => "sound".into(),
         }
     }
 
@@ -458,6 +464,11 @@ impl Ready {
             Ready::Watch(c) => out.keys.push(c.as_ptr() as usize),
             Ready::Net(c) => out.keys.push(c.as_ptr() as usize),
             Ready::Input(c) => out.keys.push(c.as_ptr() as usize),
+            // (Without a time, another thread has to do something first.)
+            Ready::Snd(c, _) => match c.borrow().room_at() {
+                Some(d) if d > now => out.deadlines.push(d),
+                _ => out.always = true,
+            },
             Ready::Epoll(e) => {
                 out.keys.push(e.as_ptr() as usize);
                 if depth < 4 {
@@ -475,6 +486,7 @@ impl Ready {
     fn deadline_at(&self, depth: u32) -> Option<u64> {
         match self {
             Ready::Timer(t) => t.borrow().deadline,
+            Ready::Snd(c, _) => c.borrow().room_at(),
             Ready::Epoll(e) if depth < 4 => e.borrow().list.iter().filter(|i| !i.disabled).filter_map(|i| i.ready.deadline_at(depth + 1)).min(),
             _ => None,
         }

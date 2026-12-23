@@ -98,6 +98,39 @@ pub struct Waits {
     pub runnable: BTreeSet<u64>,
     /// No alarm is due before this.
     pub alarm: Option<u64>,
+    /// Priorities that threads were given (missing: the usual one).
+    prios: HashMap<u64, Prio>,
+    /// The urgent threads (process, thread), most urgent first.
+    pub urgent: Vec<(u64, u64)>,
+}
+
+/// A thread's priority, as Linux keeps it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Prio {
+    pub nice: i8,
+    /// 0: normal, 1: SCHED_FIFO, 2: SCHED_RR, 3: batch, 5: idle.
+    pub policy: u8,
+    /// The real-time priority, 1 to 99.
+    pub rt: u8,
+}
+
+impl Prio {
+    /// How urgent: 0 for threads that wait for their turn. Android gives
+    /// its sound threads a real-time policy or nice -16 and lower.
+    fn urgency(self) -> u32 {
+        match self.policy {
+            1 | 2 => 100 + self.rt as u32,
+            0 if self.nice <= -16 => -(self.nice as i32) as u32,
+            _ => 0,
+        }
+    }
+
+    /// Android's THREAD_PRIORITY_BACKGROUND and below: downloads, indexing
+    /// and the like. They run when the others leave time. So do all but the
+    /// urgent threads of a process that is in the background itself.
+    pub fn background(self, process: bool) -> bool {
+        self.urgency() == 0 && (process || self.nice >= 10 || matches!(self.policy, 3 | 5))
+    }
 }
 
 impl Waits {
@@ -111,6 +144,35 @@ impl Waits {
     /// The thread exited.
     pub fn forget(&mut self, tid: u64) {
         self.live.remove(&tid);
+        if self.prios.remove(&tid).is_some() {
+            self.urgent.retain(|u| u.1 != tid);
+        }
+    }
+
+    pub fn prio(&self, tid: u64) -> Prio {
+        self.prios.get(&tid).copied().unwrap_or_default()
+    }
+
+    /// Thread `tid` of process `pid` gets priority `p`.
+    pub fn set_prio(&mut self, pid: u64, tid: u64, p: Prio) {
+        self.prios.insert(tid, p);
+        self.urgent.retain(|u| u.1 != tid);
+        if p.urgency() > 0 {
+            self.enlist((pid, tid));
+        }
+    }
+
+    /// Put an urgent thread behind the others that are as urgent.
+    fn enlist(&mut self, u: (u64, u64)) {
+        let mine = self.prio(u.1).urgency();
+        let at = self.urgent.iter().position(|o| self.prio(o.1).urgency() < mine).unwrap_or(self.urgent.len());
+        self.urgent.insert(at, u);
+    }
+
+    /// The urgent thread at `i` runs now: its equals are next.
+    pub fn urgent_ran(&mut self, i: usize) {
+        let u = self.urgent.remove(i);
+        self.enlist(u);
     }
 
     pub fn current(&self, e: &Entry) -> bool {
@@ -192,6 +254,26 @@ mod tests {
             w.register(e, Needs { keys: vec![24], ..Default::default() });
         }
         assert!(w.take(24).len() <= 64);
+    }
+
+    #[test]
+    fn urgent_threads_go_by_priority_and_take_turns() {
+        let mut w = Waits::default();
+        let nice = |nice| Prio { nice, ..Prio::default() };
+        w.set_prio(1, 10, nice(-10)); // the screen: not urgent
+        w.set_prio(1, 11, nice(-16));
+        w.set_prio(2, 20, nice(-19));
+        w.set_prio(3, 30, Prio { policy: 1, rt: 2, nice: 0 });
+        w.set_prio(3, 31, nice(-19));
+        assert_eq!(w.urgent, [(3, 30), (2, 20), (3, 31), (1, 11)]);
+        w.urgent_ran(1);
+        assert_eq!(w.urgent, [(3, 30), (3, 31), (2, 20), (1, 11)]);
+        w.set_prio(3, 30, nice(0));
+        w.forget(20);
+        assert!(nice(10).background(false) && !nice(4).background(false));
+        assert!(nice(0).background(true) && !nice(-19).background(true));
+        assert_eq!(w.urgent, [(3, 31), (1, 11)]);
+        assert_eq!((w.prio(10), w.prio(20)), (nice(-10), Prio::default()));
     }
 
     #[test]

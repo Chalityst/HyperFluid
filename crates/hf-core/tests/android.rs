@@ -140,7 +140,7 @@ fn init_boots_and_starts_services() {
     let bin = std::fs::read(root.join("system/bin/init")).unwrap();
     let mut p = Process::from_elf(&bin, &["/system/bin/init", "second_stage"], &[], DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
     let mut out = Vec::new();
-    let r = p.run(&mut out, 2_500_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
+    let r = p.run(&mut out, 3_000_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
     assert_eq!(r, Outcome::Stopped(hf_core::Exit::Limit));
     let procs: Vec<(u64, String)> = p.ps().into_iter().map(|(pid, exe, ..)| (pid, exe)).collect();
     let running = |exe: &str| procs.iter().any(|(_, e)| e == exe);

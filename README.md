@@ -10,9 +10,9 @@ A high-performance Android emulator written from scratch in Rust.
 >
 > **You can use it with the mouse and keyboard**, as a phone or as a desktop
 > with apps in windows, both with HyperFluid's own look, and it is on the
-> internet. **HyperFluid Manager** makes and starts as many separate phones as
-> you like. There is no sound yet. ARM64 programs run too, through HyperFluid's own CPU core
-> and JIT, but ARM apps don't run inside x86-64 Android yet.
+> internet and plays sound. **HyperFluid Manager** makes and starts as many
+> separate phones as you like. ARM64 programs run too, through HyperFluid's own
+> CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
 
 | Works | Not yet |
 |---|---|
@@ -23,7 +23,8 @@ A high-performance Android emulator written from scratch in Rust.
 | Several separate phones, made and started with HyperFluid Manager | |
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
-| Java apps and system services, Binder, SELinux in permissive mode | Sound, camera, sensors |
+| Sound, through the PC's speakers | Microphone (apps record silence) |
+| Java apps and system services, Binder, SELinux in permissive mode | Camera, sensors |
 | Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
 | ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
 | One processor core | Several cores |
@@ -41,7 +42,7 @@ one can be measured and optimized on its own:
 4. **Hypervisor**: run x86-64 Android's code directly on the processor
    *(done on Windows, with one virtual processor; several are being prepared)*
 5. **Android**: bionic, the linker, ART, Binder, the services and the GPU
-   *(boots to the home screen and takes input, and is online; sound next)*
+   *(boots to the home screen and takes input, is online and has sound)*
 6. **Google services**: run apps that depend on Google Play Services (sign-in,
    push notifications via FCM, Maps, location, in-app billing, Play Integrity).
    Google's own GMS apps can't be bundled without a license from Google, so
@@ -59,7 +60,7 @@ crates/
              memory      memory.rs frames.rs
              Linux       linux.rs signal.rs waits.rs ipc.rs vfs.rs pack.rs cgroup.rs bpf.rs netfilter.rs vdso.rs
              Android     binder.rs props.rs logd.rs device.rs (the phone's identity and screen)
-             devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth), inet.rs netlink.rs (network)
+             devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth), inet.rs netlink.rs (network), snd.rs (sound)
              images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
   hf-manager/  HyperFluid Manager: makes, sets up and starts instances
@@ -191,6 +192,7 @@ own, so an app that looks closely can tell.
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
 | `HF_NET=0` | No internet |
+| `HF_SOUND=0` | No sound (`1`: also without a window) |
 | `HF_SHELL=<file>` | HyperFluid's home screen (default: `HyperFluidShell.apk` beside the program; `0`: Android's own) |
 | `HF_THEME=<folder>` | HyperFluid's look for Android itself, built by `shell/build_overlays.py` (default: `HyperFluidTheme` beside the program; `0`: Android's own look) |
 
@@ -207,6 +209,11 @@ own, so an app that looks closely can tell.
   page faults.
 - A blocked thread is registered under what it waits for, so a switch only
   looks at threads whose wait may be over.
+- Threads take turns of up to 2 ms. Those Android marks as urgent (sound,
+  mostly) go first, and background ones (downloads, indexing) get one turn in
+  nine while others are busy.
+- The guest's clock counts the time its programs run, so it falls behind the
+  PC's when it is busy. While sound plays it is kept on time.
 
 ### Settings for debugging
 
@@ -220,6 +227,8 @@ own, so an app that looks closely can tell.
 | `HF_HVSTATS=1` | Where the time went: exits, page faults, the costliest system calls |
 | `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process. Ctrl+F12 in the window prints it at any time |
 | `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |
+| `HF_SCHED=top` | Every five seconds, which threads used the time, and the longest turns |
+| `HF_SOUND=debug`, `HF_SOUND_FILE=<name>.wav` | How often a sound device ran out of frames; save what Android plays |
 | `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
 | `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0` | Turn one optimization off |
 
@@ -232,6 +241,9 @@ own, so an app that looks closely can tell.
   in Gallery only after Android's next scan.
 - On Android 17 a window brought back from the taskbar may come back in the
   middle of the screen, and desktop icons are hidden while a window is open.
+- For a minute or two after the home screen appears, Google's own background
+  work keeps the one processor core busy, and apps open slowly. A page change
+  may then show a black screen for some seconds.
 - There is no modem and no NFC chip, and Android is told so: Google's Phone and
   Messages apps can't call or text.
 - The desktop's "Phone mode" and "Power" don't do anything yet.
@@ -517,7 +529,7 @@ saturating shifts by register; MMU and exception levels.
   to an object stay in order, and pool threads are asked for with
   `BR_SPAWN_LOOPER`. Not yet: freezing, priority inheritance.
 - **Android bits:** see the Android section above for the services; also
-  `statfs`/`fstatfs`, the scheduler-policy calls,
+  `statfs`/`fstatfs`, thread priorities (nice and the real-time policies),
   `readlink` of `/proc/self/{exe,fd/N}`, `chmod`/`chown` family (accepted; the
   host keeps no Linux modes), `capget`/`capset`, `rt_tgsigqueueinfo`,
   `prctl(PR_{SET,GET}_TAGGED_ADDR_CTRL)`, pipe-size `fcntl`s.

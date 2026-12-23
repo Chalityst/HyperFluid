@@ -31,6 +31,8 @@ pub mod binder;
 pub mod inflate;
 pub mod inet;
 pub mod input;
+pub mod snd;
+mod top;
 pub mod ipc;
 pub mod jit;
 pub mod kconfig;

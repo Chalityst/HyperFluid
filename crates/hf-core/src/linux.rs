@@ -55,6 +55,14 @@ pub const BRK_MAX: u64 = 64 << 20;
 const PAGE: u64 = 4096;
 /// Instructions a thread runs before the scheduler switches to the next one.
 pub const SLICE: u64 = 20_000;
+/// So many urgent threads may run before one of the others gets a turn.
+const URGENT_RUN: u32 = 8;
+/// Background threads get one turn after so many of the others (about what
+/// Linux gives nice 10 next to nice 0).
+const LOW_WAIT: u32 = 8;
+/// Android gives each process an `oom_score_adj`. Above this one it is
+/// neither on the screen, nor playing, nor used by one that is.
+const PERCEPTIBLE: u32 = 200;
 /// Virtual nanoseconds per guest instruction (about HyperFluid's speed).
 pub const NS_PER_INSN: u64 = 10;
 
@@ -493,6 +501,8 @@ pub struct Process {
     waits: Waits,
     /// `HF_SCHED=check`: verify each switch with a full scan.
     sched_check: bool,
+    /// `HF_SCHED=top`: who uses the time.
+    top: Option<crate::top::Top>,
     next_tid: u64,
     rng: u64,
     /// The virtual clock (shared with timers in every process's files).
@@ -510,6 +520,13 @@ pub struct Process {
     /// Instructions the current thread has run in its slice, syscalls
     /// included: a thread that keeps making syscalls is still preempted.
     slice_used: u64,
+    /// Urgent threads that ran in a row since the last one in turn.
+    urgent_run: u32,
+    /// The process and thread index that ran last in turn.
+    /// (the usual threads, background threads).
+    turn: [(u64, usize); 2],
+    /// Turns since a background thread had one.
+    low_wait: u32,
     /// `HF_STRACE=<text>`: trace the system calls of programs whose path
     /// contains it.
     trace_exe: Option<String>,
@@ -835,6 +852,7 @@ impl Process {
             procs: Vec::new(),
             waits: Waits::default(),
             sched_check: std::env::var("HF_SCHED").is_ok_and(|v| v == "check"),
+            top: crate::top::Top::new(),
             next_tid: PID + 1,
             rng: 0x9e37_79b9_7f4a_7c15,
             clock,
@@ -844,6 +862,9 @@ impl Process {
             trace: false,
             ram,
             slice_used: 0,
+            urgent_run: 0,
+            turn: [(PID, 0); 2],
+            low_wait: 0,
         }
     }
 
@@ -886,6 +907,7 @@ impl Process {
                 Ready::Watch(_) => "inotify".into(),
                 Ready::Net(n) => format!("internet {:?}", n.borrow().peer()),
                 Ready::Input(_) => "input".into(),
+                Ready::Snd(..) => "sound".into(),
             };
             format!("{what} want {:#x} have {:#x}", w.events, w.ready.revents())
         };
@@ -1692,6 +1714,15 @@ impl Process {
 
     fn reschedule(&mut self) -> bool {
         self.slice_used = 0;
+        if let Some(t) = &mut self.top {
+            t.stop();
+            if let Some(s) = t.report() {
+                eprintln!("{s}");
+            }
+        }
+        if crate::snd::playing(self.clock.get()) {
+            self.keep_pace();
+        }
         loop {
             if self.host_input() {
                 self.halt = Some(Flow::Exit(0)); // the window was closed
@@ -1708,38 +1739,43 @@ impl Process {
                 crate::hv::stats::add(&crate::hv::stats::WAKE_NS, t0.elapsed().as_nanos() as u64);
             }
             if self.pick_next() {
+                let tid = self.tid();
+                if let Some(t) = &mut self.top {
+                    t.start(tid, &self.exe, self.urgent_run > 0);
+                }
                 return true;
             }
             let next = self.next_deadline();
+            let t0 = std::time::Instant::now();
             if !self.idle(next) {
                 return false;
+            }
+            if let Some(t) = &mut self.top {
+                t.idled(t0.elapsed());
             }
         }
     }
 
     fn pick_next(&mut self) -> bool {
-        let n = self.threads.len();
-        let here = |s: &Self, mut ks: std::ops::Range<usize>| ks.find(|&t| s.threads[t].state.runnable());
-        // Other threads of this process first, then other processes, then
-        // the current thread itself.
-        let mut pick = here(self, self.cur + 1..n).map(|t| (None, t));
-        if pick.is_none() {
-            let order: Vec<u64> = self.waits.runnable.range(self.pid + 1..).chain(self.waits.runnable.range(..=self.pid)).copied().collect();
-            for pid in order {
-                pick = self.procs.iter().position(|p| p.pid == pid).and_then(|k| {
-                    let p = &self.procs[k];
-                    let n = p.threads.len();
-                    (0..n).map(|i| (p.cur + i) % n).find(|&t| p.threads[t].state.runnable()).map(|t| (Some(k), t))
-                });
-                if pick.is_some() {
-                    break;
-                }
-                self.waits.runnable.remove(&pid);
+        let urgent = if self.urgent_run < URGENT_RUN { self.pick_urgent() } else { None };
+        let pick = match urgent {
+            Some(p) => {
+                self.urgent_run += 1;
+                Some(p)
             }
-        }
-        if pick.is_none() {
-            pick = here(self, 0..(self.cur + 1).min(n)).map(|t| (None, t));
-        }
+            None => {
+                // Background threads get one turn in so many, or what is left.
+                let low = self.low_wait >= LOW_WAIT;
+                let p = self.pick_in_turn(low).map(|p| (p, low));
+                let p = p.or_else(|| self.pick_in_turn(!low).map(|p| (p, !low)));
+                self.urgent_run = 0;
+                p.map(|((k, t), low)| {
+                    self.low_wait = if low { 0 } else { self.low_wait + 1 };
+                    self.turn[low as usize] = (k.map_or(self.pid, |k| self.procs[k].pid), t);
+                    (k, t)
+                })
+            }
+        };
         match pick {
             Some((k, t)) => {
                 if let Some(k) = k {
@@ -1750,6 +1786,119 @@ impl Process {
             }
             None => false,
         }
+    }
+
+    /// Where process `pid` is: `Some(None)` is the running one.
+    fn proc_at(&self, pid: u64) -> Option<Option<usize>> {
+        if pid == self.pid {
+            return Some(None);
+        }
+        self.procs.iter().position(|p| p.pid == pid).map(Some)
+    }
+
+    /// A runnable thread that Android marked as urgent (sound, mostly: it
+    /// has to be done within milliseconds). The highest priority goes
+    /// first; equals take turns.
+    fn pick_urgent(&mut self) -> Option<(Option<usize>, usize)> {
+        for i in 0..self.waits.urgent.len() {
+            let (pid, tid) = self.waits.urgent[i];
+            if pid != self.pid && !self.waits.runnable.contains(&pid) {
+                continue;
+            }
+            let Some(k) = self.proc_at(pid) else { continue };
+            let threads = k.map_or(&self.threads, |k| &self.procs[k].threads);
+            if let Some(t) = threads.iter().position(|t| t.tid == tid && t.state.runnable()) {
+                self.waits.urgent_ran(i);
+                return Some((k, t));
+            }
+        }
+        None
+    }
+
+    /// Everyone in turn: the later threads of the process that had the last
+    /// turn, the other processes, then that process from its first thread.
+    /// Background threads (`low`) and the others take turns separately.
+    fn pick_in_turn(&mut self, low: bool) -> Option<(Option<usize>, usize)> {
+        let (turn, last) = self.turn[low as usize];
+        let find = |s: &Self, k: Option<usize>, r: std::ops::Range<usize>| {
+            let (pid, threads) = k.map_or((s.pid, &s.threads), |k| (s.procs[k].pid, &s.procs[k].threads));
+            let behind = s.in_background(pid);
+            let ready = |t: &Thread| t.state.runnable() && s.waits.prio(t.tid).background(behind) == low;
+            let mut r = r.start.min(threads.len())..r.end.min(threads.len());
+            r.find(|&t| ready(&threads[t])).map(|t| (k, t))
+        };
+        let home = self.proc_at(turn);
+        if let Some(p) = home.and_then(|k| find(self, k, last + 1..usize::MAX)) {
+            return Some(p);
+        }
+        // (The running process is not in the list of parked ones.)
+        let mut order: Vec<u64> = self.waits.runnable.range(turn + 1..).chain(self.waits.runnable.range(..turn)).copied().collect();
+        if turn != self.pid {
+            let key = |p: u64| (p < turn, p);
+            let at = order.partition_point(|&p| key(p) < key(self.pid));
+            order.insert(at, self.pid);
+        }
+        for pid in order {
+            let Some(k) = self.proc_at(pid) else {
+                self.waits.runnable.remove(&pid);
+                continue;
+            };
+            if let Some(p) = find(self, k, 0..usize::MAX) {
+                return Some(p);
+            }
+            if k.is_some_and(|k| !self.procs[k].threads.iter().any(|t| t.state.runnable())) {
+                self.waits.runnable.remove(&pid);
+            }
+        }
+        home.and_then(|k| find(self, k, 0..last + 1))
+    }
+
+    /// Does Android count process `pid` as a background one?
+    fn in_background(&self, pid: u64) -> bool {
+        self.oom_adj.get(&pid).is_some_and(|s| {
+            let mut b = [0; 8];
+            let n = s.borrow().read_at(0, &mut b);
+            let v = b[..n].iter().take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (c - b'0') as u32);
+            v > PERCEPTIBLE // (none for a negative one)
+        })
+    }
+
+    /// The process that has thread `tid`.
+    fn pid_of(&self, tid: u64) -> Option<u64> {
+        let has = |ts: &[Thread]| ts.iter().any(|t| t.tid == tid && !matches!(t.state, TState::Dead));
+        if has(&self.threads) {
+            return Some(self.pid);
+        }
+        self.procs.iter().find(|p| has(&p.threads)).map(|p| p.pid)
+    }
+
+    /// The priority calls. A real-time policy or a very low nice value makes
+    /// a thread urgent (see [`Waits::set_prio`]); other values are only kept.
+    fn priority(&mut self, n: u64, a: [u64; 6]) -> Result<i64, i64> {
+        let by_who = matches!(n, nr::SETPRIORITY | nr::GETPRIORITY);
+        if by_who && a[0] != 0 {
+            return Ok(if n == nr::GETPRIORITY { 20 } else { 0 }); // a group or a user
+        }
+        let tid = match if by_who { a[1] } else { a[0] } as u32 {
+            0 => self.tid(),
+            t => t as u64,
+        };
+        let mut p = self.waits.prio(tid);
+        match n {
+            nr::GETPRIORITY => return Ok(20 - p.nice as i64),
+            nr::SCHED_GETSCHEDULER => return Ok(p.policy as i64),
+            nr::SCHED_GETPARAM => return self.write_bytes(a[1], &(p.rt as i32).to_le_bytes()).map(|_| 0),
+            nr::SETPRIORITY => p.nice = (a[2] as i32).clamp(-20, 19) as i8,
+            nr::SCHED_SETPARAM => p.rt = self.read_u32(a[1])?.min(99) as u8,
+            _ => {
+                p.policy = (a[1] & 0xf) as u8; // (without SCHED_RESET_ON_FORK)
+                p.rt = self.read_u32(a[2])?.min(99) as u8;
+            }
+        }
+        if let Some(pid) = self.pid_of(tid) {
+            self.waits.set_prio(pid, tid, p);
+        }
+        Ok(0)
     }
 
     fn live_threads(&self) -> usize {
@@ -2475,6 +2624,7 @@ impl Process {
                 _ => Err(EINVAL),
             }),
             nr::IOCTL if self.vfs.is_binder(fd) => self.binder_ioctl(fd, a[1], a[2]),
+            nr::IOCTL if self.vfs.snd(fd).is_some() => self.snd_ioctl(fd, a[1], a[2]).unwrap_or_else(|e| Flow::Ret(-e)),
             nr::IOCTL => r(match a[1] {
                 0x541b => self.vfs.pending(fd).and_then(|n| self.write_bytes(a[2], &(n as i32).to_le_bytes())).map(|_| 0), // FIONREAD
                 0x5421 => (|| {
@@ -2492,6 +2642,19 @@ impl Process {
                     let t = self.vfs.tun(fd).unwrap();
                     self.tun_ioctl(&t, n, a[2])
                 }
+                // DMA_HEAP_IOCTL_ALLOC {len, fd, fd_flags, heap_flags}
+                0xc018_4800 if self.vfs.is_heap(fd) => (|| {
+                    let b = self.read_bytes(a[2], 24)?;
+                    let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as u64;
+                    let flags = if self.x64() { crate::x86abi::flags_in(word(12)) } else { word(12) };
+                    let new = self.vfs.dma_buf(word(0) | word(4) << 32, flags)?;
+                    self.write_bytes(a[2] + 8, &(new as i32).to_le_bytes()).map(|_| 0)
+                })(),
+                // DMA_BUF_IOCTL_SYNC and SET_NAME: there is one cache.
+                n if n >> 8 & 0xff == 0x62 && self.vfs.is_dma_buf(fd) => match n & 0xff {
+                    0 | 1 => Ok(0),
+                    _ => Err(ENOTTY),
+                },
                 n if self.loop_dev(fd).is_some() => self.loop_ioctl(fd, n, a[2]),
                 n if self.vfs.fd(fd).is_ok_and(|f| matches!(f.node, crate::vfs::Node::Mapper(_))) => self.mapper_ioctl(fd, n, a[2]),
                 n if n >> 8 & 0xff == 0x45 && self.input_client(fd).is_some() => self.input_ioctl(fd, n, a[2]),
@@ -2780,6 +2943,11 @@ impl Process {
                 Ok(0)
             })()),
             nr::PRCTL => Flow::Ret(match a[0] {
+                15 if self.top.is_some() => { // PR_SET_NAME
+                    let (tid, name) = (self.tid(), self.read_bytes(a[1], 16).unwrap_or_default());
+                    self.top.as_mut().unwrap().name(tid, &name);
+                    0
+                }
                 55 => 0, // PR_SET_TAGGED_ADDR_CTRL: tagged pointers are always accepted
                 56 => 1, // PR_GET_TAGGED_ADDR_CTRL: PR_TAGGED_ADDR_ENABLE
                 // Capabilities: root holds all of them, 0..=CAP_LAST_CAP (40).
@@ -2846,9 +3014,7 @@ impl Process {
                 }
                 Ok(0)
             })()),
-            // One policy (SCHED_OTHER, priority 0) for every thread.
-            nr::SCHED_GETSCHEDULER | nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM => Flow::Ret(0),
-            nr::SCHED_GETPARAM => r(self.write_bytes(a[1], &0i32.to_le_bytes()).map(|_| 0)),
+            nr::SCHED_GETSCHEDULER | nr::SCHED_SETSCHEDULER | nr::SCHED_SETPARAM | nr::SCHED_GETPARAM | nr::SETPRIORITY | nr::GETPRIORITY => r(self.priority(n, a)),
             nr::SCHED_GET_PRIORITY_MAX | nr::SCHED_GET_PRIORITY_MIN => Flow::Ret(if a[0] == 1 || a[0] == 2 { if n == nr::SCHED_GET_PRIORITY_MAX { 99 } else { 1 } } else { 0 }),
             // Owners and modes: kept by the Vfs (the host has neither) and
             // reported by stat; not enforced (the guest owns every file).
@@ -3070,8 +3236,7 @@ impl Process {
             // setfsuid returns the previous fs id: the effective one.
             nr::SETFSUID => Flow::Ret(self.cred.uid[1] as i64),
             nr::SETFSGID => Flow::Ret(self.cred.gid[1] as i64),
-            nr::SETRLIMIT | nr::SETPRIORITY | nr::IOPRIO_SET => Flow::Ret(0),
-            nr::GETPRIORITY => Flow::Ret(20), // nice 0
+            nr::SETRLIMIT | nr::IOPRIO_SET => Flow::Ret(0),
             nr::IOPRIO_GET => Flow::Ret(4),   // best effort, level 4
             nr::PERSONALITY => Flow::Ret(0),  // PER_LINUX
             nr::GETRESUID | nr::GETRESGID => r((|| {
@@ -4526,6 +4691,50 @@ impl Process {
         // Within a ms of it counts as there (the wait is no finer).
         self.clock.set(if due + 1_000_000 >= to { to } else { due.max(now) });
         true
+    }
+
+    /// While sound plays: the guest's clock counts only the time its programs
+    /// run, so it falls behind when it is busy. Put it right.
+    fn keep_pace(&mut self) {
+        let (host, now) = (self.started.elapsed().as_nanos() as u64, self.clock.get());
+        let (h0, g0) = *self.pace.get_or_insert((host, now));
+        let due = g0 + (host - h0);
+        if due > now + 100_000_000 {
+            self.pace = Some((host, now)); // (from before the sound, or a pause)
+        } else {
+            self.clock.set(due.max(now));
+        }
+    }
+
+    /// An ALSA device's commands (see [`crate::snd`]).
+    fn snd_ioctl(&mut self, fd: i64, cmd: u64, arg: u64) -> Result<Flow, i64> {
+        use crate::snd::{Then, size};
+        let card = self.vfs.snd(fd).ok_or(EBADF)?;
+        let nonblock = self.vfs.fd(fd)?.flags & crate::vfs::O_NONBLOCK != 0;
+        let now = self.clock.get();
+        let (way, len) = (cmd >> 30 & 3, size(cmd));
+        // (PAUSE takes its argument by value.)
+        let by_value = cmd & 0xffff == 0x4145;
+        let mut data = match (by_value, way) {
+            (true, _) => (arg as u32).to_le_bytes().to_vec(),
+            (_, 0) => vec![],
+            _ => self.read_bytes(arg, len as u64)?,
+        };
+        let then = card.borrow_mut().ioctl(cmd, &mut data, now, nonblock)?;
+        let until = match then {
+            Then::Done => now,
+            Then::Wait(t) => t,
+            Then::Play { from, bytes, .. } => {
+                let frames = self.read_bytes(from, bytes)?;
+                card.borrow_mut().play(&frames, now)
+            }
+        };
+        if way & 2 != 0 && !by_value {
+            self.write_bytes(arg, &data)?;
+        } else if cmd & 0xffff == 0x4150 {
+            self.write_bytes(arg, &data[..8])?; // how much was written
+        }
+        Ok(if until > now { self.block(Block::Sleep(until)) } else { Flow::Ret(0) })
     }
 
     fn is_bt(&self, fd: i64) -> bool {
@@ -6237,6 +6446,17 @@ mod proc_tests {
     }
 
     #[test]
+    fn stat_follows_proc_links_to_open_files() {
+        let (mut p, _) = two_procs();
+        let path = |fd: i64| format!("/proc/self/fd/{fd}");
+        let kind = |p: &Process, fd, flags| p.stat_at(AT_FDCWD, &path(fd), flags).map(|s| s.mode & 0o170000);
+        let fd = p.vfs.fence(1).unwrap();
+        assert!(p.stat_at(AT_FDCWD, &path(fd), 0).is_ok(), "an open file without a path");
+        assert_eq!(kind(&p, fd, 0), p.vfs.fstat(fd).map(|s| s.mode & 0o170000));
+        assert_eq!(kind(&p, 999, 0), Err(ENOENT));
+    }
+
+    #[test]
     fn other_processes_have_proc_directories() {
         let (mut p, child) = two_procs();
         let me = p.pid;
@@ -6259,12 +6479,14 @@ mod proc_tests {
         let o = p.oom_file(&path, true).unwrap();
         let fd = p.vfs.open_shared(&path, o, 1).unwrap();
         p.vfs.pwrite(fd, b"-1000\n", 0).unwrap();
+        assert!(!p.in_background(child) && !p.in_background(me));
         assert_eq!(p.proc_file(&path).unwrap(), b"-1000\n");
         let o = p.oom_file(&path, true).unwrap();
         let fd = p.vfs.open_shared(&path, o, 1).unwrap();
         p.vfs.pwrite(fd, b"900", 0).unwrap();
         p.oom_file(&path, false).unwrap();
         assert_eq!(p.proc_file(&path).unwrap(), b"900\n");
+        assert!(p.in_background(child) && !p.in_background(me));
         assert_eq!(p.proc_file("/proc/self/oom_score_adj").unwrap(), b"0\n");
         assert!(p.oom_file("/proc/9999/oom_score_adj", false).is_none());
     }

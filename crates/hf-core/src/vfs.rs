@@ -225,6 +225,8 @@ pub enum Dev {
     Random,
     /// The kernel log: each write is printed to stderr (`dmesg`).
     Kmsg,
+    /// Where shared buffers come from (see [`Vfs::dma_buf`]).
+    Heap,
 }
 
 pub enum Node {
@@ -239,6 +241,8 @@ pub enum Node {
     Tun(Rc<crate::netlink::Tun>),
     /// `/dev/hvc5`, the virtual Bluetooth controller.
     Bt(crate::bt::Ref),
+    /// `/dev/snd/*`.
+    Snd(crate::snd::Ref),
     /// `/dev/fuse`.
     Fuse(crate::fuse::Ref),
     /// `/dev/fuse`.
@@ -633,9 +637,13 @@ fn device(path: &str) -> Option<Dev> {
         // ftrace markers (atrace): accepted and dropped.
         "/sys/kernel/tracing/trace_marker" | "/sys/kernel/debug/tracing/trace_marker" => Some(Dev::Null),
         "/dev/urandom" | "/dev/random" => Some(Dev::Random),
+        "/dev/dma_heap/system" => Some(Dev::Heap),
         _ => None,
     }
 }
+
+/// The path of a buffer from the DMA heap.
+const DMA_BUF: &str = "/dmabuf:";
 
 pub const F_SEAL_SEAL: u32 = 1;
 pub const F_SEAL_SHRINK: u32 = 2;
@@ -1680,6 +1688,10 @@ impl Vfs {
             let node = Node::Bt(crate::bt::Controller::new());
             return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
         }
+        if crate::snd::is(&gpath) {
+            let node = Node::Snd(crate::snd::open(&gpath));
+            return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
+        }
         if gpath == crate::fuse::PATH {
             let node = Node::Fuse(crate::fuse::Fuse::new());
             return self.install(Fd { node, path: gpath, flags, cloexec, via: None }, 0);
@@ -1853,6 +1865,7 @@ impl Vfs {
             Node::Gpu(c) => Node::Gpu(c.clone()),
             Node::Tun(t) => Node::Tun(t.clone()),
             Node::Bt(c) => Node::Bt(c.clone()),
+            Node::Snd(c) => Node::Snd(c.clone()),
             Node::Fuse(c) => Node::Fuse(c.clone()),
             Node::Watch(c) => Node::Watch(c.clone()),
             Node::Input(c) => Node::Input(c.clone()),
@@ -1962,6 +1975,14 @@ impl Vfs {
         }
     }
 
+    /// The sound device behind `fd`.
+    pub fn snd(&self, fd: i64) -> Option<crate::snd::Ref> {
+        match &self.fd(fd).ok()?.node {
+            Node::Snd(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
     /// What `fd`'s readiness depends on.
     pub fn ready_of(&self, fd: i64) -> Result<Ready, i64> {
         Ok(match &self.fd(fd)?.node {
@@ -1983,6 +2004,7 @@ impl Vfs {
             Node::Watch(c) => Ready::Watch(c.clone()),
             Node::Input(c) => Ready::Input(c.clone()),
             Node::Loop(_) | Node::Mapper(_) => Ready::Always,
+            Node::Snd(c) => Ready::Snd(c.clone(), self.clock.clone()),
             Node::AddrSpace(_) | Node::Sync(_) => Ready::Always,
             Node::Timer(t) => Ready::Timer(t.clone()),
             Node::Signal(s) => Ready::Signal(s.clone()),
@@ -2064,7 +2086,7 @@ impl Vfs {
         match &mut f.node {
             Node::Stdin => Ok(0), // no input attached yet: EOF
             Node::Stdout | Node::Stderr => Err(EBADF),
-            Node::Dev(Dev::Null | Dev::Kmsg) => Ok(0),
+            Node::Dev(Dev::Null | Dev::Kmsg | Dev::Heap) => Ok(0),
             Node::Dev(Dev::Zero) => {
                 buf.fill(0);
                 Ok(buf.len())
@@ -2099,7 +2121,7 @@ impl Vfs {
             Node::Bt(c) => c.borrow_mut().read(buf).map_err(|e| if nb { e } else { EBLOCK }),
             Node::Fuse(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::Watch(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
-            Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
+            Node::Loop(_) | Node::Mapper(_) | Node::Snd(_) => Err(EINVAL),
             Node::Input(c) => c.borrow_mut().read(buf).map_err(|e| if e == EAGAIN && !nb { EBLOCK } else { e }),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) | Node::Image(s, pos) => {
@@ -2208,7 +2230,7 @@ impl Vfs {
             Node::Fuse(c) => done(c.borrow_mut().write(data)),
             Node::Watch(_) => Err(EBADF),
             Node::Input(_) => Ok(WriteTo::Done(data.len() as i64)), // (LEDs: there are none)
-            Node::Loop(_) | Node::Mapper(_) => Err(EINVAL),
+            Node::Loop(_) | Node::Mapper(_) | Node::Snd(_) => Err(EINVAL),
             Node::AddrSpace(_) | Node::Sync(_) => Err(EINVAL),
             Node::Shm(s, pos) => {
                 let at = if f.flags & O_APPEND != 0 { s.borrow().len() as u64 } else { pos.get() };
@@ -2296,7 +2318,7 @@ impl Vfs {
     pub fn stat_path(&self, gpath: &str) -> Result<Stat, i64> {
         let real = self.walk(gpath, true)?;
         let binder = matches!(real.strip_prefix("/dev/").map(|r| r.strip_prefix("binderfs/").unwrap_or(r)), Some("binder" | "hwbinder" | "vndbinder"));
-        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || real == crate::fuse::PATH || real == "/dev/tun" || crate::input::kind(&real).is_some() {
+        if device(&real).is_some() || binder || is_ashmem(&real) || is_gpu_pipe(&real) || real == "/dev/goldfish_address_space" || real == "/dev/goldfish_sync" || real == crate::bt::PATH || crate::snd::is(&real) || real == crate::fuse::PATH || real == "/dev/tun" || crate::input::kind(&real).is_some() {
             return Ok(Stat { ino: ino(&real), mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x103, ..Default::default() });
         }
         if real == "/dev/ptmx" || pts(&real).is_some_and(|n| self.ptys.borrow().get(n).is_some_and(|p| !p.hung_up())) {
@@ -2478,7 +2500,7 @@ impl Vfs {
             Node::Sock(_) | Node::Inet(..) | Node::Net(_) => Ok(Stat { ino: 0x7400 + fd as u64, mode: S_IFSOCK | 0o777, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             // Anonymous inodes: no file type bits, as on Linux.
             Node::Binder(_) => Ok(Stat { ino: 0x7e00 + fd as u64, mode: S_IFCHR | 0o666, size: 0, mtime: 0, rdev: 0x0a00, ..Default::default() }),
-            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
+            Node::Event(_) | Node::Timer(_) | Node::Signal(_) | Node::Epoll(_) | Node::Txn(..) | Node::Bpf(_) | Node::Pid(..) | Node::CgroupProcs(..) | Node::Sync(1..) => Ok(Stat { ino: 0x7800 + fd as u64, mode: 0o600, size: 0, mtime: 0, rdev: 0, ..Default::default() }),
             Node::Stdin | Node::Stdout | Node::Stderr => {
                 Ok(Stat { ino: 3 + fd as u64, mode: S_IFCHR | 0o620, size: 0, mtime: 0, rdev: 0x8800, ..Default::default() })
             }
@@ -3160,6 +3182,26 @@ impl Vfs {
         self.install(Fd { node, path: format!("/memfd:{name} (deleted)"), flags: O_RDWR, cloexec: flags & MFD_CLOEXEC != 0, via: None }, 0)
     }
 
+    /// A buffer from the DMA heap (media codecs work in these): for the
+    /// guest, memory that programs share like a memfd's.
+    pub fn dma_buf(&mut self, len: u64, flags: u64) -> Result<i64, i64> {
+        if len == 0 || len > 1 << 30 {
+            return Err(EINVAL);
+        }
+        let s = Shm::new(len.next_multiple_of(4096) as usize, "dmabuf");
+        s.borrow_mut().seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW;
+        let node = Node::Shm(s, Rc::new(Cell::new(0)));
+        self.install(Fd { node, path: DMA_BUF.into(), flags: O_RDWR, cloexec: flags & O_CLOEXEC != 0, via: None }, 0)
+    }
+
+    pub fn is_dma_buf(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| f.path == DMA_BUF)
+    }
+
+    pub fn is_heap(&self, fd: i64) -> bool {
+        self.fd(fd).is_ok_and(|f| matches!(f.node, Node::Dev(Dev::Heap)))
+    }
+
     pub fn net(&self) -> std::cell::RefMut<'_, crate::netlink::Net> {
         self.net.borrow_mut()
     }
@@ -3370,6 +3412,19 @@ mod tests {
         v.close(a).unwrap();
         v.close(b).unwrap();
         assert_eq!((names(), fs::read(dir.0.join("d/name")).unwrap()), (1, b"hello".to_vec()));
+    }
+
+    #[test]
+    fn heap_buffers_have_a_fixed_size() {
+        let root = TempDir::new("heap").unwrap();
+        let mut v = Vfs::new(Some(root.0.clone()));
+        let h = v.open(AT_FDCWD, "/dev/dma_heap/system", 0).unwrap();
+        assert!(v.is_heap(h) && !v.is_dma_buf(h));
+        let b = v.dma_buf(5000, O_CLOEXEC).unwrap();
+        assert!(v.is_dma_buf(b) && !v.is_heap(b));
+        assert_eq!(v.lseek(b, 0, 2), Ok(8192));
+        assert!(v.ftruncate(b, 4096).is_err());
+        assert_eq!(v.dma_buf(0, 0), Err(EINVAL));
     }
 
     #[test]
