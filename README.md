@@ -531,7 +531,7 @@ saturating shifts by register; MMU and exception levels.
   with a security context, and `poll`/`epoll` on the device. Transactions
   are copied straight into the receiver's `mmap` of the device, one-way calls
   to an object stay in order, and pool threads are asked for with
-  `BR_SPAWN_LOOPER`. Not yet: freezing, priority inheritance.
+  `BR_SPAWN_LOOPER`. Calls carry the caller's priority.
 - **Android bits:** see the Android section above for the services; also
   `statfs`/`fstatfs`, thread priorities (nice and the real-time policies),
   `readlink` of `/proc/self/{exe,fd/N}`, `chmod`/`chown` family (accepted; the
