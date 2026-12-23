@@ -24,25 +24,14 @@ mod win {
         fn GetThreadContext(t: Handle, ctx: *mut c_void) -> i32;
         fn GetModuleHandleExW(flags: u32, addr: *const c_void, m: *mut Handle) -> i32;
         fn GetModuleFileNameW(m: Handle, buf: *mut u16, n: u32) -> u32;
+        fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void) -> *mut c_void;
+        fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, entry: *mut c_void, ctx: *mut c_void, data: *mut *mut c_void, frame: *mut u64, ptrs: *mut c_void) -> *mut c_void;
     }
     #[link(name = "dbghelp")]
     unsafe extern "system" {
         fn SymSetOptions(o: u32) -> u32;
         fn SymInitialize(p: Handle, path: *const u8, invade: i32) -> i32;
         fn SymFromAddr(p: Handle, addr: u64, disp: *mut u64, sym: *mut c_void) -> i32;
-        fn SymFunctionTableAccess64(p: Handle, base: u64) -> *mut c_void;
-        fn SymGetModuleBase64(p: Handle, addr: u64) -> u64;
-        fn StackWalk64(
-            machine: u32,
-            p: Handle,
-            t: Handle,
-            frame: *mut c_void,
-            ctx: *mut c_void,
-            read: *const c_void,
-            table: unsafe extern "system" fn(Handle, u64) -> *mut c_void,
-            base: unsafe extern "system" fn(Handle, u64) -> u64,
-            translate: *const c_void,
-        ) -> i32;
     }
 
     #[repr(C, align(16))]
@@ -76,7 +65,6 @@ mod win {
         let s = stop.clone();
         let thread = std::thread::spawn(move || {
             let t = target;
-            let proc_ = unsafe { GetCurrentProcess() };
             let mut stacks = Vec::new();
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -85,31 +73,44 @@ mod win {
                         break;
                     }
                     let mut c = Context([0; 1232]);
+                    let (mut frames, mut n) = ([0u64; DEPTH], 0);
                     c.0[0x30..0x34].copy_from_slice(&0x0010_000bu32.to_le_bytes()); // CONTEXT_FULL
                     if GetThreadContext(t.0, c.0.as_mut_ptr() as *mut c_void) != 0 {
-                        let r = |o: usize| u64::from_le_bytes(c.0[o..o + 8].try_into().unwrap());
-                        let (rip, rsp, rbp) = (r(0xf8), r(0x98), r(0xa0));
-                        // STACKFRAME64: AddrPC, AddrReturn, AddrFrame, AddrStack (flat).
-                        let mut f = [0u8; 512];
-                        for (at, v) in [(0, rip), (32, rbp), (48, rsp)] {
-                            f[at..at + 8].copy_from_slice(&v.to_le_bytes());
-                            f[at + 12..at + 16].copy_from_slice(&3u32.to_le_bytes());
-                        }
-                        let mut frames = vec![rip];
-                        while frames.len() < DEPTH
-                            && StackWalk64(0x8664, proc_, t.0, f.as_mut_ptr() as *mut c_void, c.0.as_mut_ptr() as *mut c_void, std::ptr::null(), SymFunctionTableAccess64, SymGetModuleBase64, std::ptr::null()) != 0
-                        {
-                            let pc = u64::from_le_bytes(f[0..8].try_into().unwrap());
+                        let r = |c: &Context, o: usize| u64::from_le_bytes(c.0[o..o + 8].try_into().unwrap());
+                        let rip = r(&c, 0xf8);
+                        frames[0] = rip;
+                        n = 1;
+                        // Not StackWalk64: it allocates, and the paused
+                        // thread may hold the heap's lock.
+                        while n < DEPTH {
+                            let (pc, sp) = (r(&c, 0xf8), r(&c, 0x98));
+                            let mut base = 0u64;
+                            let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
+                            if entry.is_null() {
+                                // A leaf function: the return address is on top
+                                // (translated code has no entry either: stop).
+                                if n > 1 || GetModuleHandleExW(0x4 | 0x2, pc as *const c_void, &mut std::ptr::null_mut()) == 0 {
+                                    break;
+                                }
+                                let ret = *(sp as *const u64);
+                                c.0[0xf8..0x100].copy_from_slice(&ret.to_le_bytes());
+                                c.0[0x98..0xa0].copy_from_slice(&(sp + 8).to_le_bytes());
+                            } else {
+                                let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+                                RtlVirtualUnwind(0, base, pc, entry, c.0.as_mut_ptr() as *mut c_void, &mut data, &mut frame, std::ptr::null_mut());
+                            }
+                            let pc = r(&c, 0xf8);
                             if pc == 0 {
                                 break;
                             }
-                            if frames.len() > 1 || pc != rip {
-                                frames.push(pc);
-                            }
+                            frames[n] = pc;
+                            n += 1;
                         }
-                        stacks.push(frames);
                     }
                     ResumeThread(t.0);
+                    if n > 0 {
+                        stacks.push(frames[..n].to_vec());
+                    }
                 }
             }
             stacks
