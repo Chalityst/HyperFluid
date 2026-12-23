@@ -30,6 +30,9 @@ pub struct Gpt {
     tables: Vec<(*mut u8, u64)>,
     /// Entries the TLB may hold were removed or changed since the last flush.
     pub stale: bool,
+    /// Goes with the tables: whoever left them in the processor can tell
+    /// whether they are still there.
+    pub alive: std::rc::Rc<()>,
 }
 
 /// `HF_FAULT_FLUSH=1`: flush the TLB after any present entry changes, used
@@ -59,7 +62,7 @@ impl Gpt {
         let root = frames::alloc(true);
         // (Stale: the frame may have been the root of tables now gone, whose
         // translations the TLB still holds.)
-        Gpt { root, tables: vec![root], stale: true }
+        Gpt { root, tables: vec![root], stale: true, alive: Default::default() }
     }
 
     /// The value for CR3.
@@ -126,7 +129,8 @@ impl Gpt {
     /// copy-on-write), except shared pages' if `keep_shared`.
     pub fn protect_all(&mut self, keep_shared: bool) {
         let mut any = false;
-        Self::walk(self.root.0, 3, 0, 0, 1 << 48, &mut |e| unsafe {
+        // (The upper half has only HyperFluid's own pages: see `hv`.)
+        Self::walk(self.root.0, 3, 0, 0, 1 << 47, &mut |e| unsafe {
             if *e & W != 0 && !(keep_shared && *e & SHARED != 0) {
                 *e &= !W;
                 any |= used(*e);

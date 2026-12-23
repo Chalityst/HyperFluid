@@ -16,9 +16,12 @@
 //!   hypervisor costs about 10 us each way, so a thread switch doesn't. The
 //!   outgoing thread's are left in the processor ([`park_fp`]), and the
 //!   next run starts in a code page of HyperFluid's, mapped at the top of
-//!   every address space (which Linux programs never use): `fxsave` there
-//!   sets them aside, `fxrstor` loads the incoming thread's, and a jump
-//!   goes on to its code. `HF_FXSWAP=0` uses the hypervisor calls instead.
+//!   every address space (which Linux programs never use; ring 3 can't
+//!   reach it): `fxsave` there sets them aside, `fxrstor` loads the
+//!   incoming thread's, and `iretq` goes on to its code in ring 3.
+//!   CR3 is loaded there too, when the address space changes or its TLB
+//!   entries must go: through the hypervisor that costs 4-5 us.
+//!   `HF_FXSWAP=0` uses the hypervisor calls instead.
 //! - Time slices: a watchdog thread cancels runs that go on too long, and
 //!   guest time counts as instructions at the scheduler's rate.
 
@@ -58,7 +61,10 @@ mod imp {
         slice_ns: Arc<AtomicU64>,
         /// The registers the virtual processor holds (as `load` would set
         /// them), from the last load or save: a load sets only what differs.
-        held: Option<Vec<(u32, Value)>>,
+        held: Option<Regs>,
+        /// Whether the page tables CR3 has still exist: the switch starts
+        /// on those it finds.
+        space: std::rc::Weak<()>,
         /// The guest's time stamp counter less the host's, and the length
         /// of a tick (ns * 2^32).
         tsc_offset: u64,
@@ -76,30 +82,78 @@ mod imp {
         next_park: u64,
     }
 
-    /// Where the switch's code and data pages are (`jmp [disp32]` and the
-    /// other instructions sign-extend a 32-bit address: the top 2 GiB).
+    /// Where the switch's code and data pages are (its instructions
+    /// sign-extend a 32-bit address: the top 2 GiB).
     const SWAP_CODE: u64 = 0xffff_ffff_ff00_0000;
     const SWAP_DATA: u64 = SWAP_CODE + 0x1000;
-    /// In the data page: the outgoing image, the incoming one, the target.
+    /// In the data page: the outgoing image, the incoming one, the new CR3,
+    /// the incoming rax, what `iretq` takes, and the descriptor table.
     const OUT: usize = 0;
     const IN: usize = 0x200;
-    const TARGET: usize = 0x400;
+    const NEW_CR3: usize = 0x400;
+    const NEW_RAX: usize = 0x408;
+    const FRAME: usize = 0x410;
+    const GDT: usize = 0x800;
+    /// Ring 0 while in the switch.
+    const SEL_CODE0: u16 = 0x10;
+    const SEL_DATA0: u16 = 0x18;
 
     fn in_swap(rip: u64) -> bool {
         rip & !0xfff == SWAP_CODE
     }
 
-    /// The switch's code: at 0 `fxsave [OUT]`, at 8 `fxrstor [IN]`, at 16
-    /// `jmp [TARGET]`.
+    /// The switch's code. It is entered at 0 (`fxsave [OUT]`), 8 (`fxrstor
+    /// [IN]`) or 16 (no vector registers to exchange), and goes on with
+    /// `mov rax, [NEW_CR3]; mov cr3, rax`; or at 0x80 more, without that.
+    /// Then `mov rax, [NEW_RAX]; mov rsp, FRAME; iretq`.
     fn swap_code() -> Vec<u8> {
         let d = |at: usize| ((SWAP_DATA as u32).wrapping_add(at as u32)).to_le_bytes();
-        let mut c = vec![0x0f, 0xae, 0x04, 0x25];
-        c.extend(d(OUT));
-        c.extend([0x0f, 0xae, 0x0c, 0x25]);
-        c.extend(d(IN));
-        c.extend([0xff, 0x24, 0x25]);
-        c.extend(d(TARGET));
+        let half = |cr3: bool| {
+            let mut c = vec![0x0f, 0xae, 0x04, 0x25];
+            c.extend(d(OUT));
+            c.extend([0x0f, 0xae, 0x0c, 0x25]);
+            c.extend(d(IN));
+            if cr3 {
+                c.extend([0x48, 0x8b, 0x04, 0x25]);
+                c.extend(d(NEW_CR3));
+                c.extend([0x0f, 0x22, 0xd8]);
+            }
+            c.extend([0x48, 0x8b, 0x04, 0x25]);
+            c.extend(d(NEW_RAX));
+            c.extend([0x48, 0xc7, 0xc4]);
+            c.extend(d(FRAME));
+            c.extend([0x48, 0xcf]);
+            c
+        };
+        let mut c = half(true);
+        c.resize(WITHOUT_CR3 as usize, 0xcc);
+        c.extend(half(false));
         c
+    }
+
+    const WITHOUT_CR3: u64 = 0x80;
+
+    /// The descriptors of the four segments in use, by selector (`iretq`
+    /// reads ring 3's; marked accessed, so that the processor needn't).
+    fn gdt() -> [u64; 10] {
+        use crate::whp::{ATTR_CODE3, ATTR_DATA3, SEL_CODE3, SEL_DATA3};
+        // Flat, 4 GiB: the attributes' bits 0-7 and 12-15 go in 40-55.
+        let flat = |attr: u16| 0x000f_0000_0000_ffff | (attr as u64) << 40;
+        let mut g = [0; 10];
+        for (sel, attr) in [(SEL_CODE3, ATTR_CODE3), (SEL_DATA3, ATTR_DATA3), (SEL_CODE0, ATTR_CODE0), (SEL_DATA0, ATTR_DATA0)] {
+            g[sel as usize / 8] = flat(attr);
+        }
+        g
+    }
+
+    const ATTR_CODE0: u16 = 0xA09B;
+    const ATTR_DATA0: u16 = 0xC093;
+
+    /// The segments of ring 0 or 3.
+    fn ring(r: u32) -> [(u32, Value); 2] {
+        use crate::whp::{ATTR_CODE3, ATTR_DATA3, SEL_CODE3, SEL_DATA3};
+        let (cs, ca, ss, sa) = if r == 0 { (SEL_CODE0, ATTR_CODE0, SEL_DATA0, ATTR_DATA0) } else { (SEL_CODE3, ATTR_CODE3, SEL_DATA3, ATTR_DATA3) };
+        [(reg::CS, Value::segment(0, 0xffff_ffff, cs, ca)), (reg::SS, Value::segment(0, 0xffff_ffff, ss, sa))]
     }
 
     /// The fxsave image of `cpu`'s vector registers (x87 state at reset).
@@ -162,12 +216,23 @@ mod imp {
         static ENGINE: RefCell<Option<Result<Engine, String>>> = const { RefCell::new(None) };
     }
 
+    /// Whether new memory is entered in the hypervisor's page tables at
+    /// once: else the guest's first touch of each page costs about 14 us,
+    /// against half a microsecond (`hf hv` measures it). `HF_POPULATE=0`: no.
+    fn populate() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("HF_POPULATE").map_or(true, |v| v != "0"))
+    }
+
     fn engine() -> Result<Engine, String> {
         let vm = Vm::new()?;
         // Map every frame chunk, now and from now on.
         let part = vm.mapper();
         for (p, gpa, size) in crate::frames::watch(Box::new(move |p, gpa, size| {
             let _ = unsafe { part.map(p, gpa, size as u64) };
+            if populate() {
+                part.populate(gpa, size as u64);
+            }
         })) {
             unsafe { vm.map(p, gpa, size as u64, crate::whp::MAP_R | crate::whp::MAP_W | crate::whp::MAP_X)? };
         }
@@ -201,12 +266,18 @@ mod imp {
         }
         let swap = (std::env::var("HF_FXSWAP").as_deref() != Ok("0")).then(|| {
             let (code, data) = (crate::frames::alloc(true), crate::frames::alloc(true));
-            let c = swap_code();
-            // SAFETY: a fresh frame of 4 KiB.
-            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), code.0, c.len()) };
+            let (c, g) = (swap_code(), gdt());
+            // SAFETY: fresh frames of 4 KiB.
+            unsafe {
+                std::ptr::copy_nonoverlapping(c.as_ptr(), code.0, c.len());
+                std::ptr::copy_nonoverlapping(g.as_ptr(), data.0.add(GDT) as *mut u64, g.len());
+            }
             (code, data)
         });
-        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, tsc_offset: best.1, tick: tick(), swap, held_fp: 0, saving: 0, parked: Default::default(), next_park: 0 })
+        if swap.is_some() {
+            vm.set(&[(reg::GDTR, Value::table(SWAP_DATA + GDT as u64, 0x4f))])?;
+        }
+        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, space: Default::default(), tsc_offset: best.1, tick: tick(), swap, held_fp: 0, saving: 0, parked: Default::default(), next_park: 0 })
     }
 
     impl Drop for Engine {
@@ -220,6 +291,8 @@ mod imp {
     /// table entries were cleared or downgraded.
     fn load(e: &mut Engine, cpu: &mut Cpu, cr3: u64, flush: bool) -> Result<(), String> {
         let mut regs = image(cpu, cr3);
+        // Where the run starts in the switch's code, if it does.
+        let mut start = None;
         if let (Some((_, data)), false) = (e.swap, cpu.fp_in_vm) {
             if cpu.fp_parked != 0 && cpu.fp_parked == e.held_fp {
                 e.held_fp = 0; // (still in the processor)
@@ -232,11 +305,8 @@ mod imp {
                     }),
                 };
                 // SAFETY: the data frame is 4 KiB and only HyperFluid's.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(img.as_ptr(), data.0.add(IN), 512);
-                    std::ptr::copy_nonoverlapping(cpu.pc.to_le_bytes().as_ptr(), data.0.add(TARGET), 8);
-                }
-                regs[16].1 = Value::u64(if e.held_fp != 0 { SWAP_CODE } else { SWAP_CODE + 8 });
+                unsafe { std::ptr::copy_nonoverlapping(img.as_ptr(), data.0.add(IN), 512) };
+                start = Some(if e.held_fp != 0 { 0 } else { 8 });
                 e.saving = std::mem::take(&mut e.held_fp);
             }
             cpu.fp_parked = 0;
@@ -248,13 +318,54 @@ mod imp {
                 regs[FP_AT..FP_AT + 17].copy_from_slice(&h[FP_AT..FP_AT + 17]);
             }
         }
-        let changed: Vec<(u32, Value)> = match &e.held {
-            Some(h) => regs.iter().zip(h).filter(|(a, b)| (flush && a.0 == reg::CR3) || a.1 .0 != b.1 .0).map(|(a, _)| *a).collect(),
-            None => regs.clone(),
+        let new_cr3 = flush || e.held.as_ref().is_none_or(|h| h[CR3_AT].1 != regs[CR3_AT].1);
+        // (By the hypervisor if the old tables are gone.)
+        let there = e.held.is_some() && e.space.strong_count() > 0;
+        if new_cr3 && there && e.swap.is_some() {
+            start = start.or(Some(16));
+        }
+        let mut changed = [(0, Value::default()); REGS + 2];
+        let mut n = 0;
+        let mut put = |r: (u32, Value)| {
+            changed[n] = r;
+            n += 1;
         };
-        if !changed.is_empty() {
+        if let (Some(at), Some((_, data))) = (start, e.swap) {
+            let (cs, ss) = (crate::whp::SEL_CODE3 as u64, crate::whp::SEL_DATA3 as u64);
+            // CR3, rax, then what `iretq` takes: rip, cs, rflags, rsp, ss.
+            let v = [cr3, cpu.x[0], cpu.pc, cs, rflags(cpu), cpu.x[RSP], ss];
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), data.0.add(NEW_CR3) as *mut u64, v.len()) };
+            put((reg::RIP, Value::u64(SWAP_CODE + at + if new_cr3 && there { 0 } else { WITHOUT_CR3 })));
+            // (Any flags do but single step and NT, which `iretq` refuses.)
+            let now = e.held.as_ref().map_or(0, |h| h[17].1 .0[0]);
+            if now & 0x4100 != 0 || now == 0 {
+                put((reg::RFLAGS, Value::u64(0x202)));
+            }
+            ring(0).into_iter().for_each(&mut put);
+        }
+        for (k, r) in regs.iter().enumerate() {
+            let same = e.held.as_ref().is_some_and(|h| h[k].1 == r.1);
+            // (The switch sets these itself.)
+            let done = start.is_some() && (matches!(r.0, reg::RAX | reg::RSP | reg::RIP | reg::RFLAGS) || r.0 == reg::CR3 && there);
+            if !done && (!same || r.0 == reg::CR3 && flush) {
+                put(*r);
+            }
+        }
+        if n > 0 {
             e.held = None; // unknown if the set fails
-            e.vm.set(&changed)?;
+            let t0 = super::stats::on().then(std::time::Instant::now);
+            e.vm.set(&changed[..n])?;
+            if let Some(t0) = t0 {
+                let how = match (start, new_cr3, there) {
+                    (None, false, _) => "registers",
+                    (_, true, false) | (None, true, _) => "registers+cr3",
+                    (Some(16), true, _) => "switch cr3",
+                    (Some(_), true, _) => "switch both",
+                    (Some(_), false, _) => "switch vectors",
+                };
+                super::stats::add_op(how, "set", t0.elapsed().as_nanos() as u64);
+            }
         }
         e.held = Some(regs);
         Ok(())
@@ -262,30 +373,40 @@ mod imp {
 
     /// Where XMM0..15 and MXCSR are in [`image`].
     const FP_AT: usize = 20;
+    const CR3_AT: usize = FP_AT + 17;
+    const REGS: usize = CR3_AT + 1;
+    /// The registers of [`image`].
+    type Regs = [(u32, Value); REGS];
     /// Stands for a vector register's unknown value in `held`.
     const UNKNOWN: Value = Value([0xdead_beef_dead_beef, 0x5a5a_5a5a_5a5a_5a5a]);
 
+    /// The flags of `cpu`: those programs may change, and IF, which stays
+    /// set (as does the reserved bit).
+    fn rflags(cpu: &Cpu) -> u64 {
+        cpu.x[16] & 0x25_4dd5 | 0x202
+    }
+
     /// The register values `cpu` stands for, in a fixed order.
-    fn image(cpu: &Cpu, cr3: u64) -> Vec<(u32, Value)> {
-        let mut regs: Vec<(u32, Value)> = Vec::with_capacity(48);
+    fn image(cpu: &Cpu, cr3: u64) -> Regs {
+        let mut regs = [(0, Value::default()); REGS];
         for (k, &r) in GPRS.iter().enumerate() {
             let v = match k {
                 16 => cpu.pc,
-                17 => cpu.x[16] | 0x202, // IF and the reserved bit stay set
+                17 => rflags(cpu),
                 _ => cpu.x[k],
             };
-            regs.push((r, Value::u64(v)));
+            regs[k] = (r, Value::u64(v));
         }
-        regs.push((FS_BASE_SEG, Value::segment(cpu.tpidr_el0, 0xffff_ffff, crate::whp::SEL_DATA3, crate::whp::ATTR_DATA3)));
-        regs.push((GS_BASE_SEG, Value::segment(cpu.x[17], 0xffff_ffff, crate::whp::SEL_DATA3, crate::whp::ATTR_DATA3)));
+        regs[18] = (FS_BASE_SEG, Value::segment(cpu.tpidr_el0, 0xffff_ffff, crate::whp::SEL_DATA3, crate::whp::ATTR_DATA3));
+        regs[19] = (GS_BASE_SEG, Value::segment(cpu.x[17], 0xffff_ffff, crate::whp::SEL_DATA3, crate::whp::ATTR_DATA3));
         for i in 0..16 {
             let v = cpu.vr[i];
-            regs.push((XMM0 + i as u32, Value([v as u64, (v >> 64) as u64])));
+            regs[FP_AT + i] = (XMM0 + i as u32, Value([v as u64, (v >> 64) as u64]));
         }
         // XmmControlStatus: last data pointer, then MXCSR and its mask.
         let mxcsr = if cpu.fpcr == 0 { 0x1f80 } else { cpu.fpcr };
-        regs.push((MXCSR_REG, Value([0, mxcsr | 0xffff << 32])));
-        regs.push((reg::CR3, Value::u64(cr3)));
+        regs[FP_AT + 16] = (MXCSR_REG, Value([0, mxcsr | 0xffff << 32]));
+        regs[CR3_AT] = (reg::CR3, Value::u64(cr3));
         regs
     }
 
@@ -333,10 +454,18 @@ mod imp {
     }
 
     fn save_regs(vm: &Vm, cpu: &mut Cpu) -> Result<(), String> {
-        let mut names: Vec<u32> = GPRS.to_vec();
-        names.push(FS_BASE_SEG);
-        names.push(GS_BASE_SEG);
-        let v = vm.get(&names)?;
+        const NAMES: [u32; 20] = {
+            let mut n = [FS_BASE_SEG; 20];
+            let mut k = 0;
+            while k < GPRS.len() {
+                n[k] = GPRS[k];
+                k += 1;
+            }
+            n[19] = GS_BASE_SEG;
+            n
+        };
+        let mut v = [Value::default(); 20];
+        vm.get_into(&NAMES, &mut v)?;
         for k in 0..16 {
             cpu.x[k] = v[k].0[0];
         }
@@ -345,6 +474,17 @@ mod imp {
         cpu.tpidr_el0 = v[18].0[0];
         cpu.x[17] = v[19].0[0];
         Ok(())
+    }
+
+    /// Keep the vector registers that the run's start set aside, if any.
+    fn take_saved(e: &mut Engine) {
+        if e.saving != 0 {
+            let mut img = Box::new([0u8; 512]);
+            // SAFETY: as in `load`.
+            unsafe { std::ptr::copy_nonoverlapping(e.swap.unwrap().1 .0.add(OUT), img.as_mut_ptr(), 512) };
+            let k = std::mem::take(&mut e.saving);
+            e.parked.insert(k, img);
+        }
     }
 
     /// Run `m` (an x86-64 machine) for about `budget` instructions' worth
@@ -372,16 +512,17 @@ mod imp {
         let flush = m.mem.gpt.borrow().as_ref().is_some_and(|g| g.stale);
         if let Some((code, data)) = e.swap {
             // (Entries may have been cleared or made read-only.)
-            use crate::gpt::{NX, P, U, W};
+            use crate::gpt::{NX, P, W};
             let mut g = m.mem.gpt.borrow_mut();
             let g = g.as_mut().unwrap();
-            for (va, leaf) in [(SWAP_CODE, code.1 | P | U), (SWAP_DATA, data.1 | P | U | W | NX)] {
+            for (va, leaf) in [(SWAP_CODE, code.1 | P), (SWAP_DATA, data.1 | P | W | NX)] {
                 if g.get(va) != leaf {
                     g.set(va, leaf);
                 }
             }
         }
         load(e, &mut m.cpu, cr3, flush).map_err(fail)?;
+        e.space = m.mem.gpt.borrow().as_ref().map_or_else(Default::default, |g| std::rc::Rc::downgrade(&g.alive));
         if st {
             super::stats::add(&super::stats::RUNS, 1);
             super::stats::add(&super::stats::LOAD_NS, tl.elapsed().as_nanos() as u64);
@@ -401,6 +542,7 @@ mod imp {
                 if st {
                     super::stats::add(&super::stats::CR3, 1);
                 }
+                // (Ends a run cut short in the switch too: that starts over.)
                 e.vm.set(&[(reg::CR3, Value::u64(cr3))]).map_err(fail)?;
                 m.mem.gpt.borrow_mut().as_mut().unwrap().stale = false;
             }
@@ -420,15 +562,21 @@ mod imp {
                 if matches!(exit, VmExit::Canceled) {
                     continue; // (let the switch finish)
                 }
-                return Err(fail(format!("{exit:?} in the vector register switch")));
+                // `iretq` refused where to go on (`cpu` has it still).
+                take_saved(e);
+                let mut r = image(&m.cpu, cr3);
+                r[16].1 = Value::u64(0);
+                let set: Vec<_> = r[..20].iter().copied().chain(ring(3)).collect();
+                e.vm.set(&set).map_err(fail)?;
+                r[FP_AT..FP_AT + 17].iter_mut().for_each(|v| v.1 = UNKNOWN);
+                e.held = Some(r);
+                account(m);
+                return match exit {
+                    VmExit::Exception { vector: 12 | 13, .. } => Err(Fault::Unmapped { addr: 0, pc: m.cpu.pc }),
+                    _ => Err(fail(format!("{exit:?} in the vector register switch"))),
+                };
             }
-            if e.saving != 0 {
-                let mut img = Box::new([0u8; 512]);
-                // SAFETY: as in `load`.
-                unsafe { std::ptr::copy_nonoverlapping(e.swap.unwrap().1 .0.add(OUT), img.as_mut_ptr(), 512) };
-                let k = std::mem::take(&mut e.saving);
-                e.parked.insert(k, img);
-            }
+            take_saved(e);
             match exit {
                 VmExit::Exception { vector: PF, error, param, .. } => {
                     // Error code: bit 1 write, bit 4 instruction fetch.
@@ -556,6 +704,47 @@ pub mod stats {
         }
     }
 
+    /// Times a host file operation on guest path `path`, by what it does and
+    /// where the file is, until dropped.
+    pub struct FileOp(Option<(std::time::Instant, &'static str, &'static str)>);
+
+    pub fn file_op(what: &'static str, path: &str) -> FileOp {
+        FileOp(on().then(|| {
+            let place = if crate::vfs::read_only_fs(path) {
+                "image"
+            } else if path.starts_with("/data/") {
+                "data"
+            } else if path.starts_with("/sys/fs/cgroup") {
+                "cgroup"
+            } else {
+                "other"
+            };
+            (std::time::Instant::now(), what, place)
+        }))
+    }
+
+    impl Drop for FileOp {
+        fn drop(&mut self) {
+            if let Some((t, what, place)) = self.0 {
+                add_op(what, place, t.elapsed().as_nanos() as u64);
+            }
+        }
+    }
+
+    /// Host file operations: (what, where) -> (count, ns).
+    pub static OPS: Mutex<Vec<(&'static str, &'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+    pub fn add_op(what: &'static str, place: &'static str, ns: u64) {
+        let mut v = OPS.lock().unwrap();
+        match v.iter_mut().find(|x| x.0 == what && x.1 == place) {
+            Some(x) => {
+                x.2 += 1;
+                x.3 += ns;
+            }
+            None => v.push((what, place, 1, ns)),
+        }
+    }
+
     pub fn report() -> String {
         if !on() {
             return String::new();
@@ -583,6 +772,12 @@ pub mod stats {
         s += "\n[hv] by kind (count, ms):";
         for (t, n, ns) in TAGS.lock().unwrap().iter() {
             s += &format!(" {t}:{n},{:.0}", *ns as f64 / 1e6);
+        }
+        s += "\n[hv] host files and graphics (count, ms):";
+        let mut ops = OPS.lock().unwrap().clone();
+        ops.sort_by_key(|x| std::cmp::Reverse(x.3));
+        for (what, place, n, ns) in ops.iter().take(40) {
+            s += &format!(" {what}-{place}:{n},{:.0}", *ns as f64 / 1e6);
         }
         s += "\n";
         s
