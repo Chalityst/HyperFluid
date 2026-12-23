@@ -140,12 +140,7 @@ fn init_boots_and_starts_services() {
     let bin = std::fs::read(root.join("system/bin/init")).unwrap();
     let mut p = Process::from_elf(&bin, &["/system/bin/init", "second_stage"], &[], DEFAULT_RAM, Some(root.to_path_buf())).unwrap();
     let mut out = Vec::new();
-    let r = p.run(&mut out, 3_000_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
-    assert_eq!(r, Outcome::Stopped(hf_core::Exit::Limit));
-    let procs: Vec<(u64, String)> = p.ps().into_iter().map(|(pid, exe, ..)| (pid, exe)).collect();
-    let running = |exe: &str| procs.iter().any(|(_, e)| e == exe);
-    assert!(procs.contains(&(1, "/system/bin/init".into())), "{procs:?}");
-    for exe in [
+    let services = [
         "/system/bin/ueventd",
         "/system/bin/logd",
         "/system/bin/lmkd",
@@ -160,7 +155,22 @@ fn init_boots_and_starts_services() {
         "/system/bin/app_process64", // zygote
         "/apex/com.android.adbd/bin/adbd",
         "/system/bin/netd",
-    ] {
-        assert!(running(exe), "{exe} not running: {procs:?}");
+    ];
+    // Without a screen surfaceflinger crashes and init starts it (and
+    // zygote) again and again, so what runs at one moment is chance: look
+    // now and then, until each service was there.
+    let mut missing = services.to_vec();
+    let mut procs = Vec::new();
+    for step in 1..=24 {
+        let r = p.run(&mut out, 250_000_000).unwrap_or_else(|f| panic!("init faulted: {f}"));
+        assert_eq!(r, Outcome::Stopped(hf_core::Exit::Limit));
+        procs = p.ps().into_iter().map(|(pid, exe, ..)| (pid, exe)).collect::<Vec<(u64, String)>>();
+        assert!(procs.contains(&(1, "/system/bin/init".into())), "{procs:?}");
+        missing.retain(|exe| !procs.iter().any(|(_, e)| e == exe));
+        if missing.is_empty() {
+            eprintln!("all services seen after {step} steps");
+            return;
+        }
     }
+    panic!("never seen running: {missing:?}; now: {procs:?}");
 }
