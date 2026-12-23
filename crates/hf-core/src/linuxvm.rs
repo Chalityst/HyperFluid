@@ -5,12 +5,46 @@
 //! faults and switches between programs never leave the virtual machine.
 //!
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
-//! [--mb n] [--append <text>] [--seconds n] [--populate]`
+//! [--mb n] [--append <text>] [--seconds n] [--populate]
+//! [--disk <slot>:<file>] [--rodisk <slot>:<file>] [--bootconfig <file>]`
 
 use crate::whp::{reg, HostMem, Value, Vm, MAP_R, MAP_W, MAP_X};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+
+mod pci;
+
+/// The guest's memory, for devices.
+#[derive(Clone, Copy)]
+pub struct Ram(*mut u8, u64);
+
+// SAFETY: it outlives the threads that use it (see `main`); the guest
+// writes to it at any time anyway, so it is only read and written whole.
+unsafe impl Send for Ram {}
+unsafe impl Sync for Ram {}
+
+impl Ram {
+    fn get<T: Copy + Default>(&self, at: u64) -> T {
+        let n = std::mem::size_of::<T>() as u64;
+        // SAFETY: inside the memory.
+        if at <= self.1 - n { unsafe { (self.0.add(at as usize) as *const T).read_volatile() } } else { T::default() }
+    }
+
+    fn put<T: Copy>(&self, at: u64, v: T) {
+        let n = std::mem::size_of::<T>() as u64;
+        if at <= self.1 - n {
+            // SAFETY: as above.
+            unsafe { (self.0.add(at as usize) as *mut T).write_volatile(v) }
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn bytes(&self, at: u64, len: usize) -> Option<&mut [u8]> {
+        // SAFETY: as above; the guest gave this buffer to the device.
+        at.checked_add(len as u64).filter(|e| *e <= self.1).map(|_| unsafe { std::slice::from_raw_parts_mut(self.0.add(at as usize), len) })
+    }
+}
 
 /// Where things are in the guest's memory.
 const PARAMS: u64 = 0x7000;
@@ -34,10 +68,14 @@ struct Args {
     seconds: u64,
     /// Take all its memory from Windows at the start.
     populate: bool,
+    /// PCI slot, file, read-only.
+    disks: Vec<(u8, String, bool)>,
+    /// Android's settings (`androidboot.x=y`), a file of lines.
+    bootconfig: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false };
+    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false, disks: Vec::new(), bootconfig: None };
     let mut it = args.iter();
     while let Some(k) = it.next() {
         let mut v = || it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -49,6 +87,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--cpus" => a.cpus = num(v()?)?.clamp(1, 16) as u32,
             "--mb" => a.mb = num(v()?)?.clamp(256, 3000),
             "--seconds" => a.seconds = num(v()?)?,
+            "--disk" | "--rodisk" => {
+                let d = v()?;
+                let (slot, file) = d.split_once(':').ok_or("--disk <slot>:<file>")?;
+                a.disks.push((num(slot.into())?.clamp(1, 31) as u8, file.into(), k == "--rodisk"));
+            }
+            "--bootconfig" => a.bootconfig = Some(v()?),
             "--populate" => a.populate = true,
             _ => a.kernel = k.clone(),
         }
@@ -107,7 +151,7 @@ fn acpi_tables(mem: &mut [u8], cpus: u32) {
         at = (at + t.len() as u64 + 15) & !15;
         here
     };
-    let dsdt = put(acpi(b"DSDT", 2, &[]));
+    let dsdt = put(acpi(b"DSDT", 2, &pci::acpi()));
     let mut fadt = vec![0u8; 276 - 36];
     fadt[112 - 36..116 - 36].copy_from_slice(&(1u32 << 20 | 1 << 10 | 1).to_le_bytes()); // HW_REDUCED_ACPI
     fadt[109 - 36] = 1 << 2 | 1 << 5; // no VGA, no CMOS clock
@@ -212,22 +256,42 @@ impl Devices {
     }
 }
 
-/// `mov` between a 32-bit register and memory, as kernels use for device
-/// registers: (register, its length), and None for the register if it
-/// writes a constant.
-fn decode(b: &[u8]) -> Option<(Option<u32>, u32, u32)> {
+/// A `mov` between a register and memory, as kernels use for device
+/// registers.
+struct Mov {
+    /// The register, or none if a constant is written.
+    reg: Option<u32>,
+    /// It is one of ah, ch, dh, bh.
+    high: bool,
+    constant: u64,
+    /// Bytes in memory, and in the register that is read into.
+    size: usize,
+    into: usize,
+    len: u64,
+}
+
+fn decode(b: &[u8]) -> Option<Mov> {
     let mut k = 0;
-    let mut rex = 0;
+    let (mut rex, mut short) = (0, false);
+    while b[k] == 0x66 {
+        short = true;
+        k += 1;
+    }
     if b[k] & 0xf0 == 0x40 {
         rex = b[k];
         k += 1;
     }
+    let wide = if rex & 8 != 0 { 8 } else if short { 2 } else { 4 };
+    let (size, into) = match b[k] {
+        0x88 | 0x8a | 0xc6 => (1, 1),
+        0x89 | 0x8b | 0xc7 => (wide, wide),
+        0x0f if b[k + 1] & 0xfe == 0xb6 => (1 + (b[k + 1] & 1) as usize, wide),
+        _ => return None,
+    };
     let op = b[k];
-    if !matches!(op, 0x89 | 0x8b | 0xc7) {
-        return None;
-    }
-    let m = b[k + 1];
-    k += 2;
+    k += if op == 0x0f { 2 } else { 1 };
+    let m = b[k];
+    k += 1;
     let (md, rm) = (m >> 6, m & 7);
     if rm == 4 {
         if md == 0 && b[k] & 7 == 5 {
@@ -237,20 +301,21 @@ fn decode(b: &[u8]) -> Option<(Option<u32>, u32, u32)> {
     } else if md == 0 && rm == 5 {
         k += 4;
     }
-    k += match md {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    if op == 0xc7 {
-        let v = u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?);
-        return Some((None, v, k as u32 + 4));
+    k += [0, 1, 4, 0][md as usize];
+    if op | 1 == 0xc7 {
+        let n = size.min(4);
+        let mut v = [0u8; 8];
+        v[..n].copy_from_slice(b.get(k..k + n)?);
+        let v = if size == 8 { i32::from_le_bytes(v[..4].try_into().unwrap()) as u64 } else { u64::from_le_bytes(v) };
+        return Some(Mov { reg: None, high: false, constant: v, size, into, len: (k + n) as u64 });
     }
-    Some((Some(((rex as u32 & 4) << 1) | (m as u32 >> 3 & 7)), 0, k as u32))
+    let r = (rex as u32 & 4) << 1 | (m as u32 >> 3 & 7);
+    let high = into == 1 && rex == 0 && r >= 4;
+    Some(Mov { reg: Some(if high { r - 4 } else { r }), high, constant: 0, size, into, len: k as u64 })
 }
 
 /// One processor, until the computer is off.
-fn processor(vm: &Vm, dev: &Mutex<Devices>, off: &AtomicBool) -> Result<(), String> {
+fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, off: &AtomicBool) -> Result<(), String> {
     let mut c = Box::new([0u64; 32]);
     while !off.load(Relaxed) {
         vm.run_raw(&mut c)?;
@@ -280,10 +345,17 @@ fn processor(vm: &Vm, dev: &Mutex<Devices>, off: &AtomicBool) -> Result<(), Stri
                         off.store(true, Relaxed);
                         return Ok(());
                     }
-                    dev.lock().unwrap().write(port, rax as u8);
+                    match port {
+                        0xcf8..0xd00 => bus.port_write(port, size as usize, rax as u32),
+                        _ => dev.lock().unwrap().write(port, rax as u8),
+                    }
                     vm.set(&[(reg::RIP, Value::u64(rip + len))])?;
                 } else {
-                    let v = if (COM1..COM1 + 8).contains(&port) { dev.lock().unwrap().read(port) as u64 } else { u32::MAX as u64 };
+                    let v = match port {
+                        0xcf8..0xd00 => bus.port_read(port, size as usize) as u64,
+                        _ if (COM1..COM1 + 8).contains(&port) => dev.lock().unwrap().read(port) as u64,
+                        _ => u32::MAX as u64,
+                    };
                     let mask = if size == 4 { u32::MAX as u64 } else { (1 << (size * 8)) - 1 };
                     let rax = if size == 4 { v & mask } else { rax & !mask | v & mask };
                     vm.set(&[(reg::RIP, Value::u64(rip + len)), (reg::RAX, Value::u64(rax))])?;
@@ -293,20 +365,31 @@ fn processor(vm: &Vm, dev: &Mutex<Devices>, off: &AtomicBool) -> Result<(), Stri
             1 => {
                 let gpa = u64_at(72);
                 let n = (b[48] as usize).min(16);
-                let Some((r, v, len)) = (n >= 7).then(|| decode(&b[52..52 + n])).flatten() else {
+                let Some(m) = (n > 2).then(|| b[52..68].to_vec()).and_then(|b| decode(&b)) else {
                     return Err(format!("access to {gpa:#x} at {rip:#x}: {:02x?}", &b[52..52 + n]));
                 };
-                let next = (reg::RIP, Value::u64(rip + len as u64));
+                let next = (reg::RIP, Value::u64(rip + m.len));
+                let old = match m.reg {
+                    Some(r) => vm.get(&[reg::RAX + r])?[0].0[0],
+                    None => m.constant,
+                };
                 if u32_at(68) & 3 == 1 {
-                    let v = match r {
-                        Some(r) => vm.get(&[reg::RAX + r])?[0].0[0] as u32,
-                        None => v,
-                    };
-                    dev.lock().unwrap().mmio(gpa, Some(v));
+                    let v = if m.high { old >> 8 } else { old };
+                    let v = if m.size == 8 { v } else { v & ((1 << (8 * m.size)) - 1) };
+                    if !bus.write(gpa, m.size, v) {
+                        dev.lock().unwrap().mmio(gpa, Some(v as u32));
+                    }
                     vm.set(&[next])?;
                 } else {
-                    let v = dev.lock().unwrap().mmio(gpa, None);
-                    vm.set(&[next, (reg::RAX + r.unwrap_or(0), Value::u64(v as u64))])?;
+                    let v = bus.read(gpa, m.size).unwrap_or_else(|| dev.lock().unwrap().mmio(gpa, None) as u64);
+                    let v = match m.into {
+                        1 if m.high => old & !0xff00 | (v & 0xff) << 8,
+                        1 => old & !0xff | v & 0xff,
+                        2 => old & !0xffff | v & 0xffff,
+                        4 => v & 0xffff_ffff,
+                        _ => v,
+                    };
+                    vm.set(&[next, (reg::RAX + m.reg.unwrap_or(0), Value::u64(v))])?;
                 }
             }
             0x2001 => {}
@@ -333,6 +416,21 @@ pub fn main(args: &[String]) -> Result<(), String> {
         (_, Some(p)) => file(p)?,
         _ => Vec::new(),
     };
+    let mut initrd = initrd;
+    if let Some(p) = &a.bootconfig {
+        // Settings at the end of the initrd, as the kernel looks for them.
+        let mut t = file(p)?;
+        t.retain(|c| *c != b'\r');
+        t.push(0);
+        while (initrd.len() + t.len()) % 4 != 0 {
+            t.push(0);
+        }
+        let sum = t.iter().fold(0u32, |a, b| a.wrapping_add(*b as u32));
+        initrd.extend(&t);
+        initrd.extend((t.len() as u32).to_le_bytes());
+        initrd.extend(sum.to_le_bytes());
+        initrd.extend(b"#BOOTCONFIG\n");
+    }
     let size = a.mb << 20;
     let started = std::time::Instant::now();
     let mut ram = HostMem::new(size as usize).ok_or("not enough memory")?;
@@ -416,13 +514,21 @@ pub fn main(args: &[String]) -> Result<(), String> {
         (reg::RIP, Value::u64(load + 0x200)),
     ])?;
     let dev = Mutex::new(Devices { ier: 0, lcr: 0, mcr: 0, scr: 0, div: [0; 2], line: Vec::new(), select: 0, ioapic: [0x1_0000; 64], started });
+    let memory = Ram(ram.ptr, size);
+    let disks = a.disks.iter().map(|(slot, path, ro)| pci::Disk::new(*slot, path, *ro, memory, vm.interrupter())).collect::<Result<Vec<_>, _>>()?;
+    for d in &disks {
+        // (They end with this program: `ram` is given back only then.)
+        let d = d.clone();
+        std::thread::spawn(move || d.serve());
+    }
+    let bus = pci::Bus::new(disks);
     let off = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         let all: Vec<_> = (0..a.cpus)
             .map(|i| {
-                let (vm, dev, off) = (vm.processor(i), &dev, &off);
+                let (vm, dev, bus, off) = (vm.processor(i), &dev, &bus, &off);
                 s.spawn(move || {
-                    let r = processor(&vm, dev, off);
+                    let r = processor(&vm, dev, bus, off);
                     off.store(true, Relaxed);
                     r
                 })
@@ -441,6 +547,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     });
     let n = |i: usize| EXITS[i].load(Relaxed);
     println!("[hf] {:.2} s; stops: {} port, {} device memory, {} other, {} recalled", started.elapsed().as_secs_f64(), n(2), n(1), n(0), n(3));
+    // Disk threads may still use the memory.
+    std::mem::forget(ram);
     if end? {
         println!("[hf] stopped after {} s", a.seconds);
     }

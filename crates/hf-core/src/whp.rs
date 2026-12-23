@@ -127,7 +127,7 @@ pub const PTE_U: u64 = 4;
 pub const PTE_NX: u64 = 1 << 63;
 
 #[cfg(windows)]
-pub use win::{available, Canceler, Mapper, Vm};
+pub use win::{available, Canceler, Interrupter, Mapper, Vm};
 
 #[cfg(not(windows))]
 pub fn available() -> Result<(), String> {
@@ -161,6 +161,7 @@ mod win {
         cancel_vp: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
         get_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *mut Value) -> Hresult,
         set_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *const Value) -> Hresult,
+        interrupt: unsafe extern "system" fn(Handle, *const [u64; 2], u32) -> Hresult,
         /// (Not in the first versions of the platform.)
         resume_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
         advise: Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>,
@@ -201,6 +202,7 @@ mod win {
                 cancel_vp: f!("WHvCancelRunVirtualProcessor"),
                 get_regs: f!("WHvGetVirtualProcessorRegisters"),
                 set_regs: f!("WHvSetVirtualProcessorRegisters"),
+                interrupt: f!("WHvRequestInterrupt"),
                 resume_time: {
                     // SAFETY: as above; null becomes None.
                     unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle) -> Hresult>>(GetProcAddress(dll, c"WHvResumePartitionTime".as_ptr() as *const u8)) }
@@ -280,6 +282,19 @@ mod win {
             // WHvAdviseGpaRangeCodePopulate, {flags: none, access: write}
             let (range, how) = ([gpa, size], [0u32, 1]);
             unsafe { f(self.0 as Handle, &range, 1, 0, how.as_ptr() as *const c_void, 8) >= 0 }
+        }
+    }
+
+    /// Sends interrupts to a computer's processors ([`Vm::computer`]).
+    #[derive(Clone, Copy)]
+    pub struct Interrupter(usize);
+
+    impl Interrupter {
+        /// A message as PCI devices send it: its address and data.
+        pub fn message(&self, addr: u32, data: u32) -> bool {
+            let (kind, logical, level) = (data >> 8 & 7, addr >> 2 & 1, data >> 15 & 1);
+            let c = [(kind | logical << 8 | level << 12) as u64, (addr >> 12 & 0xff) as u64 | ((data & 0xff) as u64) << 32];
+            api().is_ok_and(|a| unsafe { (a.interrupt)(self.0 as Handle, &c, 16) } >= 0)
         }
     }
 
@@ -379,6 +394,10 @@ mod win {
 
         pub fn canceler(&self) -> Canceler {
             Canceler(self.part as usize, self.vp)
+        }
+
+        pub fn interrupter(&self) -> Interrupter {
+            Interrupter(self.part as usize)
         }
 
         pub fn mapper(&self) -> Mapper {
