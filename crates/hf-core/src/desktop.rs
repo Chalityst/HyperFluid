@@ -88,11 +88,45 @@ const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </permissions>
 "#;
 
-/// The files of this run: [`FILES`] in desktop mode, the shell, from
+/// What the image says the device has and this one doesn't: there is no NFC
+/// chip and no modem, and Android's NFC and phone services would hang and
+/// restart for ever looking for them.
+const NOT_HERE: Own = Own {
+    path: "/system/etc/sysconfig/hyperfluid.xml",
+    data: br#"<?xml version="1.0" encoding="utf-8"?>
+<config>
+    <unavailable-feature name="android.hardware.nfc" />
+    <unavailable-feature name="android.hardware.nfc.any" />
+    <unavailable-feature name="android.hardware.nfc.hce" />
+    <unavailable-feature name="android.hardware.nfc.hcef" />
+    <unavailable-feature name="android.hardware.nfc.uicc" />
+    <unavailable-feature name="android.hardware.nfc.ese" />
+    <unavailable-feature name="com.nxp.mifare" />
+    <unavailable-feature name="android.hardware.telephony" />
+    <unavailable-feature name="android.hardware.telephony.calling" />
+    <unavailable-feature name="android.hardware.telephony.carrierlock" />
+    <unavailable-feature name="android.hardware.telephony.cdma" />
+    <unavailable-feature name="android.hardware.telephony.data" />
+    <unavailable-feature name="android.hardware.telephony.euicc" />
+    <unavailable-feature name="android.hardware.telephony.euicc.mep" />
+    <unavailable-feature name="android.hardware.telephony.gsm" />
+    <unavailable-feature name="android.hardware.telephony.ims" />
+    <unavailable-feature name="android.hardware.telephony.ims.singlereg" />
+    <unavailable-feature name="android.hardware.telephony.mbms" />
+    <unavailable-feature name="android.hardware.telephony.messaging" />
+    <unavailable-feature name="android.hardware.telephony.radio.access" />
+    <unavailable-feature name="android.hardware.telephony.subscription" />
+</config>
+"#,
+    mtime: 0,
+};
+
+/// The files of this run: [`FILES`] in desktop mode, [`NOT_HERE`], the shell, from
 /// `HF_SHELL` (a path; `0`: none) or beside the running program, and the
 /// [`theme`]'s.
 pub fn files(desktop: bool) -> &'static [Own] {
     let mut v: Vec<Own> = if desktop { FILES } else { &[] }.iter().map(|&(path, text)| Own { path, data: text.as_bytes(), mtime: 0 }).collect();
+    v.push(NOT_HERE);
     if let Some(apk) = chosen("HF_SHELL", "HyperFluidShell.apk") {
         match std::fs::read(&apk) {
             Ok(data) => {

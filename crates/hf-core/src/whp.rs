@@ -55,6 +55,7 @@ pub mod reg {
     pub const CR2: u32 = 0x1D;
     pub const CR3: u32 = 0x1E;
     pub const CR4: u32 = 0x1F;
+    pub const XCR0: u32 = 0x27;
     pub const EFER: u32 = 0x2001;
     pub const PAT: u32 = 0x2004;
 }
@@ -108,7 +109,10 @@ pub const SEL_TSS: u16 = 0x40;
 
 /// Control registers for ring-3 long mode: paging, write protect, SSE.
 pub const CR0: u64 = 0x8005_0033; // PG | WP | NE | ET | MP | PE
-pub const CR4: u64 = 0x0620; // OSXMMEXCPT | OSFXSR | PAE
+pub const CR4: u64 = 0x4_0620; // OSXSAVE | OSXMMEXCPT | OSFXSR | PAE
+/// Vector state programs may use, which `xgetbv` tells them (some ask it
+/// whenever the processor has XSAVE): x87 and SSE, what `fxsave` keeps. No AVX.
+pub const XCR0: u64 = 3;
 /// LME | LMA | NXE, and no SCE: `syscall` faults (#UD) and comes to us.
 pub const EFER: u64 = 0x0D00;
 
@@ -318,6 +322,7 @@ mod win {
             self.set(&[
                 (reg::CR0, Value::u64(CR0)),
                 (reg::CR4, Value::u64(CR4)),
+                (reg::XCR0, Value::u64(XCR0)),
                 (reg::EFER, Value::u64(EFER)),
                 (reg::CR3, Value::u64(cr3)),
                 (reg::PAT, Value::u64(0x0007_0406_0007_0406)),

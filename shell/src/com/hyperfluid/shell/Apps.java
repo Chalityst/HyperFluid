@@ -64,8 +64,31 @@ final class Apps extends LauncherApps.Callback {
         return all;
     }
 
-    /** The app that holds this package (the first of its entries), or null. */
+    /** Google's app for the same job as one of plain Android's, or null. */
+    private static String googles(String pkg) {
+        switch (pkg) {
+            case "com.android.dialer": return "com.google.android.dialer";
+            case "com.android.messaging": return "com.google.android.apps.messaging";
+            case "org.chromium.webview_shell": return "com.android.chrome";
+            case "com.android.documentsui": return "com.google.android.documentsui";
+            case "com.android.calendar": return "com.google.android.calendar";
+            case "com.android.deskclock": return "com.google.android.deskclock";
+            case "com.android.contacts": return "com.google.android.contacts";
+            case "com.android.gallery3d": return "com.google.android.apps.photos";
+            case "com.android.music": return "com.google.android.apps.youtube.music";
+            default: return null;
+        }
+    }
+
+    /** The app that holds this package, else Google's app for the same job, or null. */
     App byPackage(String pkg) {
+        App a = entry(pkg);
+        String other = a == null ? googles(pkg) : null;
+        return other == null ? a : entry(other);
+    }
+
+    /** The package's first entry, or null. */
+    private App entry(String pkg) {
         for (App a : all()) {
             if (a.component.getPackageName().equals(pkg)) return a;
         }

@@ -305,11 +305,21 @@ enum Work {
     ClearDeathDone(u64),
 }
 
+/// What a buffer holds, for one of its objects (strongly or weakly).
+#[derive(Clone, Copy)]
+enum Held {
+    /// The receiver's handle.
+    Handle(u32),
+    /// The receiver's own object, come home: the sender may let go of it
+    /// before the receiver has looked.
+    Own(NodeId),
+}
+
 /// A transaction buffer in a receiver's area, and the temporary refs its
 /// objects hold until `BC_FREE_BUFFER`.
 struct Alloc {
     len: u64,
-    held: Vec<(u32, bool)>,
+    held: Vec<(Held, bool)>,
     /// Holds a one-way call to this object: freeing it lets the next go.
     one_way: Option<NodeId>,
     /// The object a call is for, held until the buffer is freed (the
@@ -1067,8 +1077,21 @@ impl State {
             self.nodes[n].weak -= 1;
             self.tell(n);
         }
-        for (h, strong) in a.held {
-            let _ = self.ref_change(proc, h, -(strong as i32), -(!strong as i32));
+        self.unhold(proc, a.held);
+    }
+
+    fn unhold(&mut self, proc: u64, held: Vec<(Held, bool)>) {
+        for (h, strong) in held {
+            match h {
+                Held::Handle(h) => {
+                    let _ = self.ref_change(proc, h, -(strong as i32), -(!strong as i32));
+                }
+                Held::Own(n) => {
+                    self.nodes[n].strong -= strong as u32;
+                    self.nodes[n].weak -= 1;
+                    self.tell(n);
+                }
+            }
         }
     }
 
@@ -1301,15 +1324,13 @@ impl State {
         if want_sec {
             bytes[sec_at..].copy_from_slice(SECCTX);
         }
-        let mut held: Vec<(u32, bool)> = Vec::new();
+        let mut held: Vec<(Held, bool)> = Vec::new();
         let mut fds = Vec::new();
         self.sending = Some(me);
         let r = self.translate(me.0, to, addr, &mut bytes, ds, (off_at, sg_at), sg_size as usize, mem, &mut held, &mut fds);
         self.sending = None;
         if let Err(e) = r {
-            for (h, strong) in held {
-                let _ = self.ref_change(to, h, -(strong as i32), -(!strong as i32));
-            }
+            self.unhold(to, held);
             self.procs.get_mut(&to).unwrap().allocs.remove(&addr);
             return Err(e);
         }
@@ -1349,7 +1370,7 @@ impl State {
         (off_at, sg_at): (usize, usize),
         sg_size: usize,
         mem: &dyn Mem,
-        held: &mut Vec<(u32, bool)>,
+        held: &mut Vec<(Held, bool)>,
         fds: &mut Vec<(usize, Fd)>,
     ) -> Result<(), i64> {
         let n_obj = (sg_at - off_at) / 8;
@@ -1379,7 +1400,7 @@ impl State {
                     if self.nodes[n].owner != to {
                         let h = self.handle_for(to, n)?;
                         self.ref_change(to, h, strong as i32, !strong as i32)?;
-                        held.push((h, strong));
+                        held.push((Held::Handle(h), strong));
                         put32(b, o, if strong { T_HANDLE } else { T_WEAK_HANDLE });
                         put64(b, o + 8, h as u64);
                         put64(b, o + 16, 0);
@@ -1393,10 +1414,14 @@ impl State {
                         put32(b, o, if strong { T_BINDER } else { T_WEAK_BINDER });
                         put64(b, o + 8, self.nodes[n].ptr);
                         put64(b, o + 16, self.nodes[n].cookie);
+                        self.nodes[n].strong += strong as u32;
+                        self.nodes[n].weak += 1;
+                        self.tell(n);
+                        held.push((Held::Own(n), strong));
                     } else {
                         let h = self.handle_for(to, n)?;
                         self.ref_change(to, h, strong as i32, !strong as i32)?;
-                        held.push((h, strong));
+                        held.push((Held::Handle(h), strong));
                         put64(b, o + 8, h as u64);
                     }
                 }
@@ -1612,6 +1637,35 @@ mod tests {
         assert!(cmds(&ctx, client.proc, 3).is_empty(), "the strong hold isn't confirmed");
         ctx.write(client.proc, 2, bc::ACQUIRE_DONE, &who, &mem).unwrap();
         assert_eq!(cmds(&ctx, client.proc, 3), [br::RELEASE, br::DECREFS]);
+    }
+
+    /// An object sent back to its owner stays until the owner has seen it,
+    /// though the sender lets go of it at once.
+    #[test]
+    fn objects_that_come_home_are_held() {
+        let (_hub, sm, client) = pair();
+        let ctx = sm.ctx.clone();
+        let mut m = vec![0u8; 256];
+        put32(&mut m, 0, T_BINDER);
+        put64(&mut m, 8, 0xb0);
+        put64(&mut m, 16, 0xc0);
+        put32(&mut m, 128, T_HANDLE);
+        put64(&mut m, 136, 1);
+        let mem = Flat(m);
+        let free = |p: u64, t: u64, i: Item| ctx.write(p, t, bc::FREE_BUFFER, &i.mem.unwrap().0.to_le_bytes(), &mem).unwrap();
+        ctx.write(client.proc, 2, bc::TRANSACTION, &txn(0, 7, 0, (0, 24), (100, 8)), &mem).unwrap();
+        cmds(&ctx, client.proc, 2);
+        let who: Vec<u8> = [0xb0u64, 0xc0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        ctx.write(client.proc, 2, bc::INCREFS_DONE, &who, &mem).unwrap();
+        ctx.write(client.proc, 2, bc::ACQUIRE_DONE, &who, &mem).unwrap();
+        let i = ctx.read(sm.proc, 1, 1024).unwrap();
+        ctx.write(sm.proc, 1, bc::REPLY, &txn(0, 0, 0, (128, 24), (100, 8)), &mem).unwrap();
+        free(sm.proc, 1, i);
+        assert!(cmds(&ctx, client.proc, 1).is_empty(), "the reply holds it");
+        let reply = ctx.read(client.proc, 2, 1024).unwrap();
+        assert_eq!(u32_at(&reply.head, 0), br::REPLY);
+        free(client.proc, 2, reply);
+        assert_eq!(cmds(&ctx, client.proc, 1), [br::RELEASE, br::DECREFS]);
     }
 
     #[test]

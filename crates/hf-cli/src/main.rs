@@ -19,7 +19,7 @@ USAGE:
         <program> may be a guest path such as /bin/busybox.
         --strace prints every syscall. Arguments after `--` go to the guest.
     hf image <file> [--part NAME] [ls PATH | extract PATH DEST | decompress DEST]
-        Look inside an Android disk image (GPT, ext4, sparse): list its
+        Look inside an Android disk image (GPT, ext4, EROFS, sparse): list its
         partitions, list a directory, or copy a tree out to a host folder.
     hf bench [--iters N]
     hf gpu                      (the host OpenGL the renderer would use)
@@ -190,7 +190,7 @@ fn cmd_image(args: &[String]) -> Result<i32, String> {
         ["extract", path, dest] => {
             let mut fs = ext4::open_image(&file, part).map_err(err)?;
             let t = Instant::now();
-            let (files, dirs, links) = ext4::extract(&mut fs, path, std::path::Path::new(dest)).map_err(err)?;
+            let (files, dirs, links) = ext4::extract(&mut *fs, path, std::path::Path::new(dest)).map_err(err)?;
             println!("extracted {files} files, {dirs} directories, {links} symlinks in {:.1}s", t.elapsed().as_secs_f64());
         }
         _ => return Err(USAGE.into()),

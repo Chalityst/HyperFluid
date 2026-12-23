@@ -2762,6 +2762,19 @@ impl Vfs {
         }
     }
 
+    /// `change` a socket's state; epoll sets go on watching it.
+    pub fn sock_change<T>(&mut self, fd: i64, change: impl FnOnce(&mut Sock) -> Result<T, i64>) -> Result<T, i64> {
+        let before = self.ready_of(fd)?;
+        let r = change(self.sock(fd)?)?;
+        let after = self.ready_of(fd)?;
+        for f in self.fds.iter().flatten() {
+            if let Node::Epoll(e) = &f.node {
+                e.borrow_mut().moved(fd, &before, &after);
+            }
+        }
+        Ok(r)
+    }
+
     /// `socket(AF_UNIX, type, 0)`; `ty` carries SOCK_NONBLOCK/SOCK_CLOEXEC.
     pub fn socket(&mut self, ty: u64) -> Result<i64, i64> {
         let stype = Self::sock_type(ty)?;

@@ -30,7 +30,8 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
     private static final String DESKTOP = "desktop";
     private static final String[] DOCK = {"com.android.dialer", "com.android.messaging", "org.chromium.webview_shell", "com.android.camera2"};
     private static final String[] GRID = {"com.android.settings", "com.android.documentsui", "com.android.calendar", "com.android.deskclock",
-        "com.android.contacts", "com.android.gallery3d", "com.android.music", DESKTOP};
+        "com.android.gallery3d", "com.android.vending", "com.google.android.youtube", DESKTOP, "com.android.contacts", "com.android.music",
+        "com.google.android.gm", "com.google.android.apps.maps"};
     /** What can change without anything here looking different. */
     private static final int KEYS = ActivityInfo.CONFIG_KEYBOARD | ActivityInfo.CONFIG_KEYBOARD_HIDDEN | ActivityInfo.CONFIG_NAVIGATION;
 
@@ -86,7 +87,15 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
 
     private List<String> placed() {
         String s = saved.getString("grid", null);
-        return new ArrayList<>(s == null ? Arrays.asList(GRID) : s.isEmpty() ? Collections.emptyList() : Arrays.asList(s.split("\n")));
+        List<String> l = new ArrayList<>(s == null ? Arrays.asList(GRID) : s.isEmpty() ? Collections.emptyList() : Arrays.asList(s.split("\n")));
+        l.replaceAll(this::installed);
+        return l;
+    }
+
+    /** The package that stands in for this one here, if another does. */
+    private String installed(String pkg) {
+        Apps.App app = apps.byPackage(pkg);
+        return app == null ? pkg : app.component.getPackageName();
     }
 
     private void place(List<String> grid) {
@@ -170,7 +179,7 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
         List<String> on = placed();
         if (on.contains(pkg)) {
             m.add(R.drawable.ic_close, "Remove from home", () -> remove(pkg));
-        } else if (!Arrays.asList(DOCK).contains(pkg) && on.size() < home.room()) {
+        } else if (Arrays.stream(DOCK).map(this::installed).noneMatch(pkg::equals) && on.size() < home.room()) {
             m.add(R.drawable.ic_home, "Add to home", () -> {
                 on.add(pkg);
                 place(on);

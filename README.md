@@ -17,6 +17,7 @@ A high-performance Android emulator written from scratch in Rust.
 |---|---|
 | Android 17 and 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
 | HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | |
+| Google's own apps, from its Google Play image: Clock, Files, Photos, Chrome and Play Store open | Signing in, the store itself and anything online (no internet yet) |
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
 | Java apps and system services, Binder, SELinux in permissive mode | Internet, sound, camera, sensors |
@@ -100,7 +101,9 @@ entering the virtual machine costs.
    or 14 (`x86_64-34_r04.zip`), under the Android SDK License Agreement, and
    extract its partitions and APEXes with `hf image`, the way
    `guest/fetch-android.sh` does for the ARM64 image (there is no script for
-   the x86-64 one yet). Images are never part of this repository.
+   the x86-64 one yet). Images are never part of this repository. Android 17's
+   *Google Play* image has Google's current apps (Chrome, Photos, Play Store);
+   the default one has Android's plain sample apps.
 2. For graphics, HyperFluid loads ANGLE's `libEGL.dll` and `libGLESv2.dll`
    from the folder in `HF_ANGLE_DIR`, or from beside `hf.exe`. They are not
    included. Without them nothing is drawn.
@@ -206,6 +209,8 @@ own, so an app that looks closely can tell.
   in Gallery only after Android's next scan.
 - On Android 17 a window brought back from the taskbar may come back in the
   middle of the screen, and desktop icons are hidden while a window is open.
+- There is no modem and no NFC chip, and Android is told so: Google's Phone and
+  Messages apps can't call or text.
 - The desktop's "Phone mode" and "Power" don't do anything yet.
 - A wallpaper that Android has saved from an earlier run stays.
 - On Android 14 `devicelockcontroller` crashes twice per boot (it expects a
@@ -530,7 +535,7 @@ hf run --root /path/to/android-root /system/bin/sh -- -c 'ls /system/bin | wc -l
 
 Look inside Android images: `hf image` reads GPT disks, dynamic partitions
 (`super`, LP metadata), Android sparse images, ext4 (extents, block maps,
-inline data, htree directories read linearly) and APEX packages (their
+inline data, htree directories read linearly), EROFS (with LZ4) and APEX packages (their
 uncompressed `apex_payload.img`):
 
 ```sh

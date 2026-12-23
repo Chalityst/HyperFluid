@@ -725,6 +725,18 @@ impl Epoll {
         }
     }
 
+    /// A watched socket connected, began to listen or was shut down: it is
+    /// the same file, so it stays watched, as what it now is.
+    pub fn moved(&mut self, fd: i64, before: &Ready, after: &Ready) {
+        let mut any = false;
+        for i in self.list.iter_mut().filter(|i| i.fd == fd && i.ready.same(before)) {
+            (i.ready, i.last_gen, any) = (after.clone(), None, true);
+        }
+        if any {
+            reshaped(key_of(self));
+        }
+    }
+
     fn any_ready(&self, _depth: u32) -> bool {
         self.list.iter().any(|i| i.reportable().is_some())
     }

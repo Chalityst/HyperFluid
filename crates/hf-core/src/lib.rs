@@ -20,6 +20,7 @@ pub mod decode;
 pub mod desktop;
 pub mod device;
 pub mod elf;
+pub mod erofs;
 pub mod ext4;
 pub mod frames;
 pub mod fuse;

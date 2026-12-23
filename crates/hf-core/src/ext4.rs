@@ -21,19 +21,19 @@ pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFREG: u16 = 0x8000;
 pub const S_IFLNK: u16 = 0xa000;
 
-fn bad(msg: &str) -> io::Error {
+pub(crate) fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
-fn le16(b: &[u8], i: usize) -> u16 {
+pub(crate) fn le16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
-fn le32(b: &[u8], i: usize) -> u32 {
+pub(crate) fn le32(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
 /// Random access to the image: a raw file (from `offset`), or an Android
 /// sparse image mapped back to raw offsets.
-enum Source {
+pub(crate) enum Source {
     Raw(File, u64),
     /// Raw offset -> (length, where it is in the file, or None for zeros /
     /// a 4-byte fill pattern).
@@ -41,7 +41,7 @@ enum Source {
 }
 
 #[derive(Clone, Copy)]
-enum Chunk {
+pub(crate) enum Chunk {
     Data(u64),
     Fill(u32),
 }
@@ -83,7 +83,7 @@ impl Source {
         Ok(Source::Sparse(f, map))
     }
 
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+    pub(crate) fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         match self {
             Source::Raw(f, base) => {
                 f.seek(SeekFrom::Start(*base + off))?;
@@ -135,8 +135,32 @@ pub struct Inode {
 }
 
 impl Inode {
+    pub(crate) fn new(ino: u32, mode: u16, uid: u32, gid: u32, size: u64) -> Inode {
+        Inode { ino, mode, uid, gid, size, flags: 0, block: [0; 60] }
+    }
+
     pub fn kind(&self) -> u16 {
         self.mode & S_IFMT
+    }
+}
+
+/// A read-only filesystem in an image.
+pub trait Fs {
+    /// The root directory's inode number.
+    fn root(&self) -> u32;
+    fn inode(&mut self, ino: u32) -> io::Result<Inode>;
+    fn read_file(&mut self, ino: &Inode) -> io::Result<Vec<u8>>;
+    /// (Name, inode number), without `.` and `..`.
+    fn read_dir(&mut self, dir: &Inode) -> io::Result<Vec<(String, u32)>>;
+
+    /// The inode at `path` (symlinks are not followed).
+    fn lookup(&mut self, path: &str) -> io::Result<Inode> {
+        let mut at = self.inode(self.root())?;
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            let e = self.read_dir(&at)?.into_iter().find(|(n, _)| n == c).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no {c:?} in {path:?}")))?;
+            at = self.inode(e.1)?;
+        }
+        Ok(at)
     }
 }
 
@@ -308,18 +332,23 @@ impl Ext4 {
         }
         Ok(out)
     }
+}
 
-    /// Look up `path` (absolute, no symlinks followed).
-    pub fn lookup(&mut self, path: &str) -> io::Result<Inode> {
-        let mut cur = self.inode(2)?;
-        for part in path.split('/').filter(|p| !p.is_empty()) {
-            if cur.kind() != S_IFDIR {
-                return Err(io::Error::new(io::ErrorKind::NotFound, path.to_string()));
-            }
-            let ino = self.read_dir(&cur)?.into_iter().find(|(n, _)| n == part).map(|e| e.1);
-            cur = self.inode(ino.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_string()))?)?;
-        }
-        Ok(cur)
+impl Fs for Ext4 {
+    fn root(&self) -> u32 {
+        2
+    }
+
+    fn inode(&mut self, ino: u32) -> io::Result<Inode> {
+        Ext4::inode(self, ino)
+    }
+
+    fn read_file(&mut self, ino: &Inode) -> io::Result<Vec<u8>> {
+        Ext4::read_file(self, ino)
+    }
+
+    fn read_dir(&mut self, dir: &Inode) -> io::Result<Vec<(String, u32)>> {
+        Ext4::read_dir(self, dir)
     }
 }
 
@@ -473,19 +502,33 @@ pub fn partitions(path: &std::path::Path) -> io::Result<Vec<Partition>> {
     Ok(all)
 }
 
-/// Open the ext4 filesystem in an image file: a bare filesystem, or
-/// partition `part` (default: the first that is ext4).
-pub fn open_image(path: &std::path::Path, part: Option<&str>) -> io::Result<Ext4> {
+/// Open the filesystem in an image file: a bare one, the one in an APEX
+/// package, or partition `part` (default: the first that can be read).
+pub fn open_image(path: &std::path::Path, part: Option<&str>) -> io::Result<Box<dyn Fs>> {
+    let open = |offset: u64| -> io::Result<Box<dyn Fs>> {
+        match Ext4::open(path, offset) {
+            Ok(fs) => Ok(Box::new(fs)),
+            Err(not_ext4) => {
+                let mut src = Source::open(File::open(path)?, offset)?;
+                let mut magic = [0u8; 4];
+                src.read_at(1024, &mut magic)?;
+                if magic != crate::erofs::MAGIC.to_le_bytes() {
+                    return Err(not_ext4);
+                }
+                Ok(Box::new(crate::erofs::Erofs::open(src)?))
+            }
+        }
+    };
     if let Some((off, _)) = zip_stored(path, "apex_payload.img")? {
-        return Ext4::open(path, off); // an APEX package
+        return open(off);
     }
     let parts = partitions(path)?;
     if parts.is_empty() {
-        return Ext4::open(path, 0);
+        return open(0);
     }
     match part {
-        Some(n) => Ext4::open(path, parts.iter().find(|p| p.0 == n).ok_or_else(|| bad(&format!("no partition {n:?}")))?.1),
-        None => parts.iter().find_map(|p| Ext4::open(path, p.1).ok()).ok_or_else(|| bad("no ext4 partition")),
+        Some(n) => open(parts.iter().find(|p| p.0 == n).ok_or_else(|| bad(&format!("no partition {n:?}")))?.1),
+        None => parts.iter().find_map(|p| open(p.1).ok()).ok_or_else(|| bad("no partition with a known filesystem")),
     }
 }
 
@@ -493,7 +536,7 @@ pub fn open_image(path: &std::path::Path, part: Option<&str>) -> io::Result<Ext4
 /// Symlinks become host symlinks when the host allows it, else they are
 /// listed in `<to>/.symlinks` ("path -> target" lines). Returns (files,
 /// directories, symlinks).
-pub fn extract(fs: &mut Ext4, from: &str, to: &std::path::Path) -> io::Result<(usize, usize, usize)> {
+pub fn extract(fs: &mut dyn Fs, from: &str, to: &std::path::Path) -> io::Result<(usize, usize, usize)> {
     let mut counts = (0, 0, 0);
     let mut fallback = String::new();
     let root = fs.lookup(from)?;

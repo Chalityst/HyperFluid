@@ -3238,7 +3238,7 @@ impl Process {
                     self.vfs.tcp_autobind(fd)?;
                 }
                 let (reg, me) = (self.vfs.sockets.clone(), self.ucred());
-                self.vfs.sock(fd)?.listen(&reg, me).map(|_| 0)
+                self.vfs.sock_change(fd, |s| s.listen(&reg, me)).map(|_| 0)
             })()),
             nr::CONNECT => r((|| {
                 let name = if self.vfs.tcp_family(fd).is_some() {
@@ -3252,7 +3252,7 @@ impl Process {
                     self.read_sockaddr(a[1], a[2])?
                 };
                 let (reg, me) = (self.vfs.sockets.clone(), self.ucred());
-                self.vfs.sock(fd)?.connect(&reg, &name, me).map(|_| 0)
+                self.vfs.sock_change(fd, |s| s.connect(&reg, &name, me)).map(|_| 0)
             })()),
             nr::ACCEPT | nr::ACCEPT4 => match self.vfs.accept(fd, if n == nr::ACCEPT4 { a[3] } else { 0 }) {
                 Ok((new, peer)) => r(self.write_sock_name(fd, a[1], a[2], peer.as_deref()).map(|_| new)),
@@ -3338,7 +3338,7 @@ impl Process {
                 }
                 Err(e) => Flow::Ret(-e),
             },
-            nr::SHUTDOWN => r(self.vfs.sock(fd).and_then(|s| s.shutdown(a[1])).map(|_| 0)),
+            nr::SHUTDOWN => r(self.vfs.sock_change(fd, |s| s.shutdown(a[1])).map(|_| 0)),
             nr::SETSOCKOPT => r((|| {
                 let name = self.vfs.sock(fd)?.name();
                 if (a[1], a[2]) == (1, 16) {
@@ -5953,6 +5953,27 @@ mod proc_tests {
         p.exe = "/system/bin/app_process64".into();
         let Flow::Ret(child) = p.fork([17, 0, 0, 0, 0, 0]) else { panic!("fork") };
         (p, child as u64)
+    }
+
+    /// A socket that is shut down stays in its epoll set (adbd aborts if it
+    /// can't take it out), and wakes it.
+    #[test]
+    fn a_shut_down_socket_stays_watched() {
+        const BUF: u64 = 0x40_8000;
+        let (mut p, _) = two_procs();
+        let mut call = |n: u64, a: [u64; 6]| match p.dispatch(n, a, &mut Vec::new()) {
+            Flow::Ret(v) => v,
+            _ => panic!("syscall {n} didn't return"),
+        };
+        let ep = call(nr::EPOLL_CREATE1, [0; 6]) as u64;
+        assert_eq!(call(nr::SOCKETPAIR, [1, 1, 0, BUF, 0, 0]), 0);
+        let fd = ep + 1;
+        assert_eq!(call(nr::EPOLL_CTL, [ep, 1, fd, BUF + 64, 0, 0]), 0);
+        assert_eq!(call(nr::EPOLL_PWAIT, [ep, BUF, 4, 0, 0, 0]), 0, "quiet");
+        assert_eq!(call(nr::SHUTDOWN, [fd, 2, 0, 0, 0, 0]), 0);
+        assert_eq!(call(nr::EPOLL_PWAIT, [ep, BUF, 4, 0, 0, 0]), 1, "hung up");
+        assert_eq!(call(nr::EPOLL_CTL, [ep, 2, fd, 0, 0, 0]), 0);
+        assert_eq!(call(nr::EPOLL_CTL, [ep, 2, fd, 0, 0, 0]), -ENOENT);
     }
 
     #[test]
