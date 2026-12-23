@@ -20,6 +20,8 @@
 //! - `qemud:<name>`: the emulator's control channels, as messages framed
 //!   by a 4-hex-digit length. `sensors` reports no sensors (the sensors
 //!   HAL starts empty instead of aborting).
+//! - `multidisplay`: the emulator's second screens. There are none, so it says
+//!   nothing; without it the guest's helper retries without a pause for ever.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -115,6 +117,8 @@ enum Service {
     Unconnected,
     ProcessPipe,
     Refcount,
+    /// `multidisplay`.
+    Silent,
     /// `opengles`: has the client-flags word arrived?
     Gles { flags: bool },
     /// `qemud:sensors`.
@@ -137,6 +141,7 @@ impl Conn {
                 Some("opengles") => Service::Gles { flags: false },
                 Some("GLProcessPipe") => Service::ProcessPipe,
                 Some("refcount") => Service::Refcount,
+                Some("multidisplay") => Service::Silent,
                 Some("qemud:sensors") => Service::Sensors,
                 _ => {
                     if std::env::var_os("HF_GPU").is_some() {
@@ -176,7 +181,7 @@ impl Conn {
     fn serve(&mut self) {
         match self.service {
             Service::Unconnected => {}
-            Service::Refcount => self.input.clear(),
+            Service::Refcount | Service::Silent => self.input.clear(),
             Service::Sensors => {
                 while let Some(msg) = qemud_message(&mut self.input) {
                     // list-sensors: the mask of sensors present. Commands
@@ -863,6 +868,10 @@ mod tests {
         let host: HostRef = Default::default();
         let p = Conn::new(host.clone());
         assert!(p.borrow_mut().write(b"pipe:nosuch\0").is_err());
+        let p = Conn::new(host.clone());
+        p.borrow_mut().write(b"pipe:multidisplay\0").unwrap();
+        p.borrow_mut().write(b"abc").unwrap();
+        assert!(!p.borrow().readable());
         let p = Conn::new(host.clone());
         p.borrow_mut().write(b"pipe:GLProcessPipe\0").unwrap();
         p.borrow_mut().write(&100u32.to_le_bytes()).unwrap();

@@ -1,7 +1,10 @@
 package com.hyperfluid.shell;
 
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.graphics.Rect;
@@ -49,6 +52,13 @@ final class Apps extends LauncherApps.Callback {
     private Apps(Context c) {
         service = c.getSystemService(LauncherApps.class);
         service.registerCallback(this, new Handler(Looper.getMainLooper()));
+        // Until then Android lists only the few apps that run without the user's storage.
+        c.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                changed();
+            }
+        }, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
     }
 
     /** All of them, sorted by name. */

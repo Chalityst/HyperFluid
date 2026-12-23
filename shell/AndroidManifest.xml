@@ -14,7 +14,8 @@
     <uses-permission android:name="android.permission.REMOVE_TASKS" />
     <uses-permission android:name="android.permission.MANAGE_ACCESSIBILITY" />
     <uses-permission android:name="android.permission.SYSTEM_APPLICATION_OVERLAY" />
-    <application android:usesNonSdkApi="true" android:label="HyperFluid" android:theme="@style/Home" android:allowBackup="false" android:hardwareAccelerated="true">
+    <!-- (Up before the user's storage is unlocked: or else the image's own launcher, if it can be, is home first and stays.) -->
+    <application android:directBootAware="true" android:defaultToDeviceProtectedStorage="true" android:usesNonSdkApi="true" android:label="HyperFluid" android:theme="@style/Home" android:allowBackup="false" android:hardwareAccelerated="true">
         <activity android:name=".HomeActivity" android:exported="true" android:launchMode="singleTask" android:clearTaskOnLaunch="true"
             android:stateNotNeeded="true" android:resumeWhilePausing="true" android:excludeFromRecents="true" android:taskAffinity=""
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode"
