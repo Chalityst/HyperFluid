@@ -173,6 +173,16 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(h: Handle, what: u32, value: *const u32, size: u32) -> i32;
 }
 
+#[link(name = "d2d1")]
+unsafe extern "system" {
+    fn D2D1CreateFactory(threads: u32, id: *const [u32; 4], options: Handle, out: *mut Handle) -> i32;
+}
+
+#[link(name = "dwrite")]
+unsafe extern "system" {
+    fn DWriteCreateFactory(kind: u32, id: *const [u32; 4], out: *mut Handle) -> i32;
+}
+
 #[link(name = "dxgi")]
 unsafe extern "system" {
     fn CreateDXGIFactory1(id: *const [u32; 4], out: *mut Handle) -> i32;
@@ -184,7 +194,6 @@ unsafe extern "system" {
     fn GdipCreateFromHDC(dc: Handle, g: *mut Handle) -> i32;
     fn GdipDeleteGraphics(g: Handle) -> i32;
     fn GdipSetSmoothingMode(g: Handle, mode: i32) -> i32;
-    fn GdipSetTextRenderingHint(g: Handle, hint: i32) -> i32;
     fn GdipCreateSolidFill(color: u32, b: *mut Handle) -> i32;
     fn GdipDeleteBrush(b: Handle) -> i32;
     fn GdipCreatePath(mode: i32, p: *mut Handle) -> i32;
@@ -199,19 +208,8 @@ unsafe extern "system" {
     fn GdipFillPolygon(g: Handle, b: Handle, p: *const [f32; 2], n: i32, mode: i32) -> i32;
     fn GdipCreateLineBrush(a: *const [f32; 2], b: *const [f32; 2], from: u32, to: u32, wrap: i32, out: *mut Handle) -> i32;
     fn GdipDrawPath(g: Handle, pen: Handle, p: Handle) -> i32;
-    fn GdipCreateFontFamilyFromName(name: *const u16, c: Handle, f: *mut Handle) -> i32;
-    fn GdipCreateFont(family: Handle, size: f32, style: i32, unit: i32, f: *mut Handle) -> i32;
-    fn GdipDeleteFont(f: Handle) -> i32;
-    fn GdipDeleteFontFamily(f: Handle) -> i32;
-    fn GdipStringFormatGetGenericTypographic(f: *mut Handle) -> i32;
-    fn GdipCloneStringFormat(f: Handle, out: *mut Handle) -> i32;
-    fn GdipDeleteStringFormat(f: Handle) -> i32;
-    fn GdipSetStringFormatAlign(f: Handle, a: i32) -> i32;
-    fn GdipSetStringFormatLineAlign(f: Handle, a: i32) -> i32;
-    fn GdipSetStringFormatTrimming(f: Handle, t: i32) -> i32;
-    fn GdipSetStringFormatFlags(f: Handle, flags: i32) -> i32;
-    fn GdipDrawString(g: Handle, s: *const u16, n: i32, font: Handle, r: *const RectF, f: Handle, b: Handle) -> i32;
-    fn GdipMeasureString(g: Handle, s: *const u16, n: i32, font: Handle, r: *const RectF, f: Handle, out: *mut RectF, chars: *mut i32, lines: *mut i32) -> i32;
+    fn GdipSetPixelOffsetMode(g: Handle, mode: i32) -> i32;
+    fn GdipFlush(g: Handle, how: i32) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -287,9 +285,116 @@ pub enum Align {
     Right,
 }
 
+/// Calls method `$n` of a COM object: its arguments (types and values), and
+/// what it returns.
+macro_rules! com {
+    ($o:expr, $n:expr, ($($t:ty: $v:expr),*) $(-> $r:ty)?) => {{
+        let o: Handle = $o;
+        let f: unsafe extern "system" fn(Handle $(, $t)*) $(-> $r)? = std::mem::transmute(*(*o.cast::<*const *const c_void>()).add($n));
+        f(o $(, $v)*)
+    }};
+}
+
+/// DirectWrite and Direct2D, for text.
+struct Text {
+    write: Handle,
+    target: Handle,
+    /// The fonts there are: for small text, for titles, for icons.
+    fonts: [Vec<u16>; 3],
+    /// By font, size (in 1/64 pixels), weight and alignment.
+    formats: std::collections::HashMap<(usize, u32, u32, u32), Handle>,
+}
+
+thread_local!(static WRITER: std::cell::RefCell<Option<Text>> = const { std::cell::RefCell::new(None) });
+
+impl Text {
+    unsafe fn new() -> Option<Text> {
+        unsafe {
+            let (mut write, mut draw, mut target, mut all) = (null_mut(), null_mut(), null_mut(), null_mut());
+            // IDWriteFactory, ID2D1Factory
+            DWriteCreateFactory(0, &[0xb859_ee5a, 0x4b5b_d838, 0xdc1a_e8a2, 0x48db_937d], &mut write);
+            D2D1CreateFactory(0, &[0x0615_2247, 0x465a_6f50, 0x8b11_4592, 0x0760_3bfd], null_mut(), &mut draw);
+            if write.is_null() || draw.is_null() {
+                return None;
+            }
+            // CreateDCRenderTarget: BGRA, its alpha ignored (so that text
+            // can be ClearType), 96 dpi: sizes are pixels.
+            let how: [u32; 7] = [0, 87, 3, 96f32.to_bits(), 96f32.to_bits(), 0, 0];
+            com!(draw, 16, (*const u32: how.as_ptr(), *mut Handle: &mut target) -> i32);
+            com!(write, 3, (*mut Handle: &mut all, i32: 0) -> i32); // GetSystemFontCollection
+            if target.is_null() || all.is_null() {
+                return None;
+            }
+            let first = |names: &[&str]| {
+                let there = |n: &&&str| {
+                    let (mut at, mut yes) = (0u32, 0i32);
+                    com!(all, 5, (*const u16: wide(n).as_ptr(), *mut u32: &mut at, *mut i32: &mut yes) -> i32); // FindFamilyName
+                    yes != 0
+                };
+                wide(names.iter().find(there).unwrap_or(&names[names.len() - 1]))
+            };
+            // (Windows 11's, or else Windows 10's.)
+            let fonts = [first(&["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"]), first(&["Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI"]), first(&["Segoe Fluent Icons", "Segoe MDL2 Assets"])];
+            Some(Text { write, target, fonts, formats: Default::default() })
+        }
+    }
+
+    unsafe fn format(&mut self, font: usize, size: f32, weight: u32, align: Align) -> Handle {
+        let Text { write, fonts, formats, .. } = self;
+        *formats.entry((font, (size * 64.0) as u32, weight, align as u32)).or_insert_with(|| unsafe {
+            let mut f = null_mut();
+            com!(*write, 15, (*const u16: fonts[font].as_ptr(), Handle: null_mut(), u32: weight, u32: 0, u32: 5, f32: size, *const u16: wide("en-us").as_ptr(), *mut Handle: &mut f) -> i32);
+            if !f.is_null() {
+                com!(f, 3, (u32: [0, 2, 1][align as usize]) -> i32); // SetTextAlignment
+                com!(f, 4, (u32: 2) -> i32); // SetParagraphAlignment: the middle
+                com!(f, 5, (u32: 1) -> i32); // SetWordWrapping: none
+                let mut dots = null_mut();
+                com!(*write, 20, (Handle: f, *mut Handle: &mut dots) -> i32); // CreateEllipsisTrimmingSign
+                com!(f, 9, (*const [u32; 3]: &[1, 0, 0], Handle: dots) -> i32); // SetTrimming, by character
+            }
+            f
+        })
+    }
+
+    /// Lay out one line in `r` (pixels), draw it if there is somewhere to,
+    /// and return its width.
+    unsafe fn line(&mut self, s: &str, r: RectF, font: usize, size: f32, weight: u32, align: Align, to: Option<(Handle, u32)>) -> f32 {
+        unsafe {
+            let format = self.format(font, size, weight, align);
+            let (text, mut layout) = (wide(s), null_mut());
+            if format.is_null() {
+                return 0.0;
+            }
+            com!(self.write, 18, (*const u16: text.as_ptr(), u32: text.len() as u32 - 1, Handle: format, f32: r.w.max(1.0), f32: r.h.max(1.0), *mut Handle: &mut layout) -> i32);
+            if layout.is_null() {
+                return 0.0;
+            }
+            let mut m = [0f32; 9];
+            com!(layout, 60, (*mut f32: m.as_mut_ptr()) -> i32); // GetMetrics
+            if let Some((dc, color)) = to {
+                // Only where the text is: binding copies that part.
+                let part = Rect { l: r.x.floor().max(0.0) as i32, t: r.y.floor().max(0.0) as i32, r: (r.x + r.w).ceil() as i32 + 1, b: (r.y + r.h).ceil() as i32 + 1 };
+                let c = |k: u32| (color >> k & 255) as f32 / 255.0;
+                let mut brush = null_mut();
+                let t = self.target;
+                if part.r > part.l && part.b > part.t && com!(t, 57, (Handle: dc, *const Rect: &part) -> i32) >= 0 {
+                    com!(t, 8, (*const [f32; 4]: &[c(16), c(8), c(0), c(24)], Handle: null_mut(), *mut Handle: &mut brush) -> i32);
+                    com!(t, 48, ()); // BeginDraw
+                    com!(t, 28, ([f32; 2]: [r.x - part.l as f32, r.y - part.t as f32], Handle: layout, Handle: brush, u32: 2)); // DrawTextLayout, clipped
+                    com!(t, 49, (Handle: null_mut(), Handle: null_mut()) -> i32); // EndDraw
+                    com!(brush, 2, () -> u32);
+                }
+            }
+            com!(layout, 2, () -> u32);
+            m[3]
+        }
+    }
+}
+
 /// Draws in units of 1/96 inch.
 pub struct Canvas {
     g: Handle,
+    dc: Handle,
     k: f32,
     pub w: f32,
     pub h: f32,
@@ -307,9 +412,9 @@ pub fn paint(h: Handle, draw: impl FnOnce(&Canvas)) {
         let mut g = null_mut();
         GdipCreateFromHDC(mem, &mut g);
         GdipSetSmoothingMode(g, 4); // antialiased
-        GdipSetTextRenderingHint(g, 5); // ClearType
+        GdipSetPixelOffsetMode(g, 4); // whole units are pixels' edges
         let k = scale(h);
-        draw(&Canvas { g, k, w: r.r as f32 / k, h: r.b as f32 / k });
+        draw(&Canvas { g, dc: mem, k, w: r.r as f32 / k, h: r.b as f32 / k });
         GdipDeleteGraphics(g);
         BitBlt(dc, 0, 0, r.r, r.b, mem, 0, 0, 0xcc_0020);
         SelectObject(mem, old);
@@ -396,31 +501,30 @@ impl Canvas {
         }
     }
 
-    /// Text in the middle of `r`'s height, on one line (cut with "…") or
-    /// from its top on several. Returns its width.
-    pub fn text(&self, s: &str, r: RectF, size: f32, bold: bool, color: u32, align: Align, lines: bool) -> f32 {
-        let (s, r) = (wide(s), self.px(r));
-        let n = s.len() as i32 - 1;
-        let mut out = RectF::default();
-        unsafe {
-            let (mut family, mut font, mut generic, mut f, mut b) = (null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
-            GdipCreateFontFamilyFromName(wide(if bold { "Segoe UI Semibold" } else { "Segoe UI" }).as_ptr(), null_mut(), &mut family);
-            GdipCreateFont(family, size * self.k, 0, 2, &mut font);
-            GdipStringFormatGetGenericTypographic(&mut generic);
-            GdipCloneStringFormat(generic, &mut f);
-            GdipSetStringFormatFlags(f, if lines { 0 } else { 0x1000 | 0x800 }); // no wrapping; count spaces at the end
-            GdipSetStringFormatAlign(f, align as i32);
-            GdipSetStringFormatLineAlign(f, if lines { 0 } else { 1 });
-            GdipSetStringFormatTrimming(f, 3);
-            GdipCreateSolidFill(color, &mut b);
-            GdipDrawString(self.g, s.as_ptr(), n, font, &r, f, b);
-            GdipMeasureString(self.g, s.as_ptr(), n, font, &r, f, &mut out, null_mut(), null_mut());
-            GdipDeleteBrush(b);
-            GdipDeleteStringFormat(f);
-            GdipDeleteFont(font);
-            GdipDeleteFontFamily(family);
-        }
-        out.w / self.k
+    fn line(&self, s: &str, r: RectF, font: usize, size: f32, weight: u32, align: Align, color: Option<u32>) -> f32 {
+        WRITER.with_borrow_mut(|t| unsafe {
+            if t.is_none() {
+                *t = Text::new();
+            }
+            GdipFlush(self.g, 1); // what is under it first
+            t.as_mut().map_or(0.0, |t| t.line(s, self.px(r), font, size * self.k, weight, align, color.map(|c| (self.dc, c)))) / self.k
+        })
+    }
+
+    /// One line of text, in the middle of `r`'s height, cut with "…" if it
+    /// doesn't fit. Returns its width.
+    pub fn text(&self, s: &str, r: RectF, size: f32, bold: bool, color: u32, align: Align) -> f32 {
+        self.line(s, r, (size >= 18.0) as usize, size, if bold { 600 } else { 400 }, align, Some(color)).min(r.w)
+    }
+
+    /// How wide a text is.
+    pub fn width(&self, s: &str, size: f32, bold: bool) -> f32 {
+        self.line(s, RectF { x: 0.0, y: 0.0, w: 4000.0, h: 40.0 }, (size >= 18.0) as usize, size, if bold { 600 } else { 400 }, Align::Left, None)
+    }
+
+    /// One of Windows' own icons, in the middle of `r`.
+    pub fn icon(&self, icon: char, r: RectF, size: f32, color: u32) {
+        self.line(icon.encode_utf8(&mut [0; 4]), r, 2, size, 400, Align::Center, Some(color));
     }
 }
 

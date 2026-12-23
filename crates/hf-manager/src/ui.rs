@@ -23,7 +23,7 @@ const TEAL: u32 = 0xff2f_c9d0;
 const VIOLET: u32 = 0xff5b_4bf0;
 const TEXT: u32 = 0xffee_f3fb;
 const SOFT: u32 = 0xffb6_c3d8;
-const DIM: u32 = 0xff7c_8ba6;
+const DIM: u32 = 0xff8a_99b4;
 const GREEN: u32 = 0xff3a_d29f;
 const RED: u32 = 0xffe2_5563;
 const AMBER: u32 = 0xffe8_b04a;
@@ -383,6 +383,11 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     (0..4).map(|k| ((a >> (8 * k) & 255) as f32 * (1.0 - t) + (b >> (8 * k) & 255) as f32 * t) as u32).enumerate().map(|(k, v)| v << (8 * k)).sum()
 }
 
+/// A folder, the way Windows writes it.
+fn shown(p: &std::path::Path) -> String {
+    p.display().to_string().replace('/', "\\")
+}
+
 fn gpu_name(g: &Gpu) -> String {
     match g {
         Gpu::Auto => "Automatic".into(),
@@ -523,7 +528,7 @@ impl App {
             c.fill(r, r.h / 2.0, if hot { mix(PANEL, color, 0.3) } else { PANEL });
             c.outline(r, r.h / 2.0, color, 1.2);
         }
-        c.text(label, r, 13.0, true, TEXT, Align::Center, false);
+        c.text(label, r, 13.0, true, TEXT, Align::Center);
         self.spots.push((r, act));
     }
 
@@ -561,7 +566,7 @@ impl App {
             let r = rect(MENU + 28.0, c.h - FOOT - 56.0, c.w - MENU - 56.0, 42.0);
             c.fill(r, 3.0, 0xff3d_1f2c);
             c.fill(rect(r.x, r.y, 3.0, r.h), 0.0, RED);
-            c.text(&self.problem, rect(r.x + 18.0, r.y, r.w - 36.0, r.h), 13.0, false, TEXT, Align::Left, false);
+            c.text(&self.problem, rect(r.x + 18.0, r.y, r.w - 36.0, r.h), 13.0, false, TEXT, Align::Left);
         }
     }
 
@@ -576,16 +581,14 @@ impl App {
                 Some((_, false)) => ("Starting", AMBER),
                 Some((_, true)) => ("On", GREEN),
             };
-            // (Drawn out of sight, to learn the widths.)
-            let wide = |t: &str, bold| c.text(t, rect(-4000.0, 0.0, 170.0, 20.0), 13.0, bold, TEXT, Align::Left, false);
-            let (n, m) = (wide(name, true), wide(state.0, false));
+            let (n, m) = (c.width(name, 13.0, true).min(170.0), c.width(state.0, 13.0, false));
             let r = rect(x, 0.0, n + m + 58.0, TABS);
             let on = Some(&s.dir) == self.chosen.as_ref() && self.page != Page::New;
             if r.x < end {
                 let hot = r.has(self.mouse.0, self.mouse.1);
-                c.text(name, rect(r.x + 14.0, 0.0, n + 4.0, TABS), 13.0, true, if on || hot { TEXT } else { SOFT }, Align::Left, false);
+                c.text(name, rect(r.x + 14.0, 0.0, n + 4.0, TABS), 13.0, true, if on || hot { TEXT } else { SOFT }, Align::Left);
                 c.arc(r.x + n + 30.0, TABS / 2.0 + 0.5, 4.0, 2.2, 0.0, 360.0, state.1);
-                c.text(state.0, rect(r.x + n + 41.0, 0.0, m + 4.0, TABS), 13.0, false, if on { SOFT } else { DIM }, Align::Left, false);
+                c.text(state.0, rect(r.x + n + 41.0, 0.0, m + 4.0, TABS), 13.0, false, if on { SOFT } else { DIM }, Align::Left);
                 if on {
                     c.blend(rect(r.x + 8.0, TABS - 3.0, r.w - 16.0, 3.0), 0.0, BLUE, TEAL);
                 }
@@ -603,27 +606,28 @@ impl App {
     fn draw_menu(&mut self, c: &Canvas) {
         c.fill(rect(0.0, TABS, MENU, c.h - TABS), 0.0, SIDE);
         let mut y = TABS + 26.0;
-        let instance = [("Dashboard", Page::Dashboard), ("Processor and memory", Page::Processor), ("Graphics and screen", Page::Graphics), ("Name and mode", Page::General), ("Storage", Page::Storage)];
-        let program = [("This PC", Page::Pc), ("Settings", Page::Settings)];
+        let instance = [('\u{e9d9}', "Dashboard", Page::Dashboard), ('\u{e950}', "Processor and memory", Page::Processor), ('\u{e7f4}', "Graphics and screen", Page::Graphics), ('\u{e70f}', "Name and mode", Page::General), ('\u{eda2}', "Storage", Page::Storage)];
+        let program = [('\u{e977}', "This PC", Page::Pc), ('\u{e713}', "Settings", Page::Settings)];
         for (title, items) in [("INSTANCE", &instance[..]), ("PROGRAM", &program[..])] {
             if title == "INSTANCE" && self.list.is_empty() {
                 continue;
             }
-            c.text(title, rect(22.0, y, 180.0, 20.0), 11.0, true, DIM, Align::Left, false);
+            c.text(title, rect(22.0, y, 180.0, 20.0), 11.0, true, DIM, Align::Left);
             y += 26.0;
-            for &(label, page) in items {
-                let r = rect(0.0, y, MENU, 32.0);
+            for &(icon, label, page) in items {
+                let r = rect(10.0, y, MENU - 20.0, 34.0);
                 let on = self.page == page;
                 if on {
-                    c.blend(r, 0.0, BLUE, mix(BLUE, SIDE, 0.45));
+                    c.blend(r, 6.0, BLUE, mix(BLUE, SIDE, 0.45));
                 } else if self.hot(r) {
-                    c.fill(r, 0.0, mix(SIDE, BLUE, 0.25));
+                    c.fill(r, 6.0, mix(SIDE, BLUE, 0.22));
                 }
-                c.text(label, rect(28.0, y, MENU - 40.0, r.h), 13.5, on, if on { TEXT } else { SOFT }, Align::Left, false);
+                c.icon(icon, rect(18.0, y, 24.0, r.h), 15.0, if on { TEXT } else { DIM });
+                c.text(label, rect(52.0, y, MENU - 66.0, r.h), 13.5, on, if on { TEXT } else { SOFT }, Align::Left);
                 self.spots.push((r, Act::Go(page)));
-                y += 32.0;
+                y += 36.0;
             }
-            y += 24.0;
+            y += 20.0;
         }
     }
 
@@ -632,8 +636,8 @@ impl App {
         c.fill(rect(0.0, y, c.w, FOOT), 0.0, WELL);
         let on = self.list.iter().filter(|s| s.running.is_some()).count();
         let n = self.list.len();
-        c.text(&format!("{n} instance{}, {on} running", if n == 1 { "" } else { "s" }), rect(22.0, y, 300.0, FOOT), 12.0, false, SOFT, Align::Left, false);
-        c.text(concat!("HyperFluid ", env!("CARGO_PKG_VERSION")), rect(c.w - 222.0, y, 200.0, FOOT), 12.0, false, DIM, Align::Right, false);
+        c.text(&format!("{n} instance{}, {on} running", if n == 1 { "" } else { "s" }), rect(22.0, y, 300.0, FOOT), 12.0, false, SOFT, Align::Left);
+        c.text(concat!("HyperFluid ", env!("CARGO_PKG_VERSION")), rect(c.w - 222.0, y, 200.0, FOOT), 12.0, false, DIM, Align::Right);
     }
 
     /// The instance's name and its buttons. Returns what is left below.
@@ -642,10 +646,10 @@ impl App {
         let icon = rect(a.x + 15.0 - w / 2.0, a.y + 18.0 - h / 2.0, w, h);
         c.outline(icon, 3.0, TEAL, 1.8);
         c.fill(rect(icon.x + w / 2.0 - 3.0, icon.y + h - 4.5, 6.0, 1.5), 0.0, TEAL);
-        let n = c.text(&i.name, rect(a.x + 42.0, a.y, a.w - 380.0, 36.0), 21.0, true, TEXT, Align::Left, false);
+        let n = c.text(&i.name, rect(a.x + 42.0, a.y, a.w - 380.0, 36.0), 21.0, true, TEXT, Align::Left);
         let system = self.settings.android.as_deref().and_then(config::android_version).unwrap_or("No Android chosen".into());
         c.fill(rect(a.x + 42.0 + n + 12.0, a.y + 12.0, 1.0, 14.0), 0.0, LINE);
-        c.text(&system, rect(a.x + 42.0 + n + 24.0, a.y + 1.0, 160.0, 36.0), 13.0, false, DIM, Align::Left, false);
+        c.text(&system, rect(a.x + 42.0 + n + 24.0, a.y + 1.0, 160.0, 36.0), 13.0, false, DIM, Align::Left);
         let right = a.x + a.w;
         match run {
             None if self.settings.android.is_none() => self.button(c, rect(right - 170.0, a.y + 2.0, 170.0, 32.0), "Choose Android's files", BLUE, true, Act::PickAndroid),
@@ -662,86 +666,96 @@ impl App {
 
     fn draw_dashboard(&mut self, c: &Canvas, a: RectF, dir: &Path, i: &Instance, run: Option<(u32, bool)>) {
         let u = self.using.get(dir);
-        let p = rect(a.x, a.y, a.w, 236.0);
-        c.fill(p, 3.0, PANEL);
+        // (The panel takes the height that the rest leaves.)
+        let p = rect(a.x, a.y, a.w, (a.h - 204.0).clamp(236.0, 330.0));
+        c.fill(p, 8.0, PANEL);
         // Memory, as a ring.
-        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 160.0, 22.0), 13.5, true, TEXT, Align::Left, false);
-        let (x, y, r) = (p.x + 126.0, p.y + 134.0, 72.0);
-        c.arc(x, y, r, 11.0, 0.0, 360.0, 0xff24_3450);
+        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 160.0, 22.0), 14.0, true, TEXT, Align::Left);
+        let r = ((p.h - 78.0) / 2.0).min(96.0);
+        let (x, y) = (p.x + 134.0, p.y + 46.0 + (p.h - 62.0) / 2.0);
+        c.arc(x, y, r, 12.0, 0.0, 360.0, 0xff24_3450);
         let used = u.map_or(0, |u| u.memory);
         let part = (used as f32 / ((i.ram_gb as u64) << 30) as f32).min(1.0);
-        let steps = (part * 90.0).ceil() as u32;
+        let steps = (part * 120.0).ceil() as u32;
         for k in 0..steps {
             // (Each a little longer, so that no gaps show.)
-            c.arc(x, y, r, 11.0, k as f32 * 4.0, 4.6f32.min(part * 360.0 - k as f32 * 4.0 + 0.6), mix(VIOLET, TEAL, k as f32 / steps as f32));
+            c.arc(x, y, r, 12.0, k as f32 * 3.0, 3.6f32.min(part * 360.0 - k as f32 * 3.0 + 0.6), mix(VIOLET, TEAL, k as f32 / steps as f32));
         }
         let (top, big, low) = match run {
-            None => ("Off", "—".to_string(), format!("{} GB when on", i.ram_gb)),
+            None => ("Turned off", format!("{} GB", i.ram_gb), "when it starts".to_string()),
             Some((_, open)) => (if open { "In use" } else { "Starting" }, bytes(used), format!("of {} GB", i.ram_gb)),
         };
-        c.text(top, rect(x - 60.0, y - 38.0, 120.0, 18.0), 12.0, false, SOFT, Align::Center, false);
-        c.text(&big, rect(x - 64.0, y - 19.0, 128.0, 34.0), 23.0, true, TEXT, Align::Center, false);
-        c.text(&low, rect(x - 60.0, y + 17.0, 120.0, 18.0), 12.0, false, DIM, Align::Center, false);
+        c.text(top, rect(x - 70.0, y - 40.0, 140.0, 20.0), 12.5, false, SOFT, Align::Center);
+        c.text(&big, rect(x - 70.0, y - 20.0, 140.0, 38.0), 26.0, true, if run.is_some() { TEXT } else { SOFT }, Align::Center);
+        c.text(&low, rect(x - 70.0, y + 19.0, 140.0, 20.0), 12.5, false, DIM, Align::Center);
         // The processor, over time.
-        let g = rect(p.x + 270.0, p.y + 52.0, p.w - 270.0 - 24.0, 140.0);
-        c.text("Processor", rect(g.x, p.y + 14.0, 160.0, 22.0), 13.5, true, TEXT, Align::Left, false);
+        let g = rect(p.x + 284.0, p.y + 54.0, p.w - 284.0 - 24.0, p.h - 96.0);
+        c.text("Processor", rect(g.x, p.y + 14.0, 160.0, 22.0), 14.0, true, TEXT, Align::Left);
         let cpu = u.map(|u| &u.cpu).filter(|v| !v.is_empty());
-        let now = cpu.map_or("—".into(), |v| format!("{:.0}% of this PC", v[v.len() - 1] * 100.0));
-        c.text(&now, rect(g.x + g.w - 200.0, p.y + 14.0, 200.0, 22.0), 13.5, true, TEAL, Align::Right, false);
-        // The scale fits what is shown: 25, 50 or 100%.
-        let most = cpu.map_or(0.0, |v| v.iter().cloned().fold(0.0, f32::max));
-        let scale = [0.25, 0.5, 1.0].into_iter().find(|s| most <= *s).unwrap_or(1.0);
-        for k in 0..=2 {
-            let y = g.y + g.h * k as f32 / 2.0;
-            c.fill(rect(g.x + 38.0, y, g.w - 38.0, 1.0), 0.0, LINE);
-            c.text(&format!("{:.0}%", scale * 50.0 * (2 - k) as f32), rect(g.x, y - 9.0, 32.0, 18.0), 11.0, false, DIM, Align::Left, false);
-        }
         if let Some(v) = cpu {
-            let w = g.w - 38.0;
+            c.text(&format!("{:.0}% of this PC", v[v.len() - 1] * 100.0), rect(g.x + g.w - 200.0, p.y + 14.0, 200.0, 22.0), 13.5, true, TEAL, Align::Right);
+            // The scale fits what is shown: 25, 50 or 100%.
+            let most = v.iter().cloned().fold(0.0, f32::max);
+            let scale = [0.24, 0.5, 1.0].into_iter().find(|s| most <= *s).unwrap_or(1.0);
+            for k in 0..=2 {
+                let y = (g.y + g.h * k as f32 / 2.0).round();
+                c.fill(rect(g.x + 40.0, y, g.w - 40.0, 1.0), 0.0, LINE);
+                c.text(&format!("{:.0}%", scale * 50.0 * (2 - k) as f32), rect(g.x, y - 9.0, 34.0, 18.0), 11.5, false, DIM, Align::Left);
+            }
+            let w = g.w - 40.0;
             let points: Vec<_> = v.iter().enumerate().map(|(k, s)| (g.x + g.w - (v.len() - 1 - k) as f32 * w / (HISTORY - 1) as f32, g.y + g.h * (1.0 - s / scale))).collect();
             if points.len() > 1 {
                 c.graph(&points, g.y + g.h, TEAL, 0x302f_c9d0);
             }
             let &(px, py) = points.last().unwrap();
             c.fill(rect(px - 3.5, py - 3.5, 7.0, 7.0), 3.5, TEXT);
+            c.text("2 minutes ago", rect(g.x + 40.0, g.y + g.h + 8.0, 120.0, 18.0), 11.5, false, DIM, Align::Left);
+            c.text("Now", rect(g.x + g.w - 80.0, g.y + g.h + 8.0, 80.0, 18.0), 11.5, false, DIM, Align::Right);
         } else {
-            c.fill(rect(g.x + g.w / 2.0 - 100.0, g.y + g.h / 2.0 - 12.0, 238.0, 24.0), 0.0, PANEL);
-            c.text(if run.is_some() { "Measuring…" } else { "The graph appears when it is on." }, rect(g.x + 38.0, g.y, g.w - 38.0, g.h), 13.0, false, DIM, Align::Center, false);
+            // Nothing to show yet: say what will be.
+            let y = p.y + p.h / 2.0;
+            c.icon(if run.is_some() { '\u{e916}' } else { '\u{e7e8}' }, rect(g.x, y - 42.0, g.w, 40.0), 28.0, 0xff4a_5f85);
+            c.text(if run.is_some() { "Measuring…" } else { "Start it to see what it uses, second by second" }, rect(g.x, y + 6.0, g.w, 22.0), 13.5, false, SOFT, Align::Center);
         }
-        c.text("2 minutes ago", rect(g.x + 38.0, g.y + g.h + 6.0, 120.0, 18.0), 11.0, false, DIM, Align::Left, false);
-        c.text("Now", rect(g.x + g.w - 80.0, g.y + g.h + 6.0, 80.0, 18.0), 11.0, false, DIM, Align::Right, false);
 
         // Its share of the PC.
-        let y = p.y + p.h + 22.0;
-        c.text("Its share of this PC", rect(a.x, y, 300.0, 22.0), 13.5, true, TEXT, Align::Left, false);
-        let w = (a.w - 24.0) / 2.0;
+        let y = p.y + p.h + 20.0;
+        let w = (a.w - 32.0) / 2.0;
         let shares = [
-            ("Processor", format!("{} of {} cores", i.cores, self.threads), i.cores as f32 / self.threads as f32, BLUE),
-            ("Memory", format!("{} of {} GB", i.ram_gb, self.ram), i.ram_gb as f32 / self.ram as f32, TEAL),
+            ("Processor cores", format!("{} of {}", i.cores, self.threads), i.cores as f32 / self.threads as f32, BLUE),
+            ("Memory it may use", format!("{} of {} GB", i.ram_gb, self.ram), i.ram_gb as f32 / self.ram as f32, TEAL),
         ];
         for (k, (label, value, part, color)) in shares.into_iter().enumerate() {
-            let x = a.x + k as f32 * (w + 24.0);
-            c.text(label, rect(x, y + 28.0, w, 18.0), 12.0, false, DIM, Align::Left, false);
-            let r = rect(x, y + 48.0, w, 24.0);
-            c.fill(r, 2.0, 0xff24_3450);
-            c.blend(rect(r.x, r.y, r.w * part.min(1.0), r.h), 2.0, mix(color, BACK, 0.25), color);
-            c.text(&value, rect(r.x + 10.0, r.y, r.w - 20.0, r.h), 12.0, true, TEXT, Align::Left, false);
+            let x = a.x + k as f32 * (w + 32.0);
+            c.text(label, rect(x, y, w, 20.0), 13.0, false, SOFT, Align::Left);
+            c.text(&value, rect(x, y, w, 20.0), 13.0, true, TEXT, Align::Right);
+            let r = rect(x, y + 28.0, w, 8.0);
+            c.fill(r, 4.0, 0xff24_3450);
+            c.blend(rect(r.x, r.y, (r.w * part.min(1.0)).max(8.0), r.h), 4.0, mix(color, VIOLET, 0.35), color);
         }
 
         // What else it is set to.
-        let y = y + 92.0;
+        let y = y + 58.0;
         let size = match self.sizes.lock().unwrap().get(dir) {
             Some(Some(n)) => bytes(*n),
             _ => "Counting…".into(),
         };
         let last = fs::metadata(dir.join("running")).and_then(|m| m.modified()).map_or("Never".into(), ago);
-        let tiles = [("Graphics card", gpu_name(&i.gpu), Page::Graphics), ("Screen", screen_size(i), Page::Graphics), ("Storage", size, Page::Storage), ("Last start", last, Page::Storage)];
+        let tiles = [
+            ('\u{e7f4}', "Graphics card", gpu_name(&i.gpu), Page::Graphics),
+            ('\u{e740}', "Screen", screen_size(i), Page::Graphics),
+            ('\u{eda2}', "Storage", size, Page::Storage),
+            ('\u{e823}', "Last start", last, Page::Storage),
+        ];
         let w = (a.w - 36.0) / 4.0;
-        for (k, (label, value, page)) in tiles.into_iter().enumerate() {
-            let r = rect(a.x + k as f32 * (w + 12.0), y, w, 66.0);
-            c.fill(r, 3.0, if self.hot(r) { mix(PANEL, BLUE, 0.25) } else { PANEL });
-            c.text(&format!("{label}  ›"), rect(r.x + 14.0, r.y + 10.0, w - 24.0, 18.0), 12.0, false, SOFT, Align::Left, false);
-            c.text(&value, rect(r.x + 14.0, r.y + 32.0, w - 24.0, 22.0), 14.5, true, TEXT, Align::Left, false);
+        for (k, (icon, label, value, page)) in tiles.into_iter().enumerate() {
+            let r = rect(a.x + k as f32 * (w + 12.0), y, w, 74.0);
+            let hot = self.hot(r);
+            c.fill(r, 8.0, if hot { mix(PANEL, BLUE, 0.25) } else { PANEL });
+            c.icon(icon, rect(r.x + 14.0, r.y + 13.0, 18.0, 18.0), 14.0, TEAL);
+            c.text(label, rect(r.x + 40.0, r.y + 12.0, w - 70.0, 20.0), 12.5, false, SOFT, Align::Left);
+            c.icon('\u{e76c}', rect(r.x + w - 28.0, r.y + 13.0, 16.0, 18.0), 9.0, if hot { TEXT } else { DIM });
+            c.text(&value, rect(r.x + 14.0, r.y + 40.0, w - 26.0, 22.0), 14.5, true, TEXT, Align::Left);
             self.spots.push((r, Act::Go(page)));
         }
     }
@@ -750,7 +764,7 @@ impl App {
     fn later(&self, c: &Canvas, x: f32, y: f32, on: bool) {
         if on {
             c.fill(rect(x, y + 7.0, 6.0, 6.0), 3.0, AMBER);
-            c.text("It is running: changes take effect the next time it starts.", rect(x + 14.0, y, 500.0, 20.0), 12.5, false, AMBER, Align::Left, false);
+            c.text("It is running: changes take effect the next time it starts.", rect(x + 14.0, y, 500.0, 20.0), 12.5, false, AMBER, Align::Left);
         }
     }
 
@@ -772,7 +786,7 @@ impl App {
                 let s = if hot { 7.0 } else { 5.0 };
                 c.fill(rect(at - s, y - s, s * 2.0, s * 2.0), s, if to.is_none() { 0xff24_3450 } else if k < on { TEAL } else { 0xff4a_5f85 });
             }
-            c.text(&label, rect(at - 45.0, y + 16.0, 90.0, 20.0), 13.0, k == on, if k == on { TEXT } else if to.is_none() { 0xff47_546c } else { SOFT }, Align::Center, false);
+            c.text(&label, rect(at - 45.0, y + 16.0, 90.0, 20.0), 13.0, k == on, if k == on { TEXT } else if to.is_none() { 0xff47_546c } else { SOFT }, Align::Center);
             if let Some(i) = to {
                 self.spots.push((spot, Act::Set(i)));
             }
@@ -786,46 +800,46 @@ impl App {
             n
         };
         let p = rect(a.x, a.y, a.w, 146.0);
-        c.fill(p, 3.0, PANEL);
-        c.text("CPU cores", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left, false);
-        c.text(&format!("This PC has {}", self.threads), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right, false);
+        c.fill(p, 8.0, PANEL);
+        c.text("CPU cores", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left);
+        c.text(&format!("This PC has {}", self.threads), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right);
         let stops = CORES.iter().map(|&n| (n.to_string(), (n <= self.threads).then(|| with(&|i| i.cores = n)))).collect();
         self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, CORES.iter().position(|n| *n == i.cores).unwrap());
-        c.text("Android runs on 1 core in this version. A higher choice is kept for when more work.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, AMBER, Align::Left, false);
+        c.text("Android runs on 1 core in this version. A higher choice is kept for when more work.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, AMBER, Align::Left);
         let p = rect(a.x, a.y + 158.0, a.w, 146.0);
-        c.fill(p, 3.0, PANEL);
-        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left, false);
-        c.text(&format!("This PC has {} GB", self.ram), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right, false);
+        c.fill(p, 8.0, PANEL);
+        c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left);
+        c.text(&format!("This PC has {} GB", self.ram), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right);
         let stops = RAM_GB.iter().map(|&n| (format!("{n} GB"), (n < self.ram).then(|| with(&|i| i.ram_gb = n)))).collect();
         self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, RAM_GB.iter().position(|n| *n == i.ram_gb).unwrap());
-        c.text("Android 17 is best with 4 GB or more.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        c.text("Android 17 is best with 4 GB or more.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left);
         p.y + p.h + 16.0
     }
 
     /// One of several: a row with a mark, a name and what it means.
     fn option(&mut self, c: &Canvas, r: RectF, label: &str, note: &str, on: bool, to: Instance) {
         if on {
-            c.fill(r, 3.0, mix(PANEL, BLUE, 0.35));
-            c.fill(rect(r.x, r.y, 3.0, r.h), 0.0, TEAL);
+            c.fill(r, 8.0, mix(PANEL, BLUE, 0.35));
+            c.fill(rect(r.x + 6.0, r.y + 11.0, 3.0, r.h - 22.0), 1.5, TEAL);
         } else {
-            c.fill(r, 3.0, if self.hot(r) { mix(PANEL, BLUE, 0.18) } else { PANEL });
+            c.fill(r, 8.0, if self.hot(r) { mix(PANEL, BLUE, 0.18) } else { PANEL });
         }
         let y = r.y + r.h / 2.0;
         c.arc(r.x + 24.0, y, 6.5, 1.6, 0.0, 360.0, if on { TEAL } else { DIM });
         if on {
             c.fill(rect(r.x + 20.5, y - 3.5, 7.0, 7.0), 3.5, TEAL);
         }
-        let n = c.text(label, rect(r.x + 44.0, r.y, r.w - 56.0, r.h), 13.5, true, TEXT, Align::Left, false);
+        let n = c.text(label, rect(r.x + 44.0, r.y, r.w - 56.0, r.h), 13.5, true, TEXT, Align::Left);
         // (Not cut short: whole or not at all.)
-        if c.text(note, rect(-4000.0, 0.0, 900.0, 20.0), 12.0, false, DIM, Align::Left, false) < r.w - 74.0 - n {
-            c.text(note, rect(r.x + 44.0 + n + 14.0, r.y, r.w - 58.0 - n, r.h), 12.0, false, DIM, Align::Left, false);
+        if c.width(note, 12.5, false) < r.w - 74.0 - n {
+            c.text(note, rect(r.x + 44.0 + n + 14.0, r.y, r.w - 58.0 - n, r.h), 12.5, false, DIM, Align::Left);
         }
         self.spots.push((r, Act::Set(to)));
     }
 
     fn graphics(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
         let mut y = a.y;
-        c.text("Graphics card", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text("Graphics card", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         y += 30.0;
         let mut all = vec![("Automatic".to_string(), "The one Windows prefers", Gpu::Auto)];
         all.extend(self.cards.iter().map(|x| (gpu_name(&Gpu::Card(x.0.clone())), "", Gpu::Card(x.0.clone()))));
@@ -839,7 +853,7 @@ impl App {
             y += 44.0;
         }
         y += 18.0;
-        c.text("Screen", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text("Screen", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         y += 30.0;
         let w = (a.w - 8.0) / 2.0;
         for (k, (name, sharp)) in [("Fast", false), ("Sharp", true)].into_iter().enumerate() {
@@ -850,7 +864,7 @@ impl App {
     }
 
     fn mode(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
-        c.text("Mode", rect(a.x, a.y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text("Mode", rect(a.x, a.y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         let w = (a.w - 8.0) / 2.0;
         for (k, (name, note, desktop)) in [("Phone", "Upright, one app at a time", false), ("Desktop", "Wide, apps in windows", true)].into_iter().enumerate() {
             self.option(c, rect(a.x + k as f32 * (w + 8.0), a.y + 30.0, w, 40.0), name, note, i.desktop == desktop, Instance { desktop, ..i.clone() });
@@ -859,11 +873,11 @@ impl App {
     }
 
     fn name_field(&mut self, c: &Canvas, x: f32, y: f32, w: f32) {
-        c.text("Name", rect(x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text("Name", rect(x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         let r = rect(x, y + 30.0, w, 40.0);
-        c.fill(r, 3.0, WELL);
-        c.outline(r, 3.0, BLUE, 1.3);
-        let n = if self.name.is_empty() { 0.0 } else { c.text(&self.name, rect(r.x + 14.0, r.y, r.w - 28.0, r.h), 14.5, false, TEXT, Align::Left, false) };
+        c.fill(r, 6.0, WELL);
+        c.outline(r, 6.0, BLUE, 1.3);
+        let n = if self.name.is_empty() { 0.0 } else { c.text(&self.name, rect(r.x + 14.0, r.y, r.w - 28.0, r.h), 14.5, false, TEXT, Align::Left) };
         c.fill(rect(r.x + 15.0 + n, r.y + 11.0, 1.4, 18.0), 0.0, TEAL);
     }
 
@@ -878,30 +892,30 @@ impl App {
 
     fn draw_storage(&mut self, c: &Canvas, a: RectF, dir: &Path, run: Option<(u32, bool)>) {
         let p = rect(a.x, a.y, a.w, 118.0);
-        c.fill(p, 3.0, PANEL);
-        c.text("Apps, accounts and files", rect(p.x + 20.0, p.y + 14.0, 300.0, 20.0), 12.5, false, SOFT, Align::Left, false);
+        c.fill(p, 8.0, PANEL);
+        c.text("Apps, accounts and files", rect(p.x + 20.0, p.y + 14.0, 300.0, 20.0), 12.5, false, SOFT, Align::Left);
         let size = match self.sizes.lock().unwrap().get(dir) {
             Some(Some(n)) => bytes(*n),
             _ => "Counting…".into(),
         };
-        c.text(&size, rect(p.x + 20.0, p.y + 36.0, 300.0, 36.0), 25.0, true, TEXT, Align::Left, false);
-        c.text(&dir.display().to_string(), rect(p.x + 20.0, p.y + 82.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        c.text(&size, rect(p.x + 20.0, p.y + 36.0, 300.0, 36.0), 25.0, true, TEXT, Align::Left);
+        c.text(&shown(&dir), rect(p.x + 20.0, p.y + 82.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left);
         let right = p.x + p.w - 20.0;
         self.button(c, rect(right - 120.0, p.y + 20.0, 120.0, 32.0), "Open folder", BLUE, false, Act::OpenFolder(dir.to_path_buf()));
         if dir.join("log.txt").is_file() {
             self.button(c, rect(right - 250.0, p.y + 20.0, 120.0, 32.0), "Open log", BLUE, false, Act::OpenLog);
         }
         let p = rect(a.x, p.y + p.h + 12.0, a.w, 78.0);
-        c.fill(p, 3.0, PANEL);
-        c.text("Delete this instance", rect(p.x + 20.0, p.y + 16.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
-        c.text(if run.is_some() { "Stop it first." } else { "Its apps, accounts and files go to the Recycle Bin. Other instances are not touched." }, rect(p.x + 20.0, p.y + 40.0, p.w - 180.0, 20.0), 12.0, false, DIM, Align::Left, false);
+        c.fill(p, 8.0, PANEL);
+        c.text("Delete this instance", rect(p.x + 20.0, p.y + 16.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
+        c.text(if run.is_some() { "Stop it first." } else { "Its apps, accounts and files go to the Recycle Bin. Other instances are not touched." }, rect(p.x + 20.0, p.y + 40.0, p.w - 180.0, 20.0), 12.0, false, DIM, Align::Left);
         if run.is_none() {
             self.button(c, rect(p.x + p.w - 120.0, p.y + 23.0, 100.0, 32.0), "Delete", RED, false, Act::Delete);
         }
     }
 
     fn title(&self, c: &Canvas, a: RectF, title: &str) {
-        c.text(title, rect(a.x, a.y, a.w, 36.0), 21.0, true, TEXT, Align::Left, false);
+        c.text(title, rect(a.x, a.y, a.w, 36.0), 21.0, true, TEXT, Align::Left);
     }
 
     fn draw_new(&mut self, c: &Canvas, a: RectF) {
@@ -912,7 +926,7 @@ impl App {
         self.name_field(c, a.x, y, w);
         let _ = self.mode(c, rect(a.x + w + 24.0, y, w, 0.0), &i);
         let y = self.processor(c, rect(a.x, y + 86.0, a.w, 0.0), &i);
-        c.text("Graphics card", rect(a.x, y - 4.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left, false);
+        c.text("Graphics card", rect(a.x, y - 4.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         let all: Vec<_> = [Gpu::Auto].into_iter().chain(self.cards.iter().map(|x| Gpu::Card(x.0.clone()))).chain([Gpu::Software]).collect();
         let w = (a.w - 8.0 * (all.len() - 1) as f32) / all.len() as f32;
         for (k, gpu) in all.into_iter().enumerate() {
@@ -928,13 +942,13 @@ impl App {
     fn draw_pc(&mut self, c: &Canvas, a: RectF) {
         self.title(c, a, "This PC");
         let on: u32 = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.i.ram_gb).sum();
-        let mut rows = vec![("Processor".to_string(), format!("{} threads", self.threads)), ("Memory".into(), format!("{} GB", self.ram)), ("Given to running instances".into(), format!("Up to {on} GB"))];
-        rows.extend(self.cards.iter().enumerate().map(|(k, x)| (format!("Graphics card {}", k + 1), x.0.clone())));
+        let mut rows = vec![("Processor".to_string(), format!("{} threads", self.threads)), ("Memory".into(), format!("{} GB", self.ram)), ("Given to running instances".into(), if on == 0 { "Nothing is running".into() } else { format!("Up to {on} GB") })];
+        rows.extend(self.cards.iter().enumerate().map(|(k, x)| (format!("Graphics card {}", k + 1), gpu_name(&Gpu::Card(x.0.clone())))));
         for (k, (label, value)) in rows.into_iter().enumerate() {
             let r = rect(a.x, a.y + 54.0 + k as f32 * 46.0, a.w, 42.0);
-            c.fill(r, 3.0, PANEL);
-            c.text(&label, rect(r.x + 20.0, r.y, 220.0, r.h), 13.0, false, SOFT, Align::Left, false);
-            c.text(&value, rect(r.x + 250.0, r.y, r.w - 270.0, r.h), 13.5, true, TEXT, Align::Left, false);
+            c.fill(r, 8.0, PANEL);
+            c.text(&label, rect(r.x + 20.0, r.y, 220.0, r.h), 13.0, false, SOFT, Align::Left);
+            c.text(&value, rect(r.x + 250.0, r.y, r.w - 270.0, r.h), 13.5, true, TEXT, Align::Left);
         }
     }
 
@@ -951,14 +965,14 @@ impl App {
         let mut y = a.y + 54.0;
         for (title, note, dir, none, act) in rows {
             let r = rect(a.x, y, a.w, 98.0);
-            c.fill(r, 3.0, PANEL);
+            c.fill(r, 8.0, PANEL);
             let w = r.w - 170.0;
-            c.text(title, rect(r.x + 20.0, y + 13.0, w, 22.0), 14.0, true, TEXT, Align::Left, false);
-            c.text(&dir.map_or(none.into(), |d| d.display().to_string()), rect(r.x + 20.0, y + 38.0, w, 20.0), 13.0, false, SOFT, Align::Left, false);
-            c.text(&note, rect(r.x + 20.0, y + 63.0, w, 20.0), 12.0, false, DIM, Align::Left, false);
+            c.text(title, rect(r.x + 20.0, y + 13.0, w, 22.0), 14.0, true, TEXT, Align::Left);
+            c.text(&dir.map_or(none.into(), |d| shown(&d)), rect(r.x + 20.0, y + 38.0, w, 20.0), 13.0, false, SOFT, Align::Left);
+            c.text(&note, rect(r.x + 20.0, y + 63.0, w, 20.0), 12.0, false, DIM, Align::Left);
             self.button(c, rect(r.x + r.w - 120.0, y + 33.0, 100.0, 32.0), "Choose", BLUE, false, act);
             y += 110.0;
         }
-        c.text(&format!("Instances are kept in {}", self.home.0.display()), rect(a.x, y + 4.0, a.w, 20.0), 12.0, false, DIM, Align::Left, false);
+        c.text(&format!("Instances are kept in {}", shown(&self.home.0)), rect(a.x, y + 4.0, a.w, 20.0), 12.0, false, DIM, Align::Left);
     }
 }

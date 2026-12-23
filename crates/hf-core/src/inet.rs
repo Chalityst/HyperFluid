@@ -226,6 +226,15 @@ pub fn poll() {
     }
 }
 
+/// Has something happened that [`poll`] hasn't told yet?
+pub fn news() -> bool {
+    let news = sys::signaled();
+    if news {
+        sys::happened();
+    }
+    news
+}
+
 /// Is an answer on its way? (Not one that takes longer than 5 seconds.)
 /// The guest's clock must not run ahead then.
 pub fn expecting() -> bool {

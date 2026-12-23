@@ -1428,7 +1428,12 @@ impl Process {
             let n = k.map_or(&self.threads, |k| &self.procs[k].threads).len();
             for t in 0..n {
                 if let Some(wake) = self.wake_for(k, t) {
-                    let (pid, th) = k.map_or((self.pid, &self.threads[t]), |k| (self.procs[k].pid, &self.procs[k].threads[t]));
+                    // (The host's network doesn't wait for this check: what
+                    // came just now is told next time.)
+                    if crate::inet::news() {
+                        return;
+                    }
+                    let (pid, th) = k.map_or_else(|| (self.pid, &self.threads[t]), |k| (self.procs[k].pid, &self.procs[k].threads[t]));
                     let what = match &th.state {
                         TState::Futex { .. } => "futex".to_string(),
                         TState::Blocked(Block::Io(w)) => format!("io {}", w.ready.kind()),
