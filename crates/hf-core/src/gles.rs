@@ -889,6 +889,11 @@ fn call_f(_: &mut Gl, _: &str, _: &[u64], _: u8) -> u64 {
     0
 }
 
+/// ANGLE is used by one thread at a time, as in a real run: tests that
+/// open it take turns.
+#[cfg(test)]
+pub(crate) static TEST_GL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +916,51 @@ mod tests {
         assert!(h.gles.kept.is_empty());
         delete_texture(&mut h, 3);
         assert!(h.gles.kept.is_empty(), "nothing shows it");
+    }
+
+    /// Needs ANGLE (`HF_ANGLE_DIR`); without it there is nothing to test.
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_program_goes_into_the_shader_cache() {
+        let _one = crate::gles::TEST_GL.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("HF_ANGLE_DIR").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("hf-angle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::shaders::start(&dir);
+        crate::shaders::start(&dir); // (as a second init does)
+        let mut g = Gl::new().expect("ANGLE");
+        let g = &mut g;
+        let build = |g: &mut Gl| {
+            let prog = gl(g, "glCreateProgram", &[]);
+            for (kind, src) in [
+                (0x8B31u64, &b"#version 300 es\nin vec4 p; void main() { gl_Position = p; }\0"[..]),
+                (0x8B30, &b"#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0, 0.0, 0.5, 1.0); }\0"[..]),
+            ] {
+                let sh = gl(g, "glCreateShader", &[kind]);
+                let text = src.as_ptr();
+                gl(g, "glShaderSource", &[sh, 1, &text as *const _ as u64, 0]);
+                gl(g, "glCompileShader", &[sh]);
+                gl(g, "glAttachShader", &[prog, sh]);
+            }
+            gl(g, "glLinkProgram", &[prog]);
+            let mut ok = 0i32;
+            gl(g, "glGetProgramiv", &[prog, 0x8B82, &mut ok as *mut i32 as u64]);
+            assert_eq!(ok, 1);
+            gl(g, "glUseProgram", &[prog]);
+            gl(g, "glDrawArrays", &[4, 0, 3]);
+            gl(g, "glFinish", &[]);
+        };
+        let t = std::time::Instant::now();
+        build(g);
+        let first = t.elapsed();
+        let size = std::fs::metadata(dir.join(crate::shaders::NAME)).unwrap().len();
+        let t = std::time::Instant::now();
+        build(g);
+        eprintln!("first {first:?}, again {:?}, {size} bytes kept", t.elapsed());
+        crate::shaders::with(|c| *c = Default::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(size > 0, "nothing was kept");
     }
 }
