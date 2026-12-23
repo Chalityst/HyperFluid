@@ -1824,7 +1824,7 @@ impl Process {
         let find = |s: &Self, k: Option<usize>, r: std::ops::Range<usize>| {
             let (pid, threads) = k.map_or((s.pid, &s.threads), |k| (s.procs[k].pid, &s.procs[k].threads));
             let behind = s.in_background(pid);
-            let ready = |t: &Thread| t.state.runnable() && s.waits.prio(t.tid).background(behind) == low;
+            let ready = |t: &Thread| t.state.runnable() && (s.waits.prio(t.tid).background(behind) && !crate::waits::lifted(pid, t.tid)) == low;
             let mut r = r.start.min(threads.len())..r.end.min(threads.len());
             r.find(|&t| ready(&threads[t])).map(|t| (k, t))
         };
@@ -3984,7 +3984,12 @@ impl Process {
         ctx.set_pid(me, self.pid, self.cred.uid[1]);
         let r = |res: Result<(), i64>| Flow::Ret(res.map_or_else(|e| -e, |_| 0));
         match cmd {
-            BINDER_WRITE_READ => self.binder_write_read(&ctx, me, tid, fd, arg),
+            BINDER_WRITE_READ => {
+                // (Its calls carry its priority to those who answer them.)
+                let low = self.waits.prio(tid).background(self.in_background(self.pid));
+                crate::waits::set_front(!low || crate::waits::lifted(self.pid, tid));
+                self.binder_write_read(&ctx, me, tid, fd, arg)
+            }
             BINDER_VERSION => r(self.write_bytes(arg, &PROTOCOL_VERSION.to_le_bytes())),
             BINDER_SET_MAX_THREADS => r(self.read_u32(arg).map(|n| ctx.set_max_threads(me, n))),
             BINDER_ENABLE_ONEWAY_SPAM_DETECTION => r(self.read_u32(arg).map(|n| ctx.set_spam_detection(me, n != 0))),

@@ -59,6 +59,68 @@ pub fn key_of<T>(object: &T) -> Key {
     object as *const T as usize
 }
 
+/// Who has more than its own priority because an app waits for it: counts
+/// by (is a process, its id).
+type Lifts = HashMap<(bool, u64), u32>;
+
+thread_local! {
+    static LIFTS: RefCell<Lifts> = RefCell::default();
+    /// The running thread is not a background one (see [`set_front`]).
+    static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a thread (or every thread of a process) counts as a
+/// foreground one. Binder calls carry it, as they carry the caller's priority
+/// on Linux: else an app would wait for the turn of a background service.
+#[derive(Debug, PartialEq)]
+pub struct Lift((bool, u64));
+
+impl Lift {
+    pub fn thread(tid: u64) -> Lift {
+        Self::new((false, tid))
+    }
+
+    pub fn process(pid: u64) -> Lift {
+        Self::new((true, pid))
+    }
+
+    fn new(who: (bool, u64)) -> Lift {
+        LIFTS.with(|l| *l.borrow_mut().entry(who).or_insert(0) += 1);
+        Lift(who)
+    }
+}
+
+impl Drop for Lift {
+    fn drop(&mut self) {
+        let _ = LIFTS.try_with(|l| {
+            let mut l = l.borrow_mut();
+            if let Some(n) = l.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    l.remove(&self.0);
+                }
+            }
+        });
+    }
+}
+
+/// Is thread `tid` of process `pid` lifted?
+pub fn lifted(pid: u64, tid: u64) -> bool {
+    LIFTS.with(|l| {
+        let l = l.borrow();
+        !l.is_empty() && (l.contains_key(&(false, tid)) || l.contains_key(&(true, pid)))
+    })
+}
+
+/// Say whether the thread about to make Binder calls is a foreground one.
+pub fn set_front(on: bool) {
+    FRONT.with(|f| f.set(on));
+}
+
+pub fn front() -> bool {
+    FRONT.with(|f| f.get())
+}
+
 /// The changes since the last call: (key, reshaped).
 pub fn take_changed() -> Vec<(Key, bool)> {
     CHANGED.with(|c| {

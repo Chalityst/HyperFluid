@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 use crate::vfs::errno::*;
 use crate::vfs::Fd;
+use crate::waits::Lift;
 
 // ---------------------------------------------------------------- ABI
 
@@ -218,8 +219,9 @@ struct Freeze {
 enum Frame {
     /// Waiting for the reply to a call this thread made.
     Out,
-    /// Handling a call; the reply goes to `from`.
-    In(ThreadId),
+    /// Handling a call; the reply goes to `from`. (The handler has its
+    /// caller's priority until then.)
+    In(ThreadId, #[allow(dead_code)] Option<Lift>),
 }
 
 #[derive(Default)]
@@ -249,6 +251,9 @@ struct Txn {
     offsets_size: u64,
     fds: Vec<(usize, Fd)>,
     secctx: Option<u64>,
+    /// For a foreground thread's two-way call, until it is read: who should
+    /// see to it.
+    lift: Option<Lift>,
 }
 
 /// Work for a thread or process. Adding to it wakes the process's waiters
@@ -652,7 +657,7 @@ impl Ctx {
         let Some(t) = s.procs.get_mut(&proc).and_then(|p| p.threads.remove(&tid)) else { return };
         // Calls it had not read yet, then those it was handling.
         let unread: Vec<ThreadId> = t.todo.iter().filter_map(|w| if let Work::Txn(t) = w { t.from } else { None }).collect();
-        let handled = t.stack.iter().filter_map(|f| if let Frame::In(from) = f { Some(*from) } else { None });
+        let handled = t.stack.iter().filter_map(|f| if let Frame::In(from, _) = f { Some(*from) } else { None });
         for from in unread.into_iter().chain(handled) {
             s.dead_reply(from);
         }
@@ -666,7 +671,7 @@ impl Ctx {
         let Some(t) = tid.and_then(|t| p.threads.get(&t)) else { return format!("process queue {queued}") };
         let stack: Vec<String> = t.stack.iter().map(|f| match f {
             Frame::Out => "out".into(),
-            Frame::In(x) => format!("in from {}/{}", x.0, x.1),
+            Frame::In(x, _) => format!("in from {}/{}", x.0, x.1),
         }).collect();
         format!("proc {proc} stack {stack:?} todo {} looper {} process queue {queued}", t.todo.len(), t.looper)
     }
@@ -907,7 +912,8 @@ impl Ctx {
                     head.extend(sc.to_le_bytes());
                 }
                 if let Some(from) = t.from {
-                    p.thread(tid).stack.push(Frame::In(from));
+                    let lift = t.lift.as_ref().map(|_| Lift::thread(tid));
+                    p.thread(tid).stack.push(Frame::In(from, lift));
                 }
                 let t = *t;
                 Item { head, mem: Some((t.addr, t.bytes, t.fds)), txn: true }
@@ -1163,7 +1169,7 @@ impl State {
         let (to_proc, to_thread, node) = if reply {
             let th = self.procs.get_mut(&me.0).unwrap().thread(me.1);
             match th.stack.last() {
-                Some(Frame::In(from)) => {
+                Some(Frame::In(from, _)) => {
                     let from = *from;
                     th.stack.pop();
                     if !self.procs.get(&from.0).is_some_and(|p| p.threads.contains_key(&from.1)) {
@@ -1203,7 +1209,7 @@ impl State {
             } else {
                 self.procs[&me.0].threads.get(&me.1).and_then(|t| {
                     t.stack.iter().rev().find_map(|f| match f {
-                        Frame::In(from) if from.0 == owner => Some(*from),
+                        Frame::In(from, _) if from.0 == owner => Some(*from),
                         _ => None,
                     })
                 })
@@ -1221,7 +1227,7 @@ impl State {
                         if matches!(th.stack.last(), Some(Frame::Out)) {
                             th.stack.pop();
                         } else {
-                            let st: Vec<String> = th.stack.iter().map(|f| match f { Frame::Out => "Out".into(), Frame::In(x) => format!("In({},{})", x.0, x.1) }).collect();
+                            let st: Vec<String> = th.stack.iter().map(|f| match f { Frame::Out => "Out".into(), Frame::In(x, _) => format!("In({},{})", x.0, x.1) }).collect();
                             eprintln!("[binder] stray reply from {:?} to {:?}: its stack {:?}, todo {}", me, to, st, th.todo.len());
                         }
                     } else {
@@ -1265,6 +1271,7 @@ impl State {
                     }
                 } else {
                     let p = self.procs.get_mut(&to_proc).unwrap();
+                    t.lift = crate::waits::front().then(|| to_thread.map_or_else(|| Lift::process(p.pid), |to| Lift::thread(to.1)));
                     match to_thread {
                         Some(to) => p.thread(to.1).todo.push_back(Work::Txn(Box::new(t))),
                         None => p.todo.push_back(Work::Txn(Box::new(t))),
@@ -1356,6 +1363,7 @@ impl State {
             offsets_size,
             fds,
             secctx: want_sec.then_some(addr + sec_at as u64),
+            lift: None,
         })
     }
 
@@ -1496,7 +1504,7 @@ impl State {
         }
         for t in p.threads.values() {
             for f in &t.stack {
-                if let Frame::In(from) = f {
+                if let Frame::In(from, _) = f {
                     waiting.push(*from);
                 }
             }
@@ -1747,6 +1755,41 @@ mod tests {
         assert_eq!(codes, [3, 5, 4]);
         assert!(ctx.st().procs[&sm.proc].allocs.is_empty());
         assert_eq!(ctx.frozen_info(10), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_call_carries_its_callers_priority() {
+        let (_hub, sm, client) = pair();
+        let ctx = &sm.ctx;
+        let none = Flat(vec![0; 8]);
+        let lifted = |tid| crate::waits::lifted(10, tid);
+        let call = |flags| ctx.write(client.proc, 1, bc::TRANSACTION, &txn(0, 7, flags, (0, 4), (0, 0)), &none).unwrap();
+        crate::waits::set_front(true);
+        call(TF_ONE_WAY);
+        assert!(!lifted(1), "nobody waits for a one-way call");
+        ctx.read(sm.proc, 1, 1024).unwrap();
+        call(0);
+        assert!(lifted(1) && lifted(5), "any thread may take it");
+        ctx.read(sm.proc, 1, 1024).unwrap();
+        while ctx.read(sm.proc, 1, 1024).is_some() {}
+        assert!(lifted(1) && !lifted(5), "the one that did has it");
+        ctx.write(sm.proc, 1, bc::REPLY, &txn(0, 0, 0, (0, 4), (0, 0)), &none).unwrap();
+        assert!(!lifted(1), "until it has answered");
+        cmds(ctx, client.proc, 1);
+        crate::waits::set_front(false);
+        call(0);
+        assert!(!lifted(1), "a background caller's call stays that");
+        cmds(ctx, sm.proc, 1);
+        ctx.write(sm.proc, 1, bc::REPLY, &txn(0, 0, 0, (0, 4), (0, 0)), &none).unwrap();
+        cmds(ctx, client.proc, 1);
+        crate::waits::set_front(true);
+        call(0);
+        assert!(lifted(1));
+        crate::waits::set_front(false);
+        let (hub, ctx) = (_hub, sm.ctx.clone());
+        drop((hub, sm));
+        assert!(!crate::waits::lifted(10, 1), "nor does it outlive the process");
+        drop(ctx);
     }
 
     #[test]
