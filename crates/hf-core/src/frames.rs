@@ -27,6 +27,36 @@ struct Frames {
     used: usize,
     free: Vec<(*mut u8, u64)>,
     hook: Option<Hook>,
+    /// Freed while guest code ran on other processors, whose TLBs may still
+    /// lead there: (how many runs had started then, the frame).
+    limbo: std::collections::VecDeque<(u64, *mut u8, u64)>,
+    /// Runs started so far, and those going on.
+    starts: u64,
+    going: Vec<u64>,
+}
+
+/// Guest code starts running beside this thread: frames freed from now on
+/// are kept until [`run_ended`] with the same number.
+pub fn run_started() -> u64 {
+    FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        f.starts += 1;
+        let n = f.starts;
+        f.going.push(n);
+        n
+    })
+}
+
+pub fn run_ended(n: u64) {
+    FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        f.going.retain(|&x| x != n);
+        let first = f.going.iter().copied().min().unwrap_or(u64::MAX);
+        while f.limbo.front().is_some_and(|x| x.0 < first) {
+            let (_, p, gpa) = f.limbo.pop_front().unwrap();
+            f.free.push((p, gpa));
+        }
+    })
 }
 
 thread_local! {
@@ -85,7 +115,15 @@ pub fn alloc(zero: bool) -> (*mut u8, u64) {
 pub fn free(p: *mut u8, gpa: u64) {
     // During thread teardown the table may be gone: the memory then goes
     // with the process.
-    let _ = FRAMES.try_with(|f| f.borrow_mut().free.push((p, gpa)));
+    let _ = FRAMES.try_with(|f| {
+        let mut f = f.borrow_mut();
+        if f.going.is_empty() {
+            f.free.push((p, gpa));
+        } else {
+            let n = f.starts;
+            f.limbo.push_back((n, p, gpa));
+        }
+    });
 }
 
 /// Every chunk so far (host address, guest-physical address, size), and

@@ -27,6 +27,9 @@ const TSC0: usize = 1;
 const MULT: usize = 2;
 const BASE: usize = 3;
 const WALL: usize = 4;
+/// How far each processor's counter is ahead of the first one's.
+const AHEAD: usize = 8;
+const PROCESSORS: u8 = 8;
 
 struct Shared {
     obj: ShmRef,
@@ -36,6 +39,7 @@ struct Shared {
 thread_local! {
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     /// The guest's monotonic time, and the wall clock's offset from it.
+    static AHEADS: RefCell<[u64; PROCESSORS as usize]> = const { RefCell::new([0; PROCESSORS as usize]) };
     static NOW: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
@@ -56,9 +60,20 @@ pub fn object() -> ShmRef {
     })
 }
 
+/// Are there pages that don't tell the clock yet?
+pub fn unset() -> bool {
+    // SAFETY: as in `enter`.
+    SHARED.with(|s| s.borrow().as_ref().is_some_and(|s| unsafe { *s.data.add(MULT) == 0 }))
+}
+
 /// The guest's clock before it runs.
 pub fn set_now(mono: u64, wall_base: u64) {
     NOW.with(|n| n.set((mono, wall_base)));
+}
+
+/// Processor `i`'s counter is `ahead` of the first one's.
+pub fn processor(i: usize, ahead: u64) {
+    AHEADS.with(|a| a.borrow_mut()[i] = ahead);
 }
 
 /// The guest is about to run; its counter reads `tsc0` now, and one tick
@@ -74,6 +89,7 @@ pub fn enter(tsc0: u64, mult: u64) {
                 *s.data.add(MULT) = mult;
                 *s.data.add(BASE) = mono;
                 *s.data.add(WALL) = wall;
+                AHEADS.with(|a| std::ptr::copy_nonoverlapping(a.borrow().as_ptr(), s.data.add(AHEAD), PROCESSORS as usize));
                 let q = s.data.add(SEQ);
                 q.write_volatile(q.read_volatile().wrapping_add(1));
             }
@@ -100,9 +116,12 @@ fn clock_gettime(at: usize) -> Vec<u8> {
     let retry = c.len();
     data(&mut c, &[0x4c, 0x8b, 0x05], SEQ); // mov r8, [seq]
     c.extend([0x0f, 0xae, 0xe8]); // lfence
-    c.extend([0x0f, 0x31]); // rdtsc
+    c.extend([0x0f, 0x01, 0xf9]); // rdtscp (ecx: which processor)
     c.extend([0x48, 0xc1, 0xe2, 0x20]); // shl rdx, 32
     c.extend([0x48, 0x09, 0xd0]); // or rax, rdx
+    c.extend([0x83, 0xe1, PROCESSORS - 1]); // and ecx, 7
+    data(&mut c, &[0x4c, 0x8d, 0x15], AHEAD); // lea r10, [ahead]
+    c.extend([0x49, 0x2b, 0x04, 0xca]); // sub rax, [r10 + rcx * 8]
     data(&mut c, &[0x48, 0x2b, 0x05], TSC0); // sub rax, [tsc0]
     c.extend([0x73, 0x02]); // jnc +2
     c.extend([0x31, 0xc0]); // xor eax, eax

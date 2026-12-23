@@ -152,6 +152,7 @@ impl Process {
 
     /// (Its wait, if it has one, is given up: the call starts over later.)
     fn stop_thread(&mut self, k: usize, t: usize) {
+        self.land(self.procs[k].pid);
         let th = &mut self.procs[k].threads[t];
         let rerun = matches!(th.state, TState::Blocked(_) | TState::Futex { .. });
         th.state = TState::Stopped { rerun };
@@ -161,6 +162,7 @@ impl Process {
         let p = &mut self.procs[k];
         let TState::Stopped { rerun } = p.threads[t].state else { return };
         p.threads[t].state = TState::Runnable;
+        self.smp.woke = true;
         let cpu = if t == p.cur { &mut p.m.cpu } else { &mut p.threads[t].cpu };
         if rerun {
             cpu.pc -= cpu.syscall_len();

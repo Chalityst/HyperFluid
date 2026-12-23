@@ -10,6 +10,7 @@
 //! much as a page fault.) An entry the processor never used needs no flush:
 //! it sets [`A`] in an entry before the TLB may hold it.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::frames;
 
 pub const P: u64 = 1;
@@ -30,6 +31,17 @@ pub struct Gpt {
     tables: Vec<(*mut u8, u64)>,
     /// Entries the TLB may hold were removed or changed since the last flush.
     pub stale: bool,
+    /// Which state of the entries this is, among all tables ever made: a
+    /// processor whose TLB was last flushed for another one must flush.
+    pub generation: u64,
+    /// A page that was in use went, or moved to another frame. (The
+    /// processor whose fault did that forgets the old one, others don't.)
+    pub moved: bool,
+    /// The one page that did, and its frame: it may come back.
+    gone: Option<(u64, u64)>,
+    /// The generation since which no processor may use what its TLB held
+    /// before.
+    pub down: u64,
     /// Goes with the tables: whoever left them in the processor can tell
     /// whether they are still there.
     pub alive: std::rc::Rc<()>,
@@ -57,12 +69,36 @@ impl Default for Gpt {
     }
 }
 
+fn next_generation() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 impl Gpt {
+    /// The entries' state now, with every change so far in it.
+    pub fn settle(&mut self) -> u64 {
+        let moved = std::mem::take(&mut self.moved) && crate::hv::cpus() > 1;
+        if std::mem::take(&mut self.stale) || moved {
+            self.generation = next_generation();
+            self.down = self.generation;
+        }
+        self.generation
+    }
+
+    /// Processors other than the one that just faulted must flush.
+    pub fn bump(&mut self) -> u64 {
+        self.generation = next_generation();
+        if std::mem::take(&mut self.moved) {
+            self.down = self.generation;
+        }
+        self.generation
+    }
+
     pub fn new() -> Gpt {
         let root = frames::alloc(true);
         // (Stale: the frame may have been the root of tables now gone, whose
         // translations the TLB still holds.)
-        Gpt { root, tables: vec![root], stale: true, alive: Default::default() }
+        Gpt { root, tables: vec![root], stale: true, generation: next_generation(), moved: false, gone: None, down: 0, alive: Default::default() }
     }
 
     /// The value for CR3.
@@ -87,15 +123,26 @@ impl Gpt {
             };
         }
         let e = entry(t, (va >> 12) & 0x1ff);
-        let old = unsafe { *e };
-        // The same page: the TLB may go on holding it.
-        let leaf = if old & P != 0 && old & ADDR == leaf & ADDR { leaf | old & A } else { leaf };
+        // (A processor may be marking it used right now.)
+        let e = unsafe { AtomicU64::from_ptr(e) };
+        let old = e
+            .try_update(Relaxed, Relaxed, |old| {
+                // The same page: the TLB may go on holding it.
+                Some(if old & P != 0 && old & ADDR == leaf & ADDR { leaf | old & A } else { leaf })
+            })
+            .unwrap();
         if old & P != 0 && used(old) && (old ^ leaf) & (ADDR | W | NX) != 0 {
             // (Even if the page only gained permissions: the guest would
             // still fault on what the TLB holds.)
             self.stale = true;
+            self.moved |= (old ^ leaf) & ADDR != 0;
         }
-        unsafe { *e = leaf };
+        if self.moved && self.gone == Some((va & !0xfff, leaf & ADDR)) {
+            // Cleared and entered again: whoever holds the old entry has
+            // the right frame.
+            self.moved = false;
+        }
+        self.gone = None;
     }
 
     /// The 4 KiB entry for `va` (0 if there is none).
@@ -117,12 +164,18 @@ impl Gpt {
         if start >= end {
             return;
         }
-        let mut any = false;
+        let (mut any, mut last) = (false, 0);
         Self::walk(self.root.0, 3, 0, start, end, &mut |e| unsafe {
-            any |= used(*e);
-            *e = 0;
+            let old = AtomicU64::from_ptr(e).swap(0, Relaxed);
+            if used(old) {
+                (any, last) = (true, old);
+            }
         });
-        self.stale |= any;
+        if any {
+            self.gone = (!self.moved && end - start == 0x1000).then_some((start, last & ADDR));
+            self.stale = true;
+            self.moved = true;
+        }
     }
 
     /// Make entries read-only (after `fork`, private pages are
@@ -132,8 +185,7 @@ impl Gpt {
         // (The upper half has only HyperFluid's own pages: see `hv`.)
         Self::walk(self.root.0, 3, 0, 0, 1 << 47, &mut |e| unsafe {
             if *e & W != 0 && !(keep_shared && *e & SHARED != 0) {
-                *e &= !W;
-                any |= used(*e);
+                any |= used(AtomicU64::from_ptr(e).fetch_and(!W, Relaxed));
             }
         });
         self.stale |= any;

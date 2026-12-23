@@ -974,6 +974,19 @@ impl Memory {
         Ok(u64::from_le_bytes(b))
     }
 
+    /// Put `new` at `addr` if `old` is there, as one step for the program's
+    /// threads on other processors too. False if something else was there.
+    pub fn swap32(&mut self, addr: u64, old: u32, new: u32) -> Result<bool, u64> {
+        let a = addr & TAG_MASK;
+        if a % 4 != 0 {
+            return Err(addr);
+        }
+        let p = self.translate(a >> PAGE_SHIFT, Access::Write, false).ok_or(addr)?;
+        // SAFETY: aligned, in a page the guest may write.
+        let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(p.add(a as usize & (PAGE - 1)) as *mut u32) };
+        Ok(word.compare_exchange(old, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok())
+    }
+
     /// Write the low `1 << size` bytes of `v`.
     #[inline(always)]
     pub fn write(&mut self, addr: u64, size: u8, v: u64) -> Result<(), u64> {

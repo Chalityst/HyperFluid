@@ -15,6 +15,10 @@ static VM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Run `f` on a thread of its own, whose virtual machine is gone when it ends.
 fn alone(f: fn()) {
     let _vm = VM.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("HF_CPUS").is_none() {
+        // SAFETY: the other tests wait, and nothing else reads variables.
+        unsafe { std::env::set_var("HF_CPUS", "4") };
+    }
     if let Err(e) = std::thread::spawn(f).join() {
         std::panic::resume_unwind(e);
     }
@@ -186,4 +190,49 @@ fn fork_and_rewrite() {
     let r = p.run(&mut Vec::new(), 10_000_000_000).expect("guest faulted");
     assert!(matches!(r, Outcome::Exited(0)), "{r:?}");
     eprint!("{}", hf_core::hv::stats::report());
+}
+
+/// One thread forks again and again, so that its next write to a page moves
+/// the page to another frame; a second one reads that page all the while.
+/// Once the first says (in shared memory) that it wrote, the second must see
+/// it: its processor may not go on with the old frame.
+#[test]
+fn threads_see_pages_that_moved() {
+    alone(move_pages);
+}
+
+fn move_pages() {
+    let page = BASE + 0x2_0000;
+    let mut c = Code::default();
+    // r14 = mmap(there, 4096, RW, SHARED|ANONYMOUS|FIXED, -1, 0)
+    c.mov_imm(7, page + 0x1_0000).mov_imm(6, 4096).mov_imm(2, 3).mov_imm(10, 0x31).mov_imm(8, u64::MAX).raw(&[0x4d, 0x31, 0xc9]).syscall(9);
+    c.raw(&[0x49, 0x89, 0xc6]); // mov r14, rax
+    c.mov_imm(5, page); // rbp
+    c.raw(&[0x48, 0xc7, 0xc7]).raw(&0x50f00u32.to_le_bytes()); // mov rdi, flags
+    c.mov_imm(6, BASE + 0xf0000).raw(&[0x31, 0xd2, 0x4d, 0x31, 0xd2, 0x4d, 0x31, 0xc0]).syscall(56);
+    c.raw(&[0x48, 0x85, 0xc0]).jump(&[0x0f, 0x84], "reader");
+    c.mov_imm(12, 1);
+    c.label("round").syscall(57);
+    c.raw(&[0x48, 0x85, 0xc0]).jump(&[0x0f, 0x84], "gone");
+    c.raw(&[0x4c, 0x89, 0x65, 0x00]); // mov [rbp], r12
+    c.raw(&[0x4d, 0x89, 0x26]); // mov [r14], r12
+    c.mov_imm(7, u64::MAX).raw(&[0x31, 0xf6, 0x31, 0xd2, 0x4d, 0x31, 0xd2]).syscall(61); // wait4
+    c.raw(&[0x49, 0xff, 0xc4]); // inc r12
+    c.raw(&[0x49, 0x81, 0xfc]).raw(&2000u32.to_le_bytes()).jump(&[0x0f, 0x85], "round"); // cmp r12, 2000
+    c.raw(&[0x31, 0xff]).syscall(231);
+    c.label("gone").raw(&[0x31, 0xff]).syscall(231);
+    c.label("reader");
+    c.raw(&[0x49, 0x8b, 0x06]); // mov rax, [r14]
+    c.raw(&[0x48, 0x8b, 0x5d, 0x00]); // mov rbx, [rbp]
+    c.raw(&[0x48, 0x39, 0xc3]).jump(&[0x0f, 0x82], "fail"); // cmp rbx, rax; jb
+    c.raw(&[0xe9]).raw(&(-(3 + 4 + 3 + 6 + 5i32)).to_le_bytes()); // jmp reader
+    c.label("fail").raw(&[0xbf, 1, 0, 0, 0]).syscall(231);
+    let code = c.bytes();
+    let mut m = boot_raw(BASE, 1 << 20, &code).unwrap();
+    m.cpu.arch = Arch::X64;
+    m.cpu.set_sp((BASE + 0xe0000) & !0xf);
+    let mut p = Process::from_machine(m, BASE + code.len() as u64);
+    let r = p.run(&mut Vec::new(), 100_000_000_000).expect("guest faulted");
+    eprint!("{}", hf_core::hv::stats::report());
+    assert!(matches!(r, Outcome::Exited(0)), "{r:?}");
 }

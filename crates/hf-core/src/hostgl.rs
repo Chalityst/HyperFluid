@@ -141,10 +141,16 @@ mod win {
         let ms = (ns / 1_000_000).min(1000) as u32;
         if ms > 0 {
             let net = crate::inet::event();
-            let (n, list) = net.as_ref().map_or((0, std::ptr::null()), |e| (1, e as *const Handle));
+            // (The network's first, then that a processor stopped.)
+            let mut list = [crate::hv::done_event(); 2];
+            let mut n = 1;
+            if let Some(e) = net {
+                list[0] = e;
+                n = 2;
+            }
             unsafe {
                 // Taken here, the event is set again for `inet::poll`.
-                if MsgWaitForMultipleObjectsEx(n, list, ms, 0x04ff, 4) == 0 && n == 1 {
+                if MsgWaitForMultipleObjectsEx(n, list.as_ptr(), ms, 0x04ff, 4) == 0 && n == 2 {
                     crate::inet::happened();
                 }
             } // QS_ALLINPUT, MWMO_INPUTAVAILABLE

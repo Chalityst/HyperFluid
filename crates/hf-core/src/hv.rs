@@ -22,6 +22,13 @@
 //!   CR3 is loaded there too, when the address space changes or its TLB
 //!   entries must go: through the hypervisor that costs 4-5 us.
 //!   `HF_FXSWAP=0` uses the hypervisor calls instead.
+//! - Several virtual processors (`HF_CPUS`): the Linux layer stays on one
+//!   thread. It hands runnable threads to workers, one per processor, which
+//!   only set registers, run the guest and read them back ([`start`]); what
+//!   the guest stopped for is seen to on the one thread again
+//!   ([`complete`]). A processor's TLB is flushed when the page tables have
+//!   changed since it last used them ([`crate::gpt::Gpt::generation`]), and
+//!   frames freed while others run wait for them ([`crate::frames`]).
 //! - Time slices: a watchdog thread cancels runs that go on too long, and
 //!   guest time counts as instructions at the scheduler's rate.
 
@@ -52,23 +59,30 @@ mod imp {
     const GS_BASE_SEG: u32 = reg::GS;
 
     struct Engine {
-        vm: Vm,
-        /// When the current run started (ns since `epoch`), 0 when idle.
-        running: Arc<AtomicU64>,
+        /// Owns the partition.
+        _vm: Vm,
+        cpus: Vec<Vcpu>,
         stop: Arc<AtomicBool>,
-        epoch: std::time::Instant,
-        /// Longest run before the watchdog cancels it.
-        slice_ns: Arc<AtomicU64>,
-        /// The registers the virtual processor holds (as `load` would set
+        /// The length of a counter tick (ns * 2^32).
+        tick: u64,
+        /// Set-aside vector registers (fxsave images), by park number.
+        parked: std::collections::HashMap<u64, Box<[u8; 512]>>,
+        next_park: u64,
+    }
+
+    /// One virtual processor.
+    struct Vcpu {
+        runner: Runner,
+        /// The registers the virtual processor holds (as `prepare` would set
         /// them), from the last load or save: a load sets only what differs.
         held: Option<Regs>,
+        /// The page table generation its TLB was last flushed for.
+        tlb: u64,
         /// Whether the page tables CR3 has still exist: the switch starts
         /// on those it finds.
         space: std::rc::Weak<()>,
-        /// The guest's time stamp counter less the host's, and the length
-        /// of a tick (ns * 2^32).
+        /// The guest's time stamp counter less the host's.
         tsc_offset: u64,
-        tick: u64,
         /// The code and data pages of the vector register switch (host
         /// address, guest-physical address).
         swap: Option<((*mut u8, u64), (*mut u8, u64))>,
@@ -77,40 +91,197 @@ mod imp {
         held_fp: u64,
         /// Its registers are being set aside by the current run.
         saving: u64,
-        /// Set-aside vector registers (fxsave images), by park number.
-        parked: std::collections::HashMap<u64, Box<[u8; 512]>>,
-        next_park: u64,
+        /// The thread that runs it beside this one.
+        worker: Option<Worker>,
+        /// The run going on there (see [`crate::frames::run_started`]).
+        flight: Option<u64>,
+        /// Counter ticks the guest has had since the thread got the processor.
+        ran: u64,
+    }
+
+    /// What it takes to run the guest on a processor, on whatever thread.
+    struct Runner {
+        vm: Vm,
+        /// The page of its switch code (0: none).
+        swap_va: u64,
+        /// When the current run started (ns since `epoch`), 0 when idle.
+        running: Arc<AtomicU64>,
+        epoch: std::time::Instant,
+        /// Longest run before the watchdog cancels it.
+        slice_ns: Arc<AtomicU64>,
+    }
+
+    /// Registers to set before a run.
+    struct Job {
+        regs: [(u32, Value); REGS + 2],
+        n: usize,
+    }
+
+    /// How a run ended.
+    struct Done {
+        exit: Result<VmExit, String>,
+        rip: u64,
+        /// The registers of [`SAVED`], but after a page fault (most are
+        /// followed by another run).
+        regs: Option<[Value; 20]>,
+        /// Counter ticks it took.
+        ran: u64,
+    }
+
+    struct Worker {
+        slot: Arc<Slot>,
+        thread: std::thread::Thread,
+    }
+
+    /// Where a processor's worker and the Linux layer's thread meet: `job`
+    /// is the worker's while `state` is `GO`, `done` the other's when `DONE`.
+    struct Slot {
+        state: std::sync::atomic::AtomicU32,
+        job: std::cell::UnsafeCell<Job>,
+        done: std::cell::UnsafeCell<Done>,
+    }
+
+    // SAFETY: `state` says whose the cells are.
+    unsafe impl Sync for Slot {}
+    unsafe impl Send for Slot {}
+
+    const FREE: u32 = 0;
+    const GO: u32 = 1;
+    const DONE: u32 = 2;
+
+    /// The Linux layer's thread waits on [`done_event`].
+    static ASLEEP: AtomicBool = AtomicBool::new(false);
+
+    /// Set when a run ends while the Linux layer waits for one.
+    pub fn done_event() -> *mut std::ffi::c_void {
+        static EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // SAFETY: an auto-reset event of this process.
+        *EVENT.get_or_init(|| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize) as _
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(security: *const std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn SetEvent(h: *mut std::ffi::c_void) -> i32;
+    }
+
+    /// A worker: runs what it is given until the engine goes.
+    fn work(slot: &Slot, r: &Runner, stop: &AtomicBool) {
+        loop {
+            // (Most work comes within microseconds; waking a thread takes
+            // longer.)
+            let t = std::time::Instant::now();
+            while slot.state.load(Ordering::Acquire) != GO {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if t.elapsed().as_micros() < 50 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                }
+            }
+            // SAFETY: `GO`: the cells are this thread's.
+            unsafe { *slot.done.get() = r.exec(&*slot.job.get()) };
+            slot.state.store(DONE, Ordering::SeqCst);
+            if ASLEEP.swap(false, Ordering::SeqCst) {
+                unsafe { SetEvent(done_event()) };
+            }
+        }
+    }
+
+    impl Runner {
+        /// Set the job's registers, and run until the guest needs something.
+        fn exec(&self, job: &Job) -> Done {
+            let st = super::stats::on();
+            let fail = |e| Done { exit: Err(e), rip: 0, regs: None, ran: 0 };
+            if job.n > 0 {
+                if let Err(e) = self.vm.set(&job.regs[..job.n]) {
+                    return fail(e);
+                }
+            }
+            let t0 = tsc();
+            let (exit, rip) = loop {
+                self.running.store((self.epoch.elapsed().as_nanos() as u64).max(1), Ordering::Relaxed);
+                let exit = self.vm.run();
+                self.running.store(0, Ordering::Relaxed);
+                let exit = match exit {
+                    Ok(e) => e,
+                    Err(e) => return fail(e),
+                };
+                let rip = match exit {
+                    VmExit::Exception { rip, .. } | VmExit::Memory { rip, .. } | VmExit::Other { rip, .. } => rip,
+                    VmExit::Canceled => match self.vm.get(&[reg::RIP]) {
+                        Ok(v) => v[0].0[0],
+                        Err(e) => return fail(e),
+                    },
+                };
+                if !(matches!(exit, VmExit::Canceled) && self.in_swap(rip)) {
+                    break (exit, rip);
+                } // (else let the switch finish)
+            };
+            let ran = tsc() - t0;
+            if st {
+                super::stats::add(&super::stats::VM_NS, (ran as u128 * tick() as u128 >> 32) as u64);
+            }
+            let mut regs = None;
+            if !matches!(exit, VmExit::Exception { vector: PF, .. }) && !self.in_swap(rip) {
+                match self.saved() {
+                    Ok(v) => regs = Some(v),
+                    Err(e) => return fail(e),
+                }
+            }
+            Done { exit: Ok(exit), rip, regs, ran }
+        }
+
+        fn in_swap(&self, rip: u64) -> bool {
+            self.swap_va != 0 && rip & !0xfff == self.swap_va
+        }
+
+        /// The registers of [`SAVED`].
+        fn saved(&self) -> Result<[Value; 20], String> {
+            let ts = super::stats::on().then(std::time::Instant::now);
+            let mut v = [Value::default(); 20];
+            self.vm.get_into(&SAVED, &mut v)?;
+            if let Some(t) = ts {
+                super::stats::add(&super::stats::SAVE_NS, t.elapsed().as_nanos() as u64);
+            }
+            Ok(v)
+        }
     }
 
     /// Where the switch's code and data pages are (its instructions
     /// sign-extend a 32-bit address: the top 2 GiB).
-    const SWAP_CODE: u64 = 0xffff_ffff_ff00_0000;
-    const SWAP_DATA: u64 = SWAP_CODE + 0x1000;
+    /// This is the first processor's code page; its data page follows, then
+    /// the other processors'.
+    const SWAP: u64 = 0xffff_ffff_ff00_0000;
     /// In the data page: the outgoing image, the incoming one, the new CR3,
-    /// the incoming rax, what `iretq` takes, and the descriptor table.
+    /// the incoming rax, what `iretq` takes, whether the outgoing image is
+    /// complete, and the descriptor table.
     const OUT: usize = 0;
     const IN: usize = 0x200;
     const NEW_CR3: usize = 0x400;
     const NEW_RAX: usize = 0x408;
     const FRAME: usize = 0x410;
+    const SAVED_FP: usize = 0x7f8;
     const GDT: usize = 0x800;
     /// Ring 0 while in the switch.
     const SEL_CODE0: u16 = 0x10;
     const SEL_DATA0: u16 = 0x18;
 
-    fn in_swap(rip: u64) -> bool {
-        rip & !0xfff == SWAP_CODE
-    }
-
-    /// The switch's code. It is entered at 0 (`fxsave [OUT]`), 8 (`fxrstor
-    /// [IN]`) or 16 (no vector registers to exchange), and goes on with
-    /// `mov rax, [NEW_CR3]; mov cr3, rax`; or at 0x80 more, without that.
-    /// Then `mov rax, [NEW_RAX]; mov rsp, FRAME; iretq`.
-    fn swap_code() -> Vec<u8> {
-        let d = |at: usize| ((SWAP_DATA as u32).wrapping_add(at as u32)).to_le_bytes();
+    /// The switch's code, for the data page at `at`. It is entered at 0
+    /// (`fxsave [OUT]; mov byte [SAVED_FP], 1`), 16 (`fxrstor [IN]`) or 24
+    /// (no vector registers to exchange), and goes on with `mov rax,
+    /// [NEW_CR3]; mov cr3, rax`; or at 0x80 more, without that. Then `mov
+    /// rax, [NEW_RAX]; mov rsp, FRAME; iretq`.
+    fn swap_code(at: u64) -> Vec<u8> {
+        let d = |k: usize| ((at as u32).wrapping_add(k as u32)).to_le_bytes();
         let half = |cr3: bool| {
             let mut c = vec![0x0f, 0xae, 0x04, 0x25];
             c.extend(d(OUT));
+            c.extend([0xc6, 0x04, 0x25]);
+            c.extend(d(SAVED_FP));
+            c.push(1);
             c.extend([0x0f, 0xae, 0x0c, 0x25]);
             c.extend(d(IN));
             if cr3 {
@@ -131,6 +302,8 @@ mod imp {
         c
     }
 
+    const LOAD_ONLY: u64 = 16;
+    const NO_VECTORS: u64 = 24;
     const WITHOUT_CR3: u64 = 0x80;
 
     /// The descriptors of the four segments in use, by selector (`iretq`
@@ -181,18 +354,75 @@ mod imp {
         let parked = ENGINE.with(|e| {
             let mut e = e.borrow_mut();
             let Some(Ok(e)) = e.as_mut() else { return false };
-            if e.swap.is_none() || e.held_fp != 0 {
+            let v = &mut e.cpus[cpu.vcpu as usize];
+            if v.flight.is_some() {
+                return true; // it is running: they stay there
+            }
+            if v.swap.is_none() || v.held_fp != 0 {
                 return false;
             }
             e.next_park += 1;
-            e.held_fp = e.next_park;
+            v.held_fp = e.next_park;
             cpu.fp_parked = e.next_park;
+            cpu.fp_in_vm = false;
             true
         });
-        if parked {
-            cpu.fp_in_vm = false;
-        } else {
+        if !parked {
             sync_fp(cpu);
+        }
+    }
+
+    impl Engine {
+        /// The vector registers parked as `k`, wherever they are.
+        fn take_park(&mut self, k: u64) -> Option<Box<[u8; 512]>> {
+            if let Some(img) = self.parked.remove(&k) {
+                return Some(img);
+            }
+            let v = self.cpus.iter_mut().find(|v| v.held_fp == k || v.saving == k)?;
+            if v.saving == k {
+                // On their way out: the run began a moment ago.
+                let done = unsafe { v.swap?.1 .0.add(SAVED_FP) };
+                while v.flight.is_some() && unsafe { std::ptr::read_volatile(done) } == 0 {
+                    if matches!(&v.worker, Some(w) if w.slot.state.load(Ordering::Acquire) == DONE) {
+                        break; // (it failed)
+                    }
+                    std::hint::spin_loop();
+                }
+                return v.saved_fp().map(|x| x.1);
+            }
+            // Still in a processor that isn't running.
+            v.held_fp = 0;
+            let mut c = Cpu::default();
+            v.read_fp(&mut c);
+            Some(fx_image(&c))
+        }
+    }
+
+    impl Vcpu {
+        /// Take the vector registers that the run's start set aside, if any.
+        fn saved_fp(&mut self) -> Option<(u64, Box<[u8; 512]>)> {
+            let k = std::mem::take(&mut self.saving);
+            (k != 0).then(|| {
+                let mut img = Box::new([0u8; 512]);
+                // SAFETY: the data frame is 4 KiB, and the switch is done with it.
+                unsafe { std::ptr::copy_nonoverlapping(self.swap.unwrap().1 .0.add(OUT), img.as_mut_ptr(), 512) };
+                (k, img)
+            })
+        }
+
+        /// Read the vector registers of a processor that isn't running.
+        fn read_fp(&mut self, cpu: &mut Cpu) {
+            let mut names: Vec<u32> = (0..16).map(|i| XMM0 + i).collect();
+            names.push(MXCSR_REG);
+            let v = self.runner.vm.get(&names).expect("reading the vector registers");
+            for i in 0..16 {
+                let x = v[i].0;
+                cpu.vr[i] = x[0] as u128 | (x[1] as u128) << 64;
+            }
+            cpu.fpcr = v[16].0[1] & 0xffff_ffff;
+            if let Some(h) = self.held.as_mut() {
+                h[FP_AT..FP_AT + 17].copy_from_slice(&v.iter().zip(&names).map(|(v, n)| (*n, *v)).collect::<Vec<_>>());
+            }
         }
     }
 
@@ -225,7 +455,8 @@ mod imp {
     }
 
     fn engine() -> Result<Engine, String> {
-        let vm = Vm::new()?;
+        let n = super::cpus();
+        let vm = Vm::with_processors(n as u32)?;
         // Map every frame chunk, now and from now on.
         let part = vm.mapper();
         for (p, gpa, size) in crate::frames::watch(Box::new(move |p, gpa, size| {
@@ -236,10 +467,37 @@ mod imp {
         })) {
             unsafe { vm.map(p, gpa, size as u64, crate::whp::MAP_R | crate::whp::MAP_W | crate::whp::MAP_X)? };
         }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut cpus = Vec::new();
+        for i in 0..n {
+            let v = vcpu(&vm, i, &stop, cpus.first().map(|v: &Vcpu| v.tsc_offset))?;
+            cpus.push(v);
+        }
+        Ok(Engine { _vm: vm, cpus, stop, tick: tick(), parked: Default::default(), next_park: 0 })
+    }
+
+    /// The guest's counter, read between two reads of the host's: the
+    /// offset is taken from the earlier one, so a time computed in the
+    /// guest is never ahead of the host's.
+    fn tsc_offset(vm: &Vm) -> Result<u64, String> {
+        let mut best = (u64::MAX, 0);
+        for _ in 0..20 {
+            let a = tsc();
+            let g = vm.get(&[TSC_REG])?[0].0[0];
+            best = best.min((tsc() - a, g.wrapping_sub(a)));
+        }
+        Ok(best.1)
+    }
+
+    const TSC_REG: u32 = 0x2000; // WHvX64RegisterTsc
+    const TSC_AUX: u32 = 0x207b; // WHvX64RegisterTscAux: what `rdtscp` gives
+
+    /// Set up processor `i`; `first` is the first one's counter offset.
+    fn vcpu(vm: &Vm, i: usize, stop: &Arc<AtomicBool>, first: Option<u64>) -> Result<Vcpu, String> {
+        let vm = vm.processor(i as u32);
         let (_, sys) = crate::frames::alloc(true);
         vm.setup_long_mode(0, sys)?;
         let running = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
         let slice_ns = Arc::new(AtomicU64::new(2_000_000));
         let epoch = std::time::Instant::now();
         // The watchdog: cancel a run older than the slice.
@@ -255,18 +513,15 @@ mod imp {
                 }
             });
         }
-        // The guest's counter, read between two reads of the host's: the
-        // offset is taken from the earlier one, so a time computed in the
-        // guest is never ahead of the host's.
-        let mut best = (u64::MAX, 0);
-        for _ in 0..20 {
-            let a = tsc();
-            let g = vm.get(&[0x2000])?[0].0[0]; // WHvX64RegisterTsc
-            best = best.min((tsc() - a, g.wrapping_sub(a)));
-        }
+        // (Setting a processor's counter is off by tens of microseconds:
+        // programs are told how far each is ahead instead.)
+        let offset = tsc_offset(&vm)?;
+        vm.set(&[(TSC_AUX, Value::u64(i as u64))])?;
+        crate::vdso::processor(i, offset.wrapping_sub(first.unwrap_or(offset)));
+        let va = SWAP + i as u64 * 0x2000;
         let swap = (std::env::var("HF_FXSWAP").as_deref() != Ok("0")).then(|| {
             let (code, data) = (crate::frames::alloc(true), crate::frames::alloc(true));
-            let (c, g) = (swap_code(), gdt());
+            let (c, g) = (swap_code(va + 0x1000), gdt());
             // SAFETY: fresh frames of 4 KiB.
             unsafe {
                 std::ptr::copy_nonoverlapping(c.as_ptr(), code.0, c.len());
@@ -275,100 +530,137 @@ mod imp {
             (code, data)
         });
         if swap.is_some() {
-            vm.set(&[(reg::GDTR, Value::table(SWAP_DATA + GDT as u64, 0x4f))])?;
+            vm.set(&[(reg::GDTR, Value::table(va + 0x1000 + GDT as u64, 0x4f))])?;
         }
-        Ok(Engine { vm, running, stop, epoch, slice_ns, held: None, space: Default::default(), tsc_offset: best.1, tick: tick(), swap, held_fp: 0, saving: 0, parked: Default::default(), next_park: 0 })
+        let runner = |vm: Vm| Runner { vm, swap_va: if swap.is_some() { va } else { 0 }, running: running.clone(), epoch, slice_ns: slice_ns.clone() };
+        let worker = (super::cpus() > 1).then(|| {
+            let job = Job { regs: [(0, Value::default()); REGS + 2], n: 0 };
+            let done = Done { exit: Ok(VmExit::Canceled), rip: 0, regs: None, ran: 0 };
+            let slot = Arc::new(Slot { state: Default::default(), job: job.into(), done: done.into() });
+            let (r, s, stop) = (runner(vm.processor(i as u32)), slot.clone(), stop.clone());
+            let t = std::thread::Builder::new().name(format!("cpu {i}")).spawn(move || work(&s, &r, &stop)).expect("a thread");
+            Worker { slot, thread: t.thread().clone() }
+        });
+        Ok(Vcpu { runner: runner(vm), held: None, tlb: 0, space: Default::default(), tsc_offset: offset, swap, held_fp: 0, saving: 0, worker, flight: None, ran: 0 })
     }
 
     impl Drop for Engine {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            // The partition goes after the runs in it.
+            for v in &self.cpus {
+                if let Some(w) = v.worker.as_ref().filter(|_| v.flight.is_some()) {
+                    while w.slot.state.load(Ordering::Acquire) == GO {
+                        v.runner.vm.canceler().cancel();
+                        std::thread::yield_now();
+                    }
+                }
+            }
         }
     }
 
-    /// Set the registers of `cpu` that differ from what the processor holds.
-    /// `flush`: write CR3 even if unchanged, to flush the TLB after page
-    /// table entries were cleared or downgraded.
-    fn load(e: &mut Engine, cpu: &mut Cpu, cr3: u64, flush: bool) -> Result<(), String> {
+    /// The registers of `cpu` that differ from what processor `i` holds,
+    /// which will hold them. Its TLB is flushed if page table entries were
+    /// cleared or downgraded since it last was.
+    fn prepare(e: &mut Engine, i: usize, m: &mut Machine) -> Result<Job, String> {
+        let (cr3, generation, alive) = {
+            let mut g = m.mem.gpt.borrow_mut();
+            let g = g.get_or_insert_with(crate::gpt::Gpt::new);
+            if let Some((code, data)) = e.cpus[i].swap {
+                // (Entries may have been cleared or made read-only.)
+                use crate::gpt::{NX, P, W};
+                let va = SWAP + i as u64 * 0x2000;
+                for (va, leaf) in [(va, code.1 | P), (va + 0x1000, data.1 | P | W | NX)] {
+                    if g.get(va) != leaf {
+                        g.set(va, leaf);
+                    }
+                }
+            }
+            (g.cr3(), g.settle(), std::rc::Rc::downgrade(&g.alive))
+        };
+        let cpu = &mut m.cpu;
+        if cpu.fp_in_vm && cpu.vcpu as usize != i {
+            // (On another processor, not parked: through `cpu`.)
+            let mut c = std::mem::take(cpu);
+            e.cpus[c.vcpu as usize].read_fp(&mut c);
+            c.fp_in_vm = false;
+            *cpu = c;
+        }
+        let img = match cpu.fp_parked {
+            _ if cpu.fp_in_vm => None,
+            0 => Some(fx_image(cpu)),
+            k if k == e.cpus[i].held_fp => None,
+            k => Some(e.take_park(k).unwrap_or_else(|| {
+                eprintln!("[hv] lost the vector registers of park {k}");
+                fx_image(cpu)
+            })),
+        };
+        let v = &mut e.cpus[i];
         let mut regs = image(cpu, cr3);
         // Where the run starts in the switch's code, if it does.
         let mut start = None;
-        if let (Some((_, data)), false) = (e.swap, cpu.fp_in_vm) {
-            if cpu.fp_parked != 0 && cpu.fp_parked == e.held_fp {
-                e.held_fp = 0; // (still in the processor)
-            } else {
-                let img = match cpu.fp_parked {
-                    0 => fx_image(cpu),
-                    k => e.parked.remove(&k).unwrap_or_else(|| {
-                        eprintln!("[hv] lost the vector registers of park {k}");
-                        fx_image(cpu)
-                    }),
-                };
-                // SAFETY: the data frame is 4 KiB and only HyperFluid's.
-                unsafe { std::ptr::copy_nonoverlapping(img.as_ptr(), data.0.add(IN), 512) };
-                start = Some(if e.held_fp != 0 { 0 } else { 8 });
-                e.saving = std::mem::take(&mut e.held_fp);
+        if let Some((_, data)) = v.swap {
+            match img {
+                Some(img) => {
+                    // SAFETY: the data frame is 4 KiB and only HyperFluid's.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(img.as_ptr(), data.0.add(IN), 512);
+                        std::ptr::write_volatile(data.0.add(SAVED_FP), 0);
+                    }
+                    start = Some(if v.held_fp != 0 { 0 } else { LOAD_ONLY });
+                    v.saving = std::mem::take(&mut v.held_fp);
+                }
+                None if !cpu.fp_in_vm => v.held_fp = 0, // (still in the processor)
+                None => {}
             }
             cpu.fp_parked = 0;
             cpu.fp_in_vm = true;
+            cpu.vcpu = i as u8;
         }
         if cpu.fp_in_vm {
             // The processor holds this thread's vector registers already.
-            if let Some(h) = &e.held {
+            if let Some(h) = &v.held {
                 regs[FP_AT..FP_AT + 17].copy_from_slice(&h[FP_AT..FP_AT + 17]);
             }
         }
-        let new_cr3 = flush || e.held.as_ref().is_none_or(|h| h[CR3_AT].1 != regs[CR3_AT].1);
+        let flush = v.tlb != generation;
+        let new_cr3 = flush || v.held.as_ref().is_none_or(|h| h[CR3_AT].1 != regs[CR3_AT].1);
         // (By the hypervisor if the old tables are gone.)
-        let there = e.held.is_some() && e.space.strong_count() > 0;
-        if new_cr3 && there && e.swap.is_some() {
-            start = start.or(Some(16));
+        let there = v.held.is_some() && v.space.strong_count() > 0;
+        if new_cr3 && there && v.swap.is_some() {
+            start = start.or(Some(NO_VECTORS));
         }
-        let mut changed = [(0, Value::default()); REGS + 2];
-        let mut n = 0;
+        let mut job = Job { regs: [(0, Value::default()); REGS + 2], n: 0 };
         let mut put = |r: (u32, Value)| {
-            changed[n] = r;
-            n += 1;
+            job.regs[job.n] = r;
+            job.n += 1;
         };
-        if let (Some(at), Some((_, data))) = (start, e.swap) {
+        if let (Some(at), Some((_, data))) = (start, v.swap) {
             let (cs, ss) = (crate::whp::SEL_CODE3 as u64, crate::whp::SEL_DATA3 as u64);
             // CR3, rax, then what `iretq` takes: rip, cs, rflags, rsp, ss.
-            let v = [cr3, cpu.x[0], cpu.pc, cs, rflags(cpu), cpu.x[RSP], ss];
+            let w = [cr3, cpu.x[0], cpu.pc, cs, rflags(cpu), cpu.x[RSP], ss];
             // SAFETY: as above.
-            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), data.0.add(NEW_CR3) as *mut u64, v.len()) };
-            put((reg::RIP, Value::u64(SWAP_CODE + at + if new_cr3 && there { 0 } else { WITHOUT_CR3 })));
+            unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), data.0.add(NEW_CR3) as *mut u64, w.len()) };
+            put((reg::RIP, Value::u64(v.runner.swap_va + at + if new_cr3 && there { 0 } else { WITHOUT_CR3 })));
             // (Any flags do but single step and NT, which `iretq` refuses.)
-            let now = e.held.as_ref().map_or(0, |h| h[17].1 .0[0]);
+            let now = v.held.as_ref().map_or(0, |h| h[17].1 .0[0]);
             if now & 0x4100 != 0 || now == 0 {
                 put((reg::RFLAGS, Value::u64(0x202)));
             }
             ring(0).into_iter().for_each(&mut put);
         }
         for (k, r) in regs.iter().enumerate() {
-            let same = e.held.as_ref().is_some_and(|h| h[k].1 == r.1);
+            let same = v.held.as_ref().is_some_and(|h| h[k].1 == r.1);
             // (The switch sets these itself.)
             let done = start.is_some() && (matches!(r.0, reg::RAX | reg::RSP | reg::RIP | reg::RFLAGS) || r.0 == reg::CR3 && there);
             if !done && (!same || r.0 == reg::CR3 && flush) {
                 put(*r);
             }
         }
-        if n > 0 {
-            e.held = None; // unknown if the set fails
-            let t0 = super::stats::on().then(std::time::Instant::now);
-            e.vm.set(&changed[..n])?;
-            if let Some(t0) = t0 {
-                let how = match (start, new_cr3, there) {
-                    (None, false, _) => "registers",
-                    (_, true, false) | (None, true, _) => "registers+cr3",
-                    (Some(16), true, _) => "switch cr3",
-                    (Some(_), true, _) => "switch both",
-                    (Some(_), false, _) => "switch vectors",
-                };
-                super::stats::add_op(how, "set", t0.elapsed().as_nanos() as u64);
-            }
-        }
-        e.held = Some(regs);
-        Ok(())
+        v.held = Some(regs);
+        v.tlb = generation;
+        v.space = alive;
+        Ok(job)
     }
 
     /// Where XMM0..15 and MXCSR are in [`image`].
@@ -410,17 +702,35 @@ mod imp {
         regs
     }
 
-    /// Read the processor's registers into `cpu`, and remember them as held.
-    fn save(e: &mut Engine, cpu: &mut Cpu, cr3: u64) -> Result<(), String> {
-        save_regs(&e.vm, cpu)?;
+    /// Processor `v`'s registers `r` (of [`SAVED`]) into `cpu`, remembered as held.
+    fn save(v: &mut Vcpu, r: &[Value; 20], cpu: &mut Cpu, cr3: u64) {
+        for k in 0..16 {
+            cpu.x[k] = r[k].0[0];
+        }
+        cpu.pc = r[16].0[0];
+        cpu.x[16] = r[17].0[0];
+        cpu.tpidr_el0 = r[18].0[0];
+        cpu.x[17] = r[19].0[0];
         let mut h = image(cpu, cr3);
         for r in &mut h[FP_AT..FP_AT + 17] {
             r.1 = UNKNOWN;
         }
-        e.held = Some(h);
+        v.held = Some(h);
         cpu.fp_in_vm = true;
-        Ok(())
+        cpu.vcpu = v.runner.vm.index() as u8;
     }
+
+    /// The registers read after a run.
+    const SAVED: [u32; 20] = {
+        let mut n = [FS_BASE_SEG; 20];
+        let mut k = 0;
+        while k < GPRS.len() {
+            n[k] = GPRS[k];
+            k += 1;
+        }
+        n[19] = GS_BASE_SEG;
+        n
+    };
 
     /// Fetch the vector registers left in the processor into `cpu`.
     pub fn sync_fp(cpu: &mut Cpu) {
@@ -428,217 +738,399 @@ mod imp {
             let mut e = e.borrow_mut();
             let Some(Ok(e)) = e.as_mut() else { return };
             let k = std::mem::take(&mut cpu.fp_parked);
-            if k != 0 {
-                if k != e.held_fp {
-                    match e.parked.remove(&k) {
-                        Some(img) => fx_decode(&img, cpu),
-                        None => eprintln!("[hv] lost the vector registers of park {k}"),
-                    }
-                    return;
-                }
-                e.held_fp = 0; // (still in the processor: read them)
+            if k == 0 {
+                e.cpus[cpu.vcpu as usize].read_fp(cpu);
+                return;
             }
-            let mut names: Vec<u32> = (0..16).map(|i| XMM0 + i).collect();
-            names.push(MXCSR_REG);
-            let v = e.vm.get(&names).expect("reading the vector registers");
-            for i in 0..16 {
-                let x = v[i].0;
-                cpu.vr[i] = x[0] as u128 | (x[1] as u128) << 64;
-            }
-            cpu.fpcr = v[16].0[1] & 0xffff_ffff;
-            if let Some(h) = e.held.as_mut() {
-                h[FP_AT..FP_AT + 17].copy_from_slice(&v.iter().zip(&names).map(|(v, n)| (*n, *v)).collect::<Vec<_>>());
+            match e.take_park(k) {
+                Some(img) => fx_decode(&img, cpu),
+                None => eprintln!("[hv] lost the vector registers of park {k}"),
             }
         });
         cpu.fp_in_vm = false;
     }
 
-    fn save_regs(vm: &Vm, cpu: &mut Cpu) -> Result<(), String> {
-        const NAMES: [u32; 20] = {
-            let mut n = [FS_BASE_SEG; 20];
-            let mut k = 0;
-            while k < GPRS.len() {
-                n[k] = GPRS[k];
-                k += 1;
-            }
-            n[19] = GS_BASE_SEG;
-            n
-        };
-        let mut v = [Value::default(); 20];
-        vm.get_into(&NAMES, &mut v)?;
-        for k in 0..16 {
-            cpu.x[k] = v[k].0[0];
-        }
-        cpu.pc = v[16].0[0];
-        cpu.x[16] = v[17].0[0];
-        cpu.tpidr_el0 = v[18].0[0];
-        cpu.x[17] = v[19].0[0];
-        Ok(())
-    }
-
-    /// Keep the vector registers that the run's start set aside, if any.
-    fn take_saved(e: &mut Engine) {
-        if e.saving != 0 {
-            let mut img = Box::new([0u8; 512]);
-            // SAFETY: as in `load`.
-            unsafe { std::ptr::copy_nonoverlapping(e.swap.unwrap().1 .0.add(OUT), img.as_mut_ptr(), 512) };
-            let k = std::mem::take(&mut e.saving);
-            e.parked.insert(k, img);
-        }
-    }
-
     /// Run `m` (an x86-64 machine) for about `budget` instructions' worth
     /// of time.
     pub fn run(m: &mut Machine, budget: u64) -> Result<Exit, Fault> {
-        ENGINE.with(|e| {
-            let mut e = e.borrow_mut();
-            let e = e.get_or_insert_with(engine);
-            let e = match e {
-                Ok(e) => e,
-                Err(msg) => panic!("x86-64 programs need the hypervisor: {msg}"),
-            };
-            run_on(e, m, budget)
+        with(|e| {
+            // (Where its vector registers are, if that is free.)
+            let i = Some(m.cpu.vcpu as usize).filter(|&i| i < e.cpus.len() && e.cpus[i].flight.is_none());
+            let i = i.unwrap_or_else(|| e.cpus.iter().position(|v| v.flight.is_none()).expect("a free processor"));
+            let mut job = begin(e, i, m, budget)?;
+            if e.cpus.len() == 1 {
+                crate::vdso::enter(tsc().wrapping_add(e.cpus[0].tsc_offset), e.tick);
+            }
+            loop {
+                let done = e.cpus[i].runner.exec(&job);
+                match end(e, i, m, done) {
+                    Next::Stop(r) => return r,
+                    Next::Again(j) => job = j,
+                }
+            }
         })
     }
 
-    fn run_on(e: &mut Engine, m: &mut Machine, budget: u64) -> Result<Exit, Fault> {
-        let fail = |msg: String| -> Fault {
-            eprintln!("[hv] {msg}");
-            Fault::Undefined { pc: 0, insn: 0 }
-        };
-        let cr3 = m.mem.gpt.borrow_mut().get_or_insert_with(crate::gpt::Gpt::new).cr3();
-        let st = super::stats::on();
-        let tl = std::time::Instant::now();
-        let flush = m.mem.gpt.borrow().as_ref().is_some_and(|g| g.stale);
-        if let Some((code, data)) = e.swap {
-            // (Entries may have been cleared or made read-only.)
-            use crate::gpt::{NX, P, W};
-            let mut g = m.mem.gpt.borrow_mut();
-            let g = g.as_mut().unwrap();
-            for (va, leaf) in [(SWAP_CODE, code.1 | P), (SWAP_DATA, data.1 | P | W | NX)] {
-                if g.get(va) != leaf {
-                    g.set(va, leaf);
-                }
-            }
-        }
-        load(e, &mut m.cpu, cr3, flush).map_err(fail)?;
-        e.space = m.mem.gpt.borrow().as_ref().map_or_else(Default::default, |g| std::rc::Rc::downgrade(&g.alive));
-        if st {
+    fn with<T>(f: impl FnOnce(&mut Engine) -> T) -> T {
+        ENGINE.with(|e| match e.borrow_mut().get_or_insert_with(engine) {
+            Ok(e) => f(e),
+            Err(msg) => panic!("x86-64 programs need the hypervisor: {msg}"),
+        })
+    }
+
+    fn fail(msg: String) -> Fault {
+        eprintln!("[hv] {msg}");
+        Fault::Undefined { pc: 0, insn: 0 }
+    }
+
+    /// Give processor `i` to `m`'s thread.
+    fn begin(e: &mut Engine, i: usize, m: &mut Machine, budget: u64) -> Result<Job, Fault> {
+        let t = super::stats::on().then(std::time::Instant::now);
+        let job = prepare(e, i, m).map_err(fail)?;
+        let slice = budget.saturating_mul(crate::linux::NS_PER_INSN).clamp(1_000_000, 20_000_000);
+        e.cpus[i].runner.slice_ns.store(slice, Ordering::Relaxed);
+        e.cpus[i].ran = 0;
+        if let Some(t) = t {
             super::stats::add(&super::stats::RUNS, 1);
-            super::stats::add(&super::stats::LOAD_NS, tl.elapsed().as_nanos() as u64);
+            super::stats::add(&super::stats::LOAD_NS, t.elapsed().as_nanos() as u64);
         }
-        if let Some(g) = m.mem.gpt.borrow_mut().as_mut() {
-            g.stale = false; // loading CR3 flushed the TLB
+        Ok(job)
+    }
+
+    enum Next {
+        Stop(Result<Exit, Fault>),
+        /// A page fault seen to: the guest goes on.
+        Again(Job),
+    }
+
+    /// See to what the guest stopped for on processor `i`.
+    fn end(e: &mut Engine, i: usize, m: &mut Machine, done: Done) -> Next {
+        let st = super::stats::on();
+        let (v, tick) = (&mut e.cpus[i], e.tick);
+        v.ran += done.ran;
+        if let Some((k, img)) = v.saved_fp() {
+            e.parked.insert(k, img);
         }
-        let ns_per = crate::linux::NS_PER_INSN;
-        e.slice_ns.store(budget.saturating_mul(ns_per).clamp(1_000_000, 20_000_000), Ordering::Relaxed);
-        let (t0, tick) = (tsc(), e.tick);
-        crate::vdso::enter(t0.wrapping_add(e.tsc_offset), tick);
+        let exit = match done.exit {
+            Ok(x) => x,
+            Err(msg) => {
+                v.held = None;
+                return Next::Stop(Err(fail(msg)));
+            }
+        };
+        let cr3 = m.mem.gpt.borrow().as_ref().map_or(0, |g| g.cr3());
+        let ran = v.ran;
         // (Rounded up: the clock must not fall behind what the guest read.)
-        let account = |m: &mut Machine| m.retired += ((((tsc() - t0) as u128 * tick as u128) >> 32) as u64).div_ceil(ns_per).max(1);
-        loop {
-            let stale = m.mem.gpt.borrow().as_ref().is_some_and(|g| g.stale);
-            if stale {
-                if st {
-                    super::stats::add(&super::stats::CR3, 1);
-                }
-                // (Ends a run cut short in the switch too: that starts over.)
-                e.vm.set(&[(reg::CR3, Value::u64(cr3))]).map_err(fail)?;
-                m.mem.gpt.borrow_mut().as_mut().unwrap().stale = false;
+        let account = |m: &mut Machine| m.retired += (((ran as u128 * tick as u128) >> 32) as u64).div_ceil(crate::linux::NS_PER_INSN).max(1);
+        if v.runner.in_swap(done.rip) {
+            // `iretq` refused where to go on (`cpu` has it still).
+            let mut r = image(&m.cpu, cr3);
+            r[16].1 = Value::u64(0);
+            let set: Vec<_> = r[..20].iter().copied().chain(ring(3)).collect();
+            if let Err(msg) = v.runner.vm.set(&set) {
+                return Next::Stop(Err(fail(msg)));
             }
-            e.running.store((e.epoch.elapsed().as_nanos() as u64).max(1), Ordering::Relaxed);
-            let tv = std::time::Instant::now();
-            let exit = e.vm.run();
-            e.running.store(0, Ordering::Relaxed);
+            r[FP_AT..FP_AT + 17].iter_mut().for_each(|v| v.1 = UNKNOWN);
+            v.held = Some(r);
+            account(m);
+            return Next::Stop(Err(match exit {
+                VmExit::Exception { vector: 12 | 13, .. } => Fault::Unmapped { addr: 0, pc: m.cpu.pc },
+                _ => fail(format!("{exit:?} in the vector register switch")),
+            }));
+        }
+        if let VmExit::Exception { vector: PF, error, param, .. } = exit {
+            // Error code: bit 1 write, bit 4 instruction fetch.
+            let tp = std::time::Instant::now();
+            let ok = m.mem.guest_fault(param, error & 2 != 0, error & 16 != 0);
             if st {
-                super::stats::add(&super::stats::VM_NS, tv.elapsed().as_nanos() as u64);
+                super::stats::add(&super::stats::PF, 1);
+                super::stats::add(&super::stats::PF_NS, tp.elapsed().as_nanos() as u64);
             }
-            let exit = exit.map_err(fail)?;
-            let rip = match exit {
-                VmExit::Exception { rip, .. } | VmExit::Memory { rip, .. } | VmExit::Other { rip, .. } => rip,
-                VmExit::Canceled => e.vm.get(&[reg::RIP]).map_err(fail)?[0].0[0],
-            };
-            if in_swap(rip) {
-                if matches!(exit, VmExit::Canceled) {
-                    continue; // (let the switch finish)
+            if ok {
+                let mut job = Job { regs: [(0, Value::default()); REGS + 2], n: 0 };
+                let mut g = m.mem.gpt.borrow_mut();
+                let g = g.as_mut().unwrap();
+                if g.stale || v.tlb != g.generation {
+                    if st {
+                        super::stats::add(&super::stats::CR3, 1);
+                    }
+                    job.regs[0] = (reg::CR3, Value::u64(cr3));
+                    job.n = 1;
+                    v.tlb = g.settle();
+                } else if super::cpus() > 1 {
+                    // The fault made this processor forget the old entry;
+                    // the others may still have it.
+                    v.tlb = g.bump();
                 }
-                // `iretq` refused where to go on (`cpu` has it still).
-                take_saved(e);
-                let mut r = image(&m.cpu, cr3);
-                r[16].1 = Value::u64(0);
-                let set: Vec<_> = r[..20].iter().copied().chain(ring(3)).collect();
-                e.vm.set(&set).map_err(fail)?;
-                r[FP_AT..FP_AT + 17].iter_mut().for_each(|v| v.1 = UNKNOWN);
-                e.held = Some(r);
-                account(m);
-                return match exit {
-                    VmExit::Exception { vector: 12 | 13, .. } => Err(Fault::Unmapped { addr: 0, pc: m.cpu.pc }),
-                    _ => Err(fail(format!("{exit:?} in the vector register switch"))),
-                };
+                return Next::Again(job);
             }
-            take_saved(e);
-            match exit {
-                VmExit::Exception { vector: PF, error, param, .. } => {
-                    // Error code: bit 1 write, bit 4 instruction fetch.
-                    let tp = std::time::Instant::now();
-                    let ok = m.mem.guest_fault(param, error & 2 != 0, error & 16 != 0);
-                    if st {
-                        super::stats::add(&super::stats::PF, 1);
-                        super::stats::add(&super::stats::PF_NS, tp.elapsed().as_nanos() as u64);
+        }
+        let regs = match done.regs {
+            Some(r) => r,
+            None => match v.runner.saved() {
+                Ok(r) => r,
+                Err(msg) => return Next::Stop(Err(fail(msg))),
+            },
+        };
+        save(v, &regs, &mut m.cpu, cr3);
+        account(m);
+        let rip = done.rip;
+        Next::Stop(match exit {
+            VmExit::Exception { vector: PF, param, .. } => Err(Fault::Unmapped { addr: param, pc: m.cpu.pc }),
+            // (Rarely, the hypervisor hands over no instruction bytes:
+            // then they are read from memory.)
+            VmExit::Exception { vector: UD, ref bytes, .. } if bytes.starts_with(&[0x0f, 0x05]) || m.mem.read(rip, 1).is_ok_and(|w| w == 0x050f) => {
+                if st {
+                    super::stats::add(&super::stats::SVC, 1);
+                }
+                m.cpu.pc = rip + 2;
+                Ok(Exit::Svc(0))
+            }
+            VmExit::Exception { vector, ref bytes, .. } => {
+                let insn = bytes.iter().take(4).enumerate().fold(0u32, |a, (i, &b)| a | (b as u32) << (8 * i));
+                Err(match vector {
+                    // #GP and #SS: a bad address (non-canonical) or a privileged instruction.
+                    13 | 12 => Fault::Unmapped { addr: 0, pc: rip },
+                    _ => Fault::Undefined { pc: rip, insn },
+                })
+            }
+            VmExit::Canceled => {
+                if st {
+                    super::stats::add(&super::stats::CANCEL, 1);
+                }
+                Ok(Exit::Limit)
+            }
+            VmExit::Memory { gpa, gva, .. } => Err(fail(format!("guest-physical {gpa:#x} (virtual {gva:#x}) is not mapped, at {rip:#x}"))),
+            VmExit::Other { reason, .. } => Err(fail(format!("unexpected exit {reason:#x} at {rip:#x}"))),
+        })
+    }
+
+    fn launch(v: &mut Vcpu, job: Job) {
+        v.flight = Some(crate::frames::run_started());
+        let w = v.worker.as_ref().expect("a worker");
+        debug_assert_eq!(w.slot.state.load(Ordering::Relaxed), FREE);
+        // SAFETY: `FREE`: the cells are this thread's.
+        unsafe { *w.slot.job.get() = job };
+        w.slot.state.store(GO, Ordering::Release);
+        w.thread.unpark();
+    }
+
+    /// Run `m`'s thread on processor `i` (a free one), beside this thread,
+    /// for about `budget`. Until [`complete`], `m.cpu` is out of date.
+    pub fn start(i: usize, m: &mut Machine, budget: u64) -> Result<(), Fault> {
+        with(|e| {
+            let job = begin(e, i, m, budget)?;
+            launch(&mut e.cpus[i], job);
+            Ok(())
+        })
+    }
+
+    /// A processor whose run has ended; `after`: look at those behind it
+    /// first.
+    pub fn finished(after: usize) -> Option<usize> {
+        // (No engine, no runs: ARM programs do without the hypervisor.)
+        ENGINE.with(|e| {
+            let e = e.borrow();
+            let Some(Ok(e)) = e.as_ref() else { return None };
+            let n = e.cpus.len();
+            (1..=n).map(|k| (after + k) % n).find(|&i| {
+                let v = &e.cpus[i];
+                v.flight.is_some() && v.worker.as_ref().is_some_and(|w| w.slot.state.load(Ordering::Acquire) == DONE)
+            })
+        })
+    }
+
+    /// See to what the thread of `m` stopped for on processor `i` (which has
+    /// [`finished`]). `None`: only a page fault, it runs on already.
+    pub fn complete(i: usize, m: &mut Machine) -> Option<Result<Exit, Fault>> {
+        with(|e| {
+            let v = &mut e.cpus[i];
+            let slot = &v.worker.as_ref().expect("a worker").slot;
+            // SAFETY: `DONE`: the cells are this thread's.
+            let done = unsafe { std::mem::replace(&mut *slot.done.get(), Done { exit: Ok(VmExit::Canceled), rip: 0, regs: None, ran: 0 }) };
+            slot.state.store(FREE, Ordering::Release);
+            crate::frames::run_ended(v.flight.take().expect("a run"));
+            match end(e, i, m, done) {
+                Next::Stop(r) => Some(r),
+                Next::Again(job) => {
+                    call_back(e, m);
+                    launch(&mut e.cpus[i], job);
+                    None
+                }
+            }
+        })
+    }
+
+    impl Vcpu {
+        /// Make the run here, if there is one, end now.
+        fn stop(&self) {
+            let Some(w) = self.worker.as_ref().filter(|_| self.flight.is_some()) else { return };
+            while w.slot.state.load(Ordering::Acquire) != DONE {
+                self.runner.vm.canceler().cancel();
+                for _ in 0..500 {
+                    if w.slot.state.load(Ordering::Acquire) == DONE {
+                        break;
                     }
-                    if ok {
-                        continue;
-                    }
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    account(m);
-                    return Err(Fault::Unmapped { addr: param, pc: m.cpu.pc });
-                }
-                // (Rarely, the hypervisor hands over no instruction bytes:
-                // then they are read from memory.)
-                VmExit::Exception { vector: UD, ref bytes, rip, .. } if bytes.starts_with(&[0x0f, 0x05]) || m.mem.read(rip, 1).is_ok_and(|w| w == 0x050f) => {
-                    let ts = std::time::Instant::now();
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    if st {
-                        super::stats::add(&super::stats::SVC, 1);
-                        super::stats::add(&super::stats::SAVE_NS, ts.elapsed().as_nanos() as u64);
-                    }
-                    m.cpu.pc = rip + 2;
-                    account(m);
-                    return Ok(Exit::Svc(0));
-                }
-                VmExit::Exception { vector, rip, ref bytes, .. } => {
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    account(m);
-                    let insn = bytes.iter().take(4).enumerate().fold(0u32, |a, (i, &b)| a | (b as u32) << (8 * i));
-                    return Err(match vector {
-                        // #GP and #SS: a bad address (non-canonical) or a privileged instruction.
-                        13 | 12 => Fault::Unmapped { addr: 0, pc: rip },
-                        _ => Fault::Undefined { pc: rip, insn },
-                    });
-                }
-                VmExit::Canceled => {
-                    if st {
-                        super::stats::add(&super::stats::CANCEL, 1);
-                    }
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    account(m);
-                    return Ok(Exit::Limit);
-                }
-                VmExit::Memory { gpa, gva, rip, .. } => {
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    return Err(fail(format!("guest-physical {gpa:#x} (virtual {gva:#x}) is not mapped, at {rip:#x}")));
-                }
-                VmExit::Other { reason, rip } => {
-                    save(e, &mut m.cpu, cr3).map_err(fail)?;
-                    return Err(fail(format!("unexpected exit {reason:#x} at {rip:#x}")));
+                    std::hint::spin_loop();
                 }
             }
         }
+    }
+
+    /// Make the run on processor `i` end now.
+    pub fn recall(i: usize) {
+        with(|e| e.cpus[i].stop())
+    }
+
+    /// Stop the other threads of `m`'s program whose processors may still
+    /// use pages it had before something changed.
+    fn call_back(e: &Engine, m: &Machine) {
+        let g = m.mem.gpt.borrow();
+        let Some(g) = g.as_ref() else { return };
+        let its = |v: &&Vcpu| v.flight.is_some() && v.tlb < g.down && v.held.as_ref().is_some_and(|h| h[CR3_AT].1 == Value::u64(g.cr3()));
+        for v in e.cpus.iter().filter(its) {
+            if super::stats::on() {
+                super::stats::add_op("processor", "call back", 0);
+            }
+            v.stop();
+        }
+    }
+
+    /// After something was done for a thread of `m`: no other thread of the
+    /// program may go on with pages that are no longer its.
+    pub fn sync(m: &Machine) {
+        let down = m.mem.gpt.borrow_mut().as_mut().is_some_and(|g| {
+            let was = g.down;
+            g.settle();
+            g.down != was
+        });
+        if down {
+            with(|e| call_back(e, m))
+        }
+    }
+
+    /// A free processor for `cpu`'s thread: the one that has its vector
+    /// registers, or one that has nobody's.
+    pub fn free(cpu: &Cpu) -> Option<usize> {
+        with(|e| {
+            let free = |v: &&Vcpu| v.flight.is_none();
+            let at = |v: Option<&Vcpu>| v.map(|v| v.runner.vm.index() as usize);
+            at(e.cpus.iter().filter(free).find(|v| cpu.fp_parked != 0 && v.held_fp == cpu.fp_parked || cpu.fp_in_vm && cpu.vcpu as u32 == v.runner.vm.index()))
+                .or_else(|| at(e.cpus.iter().filter(free).find(|v| v.held_fp == 0)))
+                .or_else(|| at(e.cpus.iter().find(free)))
+        })
+    }
+
+    /// Is any run going on (or ended and not completed)?
+    pub fn flying() -> usize {
+        ENGINE.with(|e| e.borrow().as_ref().map_or(0, |e| e.as_ref().map_or(0, |e| e.cpus.iter().filter(|v| v.flight.is_some()).count())))
+    }
+
+    /// Wait until a run has ended, for `ns` at most, or until the window or
+    /// the network has something.
+    pub fn wait(ns: u64) {
+        let t = std::time::Instant::now();
+        let mut n = 0u32;
+        loop {
+            if finished(0).is_some() {
+                return;
+            }
+            let e = t.elapsed().as_nanos() as u64;
+            if e >= ns {
+                return;
+            }
+            if e > 40_000 && ns - e >= 1_000_000 {
+                break;
+            }
+            n += 1;
+            if n % 64 == 0 && e > 40_000 {
+                std::thread::yield_now();
+            }
+            std::hint::spin_loop();
+        }
+        ASLEEP.store(true, Ordering::SeqCst);
+        if finished(0).is_none() {
+            crate::hostgl::wait(ns - t.elapsed().as_nanos().min(ns as u128) as u64);
+        }
+        ASLEEP.store(false, Ordering::SeqCst);
+    }
+
+    thread_local! {
+        /// With several processors the guest's clock goes with the host's
+        /// counter: the counter and the clock at one moment.
+        static ANCHOR: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// The guest's clock is `mono` now. (Only while nothing runs: programs
+    /// read the clock at any time.)
+    pub fn set_clock(mono: u64, wall: u64) {
+        ANCHOR.set((tsc(), mono));
+        if ENGINE.with(|e| e.borrow().is_some()) {
+            show_clock(wall);
+        }
+    }
+
+    /// Tell programs how to compute the time.
+    pub fn show_clock(wall: u64) {
+        let (t, mono) = ANCHOR.get();
+        with(|e| {
+            crate::vdso::set_now(mono, wall);
+            crate::vdso::enter(t.wrapping_add(e.cpus[0].tsc_offset), e.tick);
+        })
+    }
+
+    /// The guest's clock (see [`set_clock`]).
+    pub fn clock() -> u64 {
+        let (t, mono) = ANCHOR.get();
+        mono + ((tsc().saturating_sub(t) as u128 * tick() as u128) >> 32) as u64
     }
 }
 
 #[cfg(windows)]
-pub use imp::{park_fp, run, sync_fp};
+pub use imp::{clock, complete, done_event, finished, flying, free, park_fp, recall, run, set_clock, show_clock, start, sync, sync_fp, wait};
+
+/// How many virtual processors programs run on (`HF_CPUS`, 1 to 8).
+pub fn cpus() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        // (Moving threads between processors needs the switch.)
+        let one = !cfg!(windows) || std::env::var("HF_FXSWAP").as_deref() == Ok("0");
+        let n = std::env::var("HF_CPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        // (One of the host's is for HyperFluid itself.)
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if one { 1 } else { n.clamp(1, 8).min(host.max(2) - 1) }
+    })
+}
+
+#[cfg(not(windows))]
+mod none {
+    use super::*;
+    pub fn start(_: usize, _: &mut Machine, _: u64) -> Result<(), Fault> {
+        unreachable!()
+    }
+    pub fn complete(_: usize, _: &mut Machine) -> Option<Result<Exit, Fault>> {
+        None
+    }
+    pub fn finished(_: usize) -> Option<usize> {
+        None
+    }
+    pub fn free(_: &Cpu) -> Option<usize> {
+        None
+    }
+    pub fn flying() -> usize {
+        0
+    }
+    pub fn recall(_: usize) {}
+    pub fn wait(_: u64) {}
+    pub fn sync(_: &Machine) {}
+    pub fn set_clock(_: u64, _: u64) {}
+    pub fn show_clock(_: u64) {}
+    pub fn clock() -> u64 {
+        0
+    }
+}
+#[cfg(not(windows))]
+pub use none::*;
 
 #[cfg(not(windows))]
 pub fn sync_fp(_: &mut crate::machine::Cpu) {}

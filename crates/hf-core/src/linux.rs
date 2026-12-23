@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
+mod smp;
 mod more;
 mod trace;
 use std::path::PathBuf;
@@ -364,11 +365,18 @@ struct Thread {
     fds: Option<Vec<Option<crate::vfs::Fd>>>,
     /// The number of its current (or last) wait, see [`crate::waits`].
     wait: u64,
+    /// It is on a processor right now (see [`smp`]).
+    flying: bool,
 }
 
 impl Thread {
+    /// Could it be given a processor?
+    fn ready(&self) -> bool {
+        self.state.runnable() && !self.flying
+    }
+
     fn new(tid: u64, cpu: Cpu, clear_tid: u64, mask: u64) -> Self {
-        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false, fds: None, wait: 0 }
+        Self { tid, cpu, clear_tid, state: TState::Runnable, mask, pending: 0, alt: AltStack::default(), saved_mask: None, timed_out: false, fds: None, wait: 0, flying: false }
     }
 }
 
@@ -496,6 +504,8 @@ pub struct Process {
     ended: Option<Term>,
     cred: Cred,
     // ---- shared
+    /// Threads on several processors.
+    smp: smp::Smp,
     procs: Vec<Parked>,
     /// What blocked threads wait for.
     waits: Waits,
@@ -862,6 +872,7 @@ impl Process {
             trace: false,
             ram,
             slice_used: 0,
+            smp: Default::default(),
             urgent_run: 0,
             turn: [(PID, 0); 2],
             low_wait: 0,
@@ -1378,6 +1389,7 @@ impl Process {
         };
         let th = &mut threads[t];
         th.state = TState::Runnable;
+        self.smp.woke = true;
         let cpu = if t == cur { &mut m.cpu } else { &mut th.cpu };
         match wake {
             Wake::Rerun => cpu.pc -= cpu.syscall_len(),
@@ -1808,7 +1820,7 @@ impl Process {
             }
             let Some(k) = self.proc_at(pid) else { continue };
             let threads = k.map_or(&self.threads, |k| &self.procs[k].threads);
-            if let Some(t) = threads.iter().position(|t| t.tid == tid && t.state.runnable()) {
+            if let Some(t) = threads.iter().position(|t| t.tid == tid && t.ready()) {
                 self.waits.urgent_ran(i);
                 return Some((k, t));
             }
@@ -1824,7 +1836,7 @@ impl Process {
         let find = |s: &Self, k: Option<usize>, r: std::ops::Range<usize>| {
             let (pid, threads) = k.map_or((s.pid, &s.threads), |k| (s.procs[k].pid, &s.procs[k].threads));
             let behind = s.in_background(pid);
-            let ready = |t: &Thread| t.state.runnable() && (s.waits.prio(t.tid).background(behind) && !crate::waits::lifted(pid, t.tid)) == low;
+            let ready = |t: &Thread| t.ready() && (s.waits.prio(t.tid).background(behind) && !crate::waits::lifted(pid, t.tid)) == low;
             let mut r = r.start.min(threads.len())..r.end.min(threads.len());
             r.find(|&t| ready(&threads[t])).map(|t| (k, t))
         };
@@ -1914,6 +1926,7 @@ impl Process {
     /// End the running process. The first process ending ends the run;
     /// any other becomes a zombie until its parent reaps it with `wait4`.
     fn exit_process(&mut self, how: Term) -> Flow {
+        self.land(self.pid);
         self.drop_timers(self.pid);
         self.boot_done |= self.exe.ends_with("/bootanimation");
         if self.pid == PID {
@@ -1976,6 +1989,7 @@ impl Process {
         if self.procs[k].ended.is_some() {
             return Flow::Ret(0);
         }
+        self.land(pid);
         self.swap_proc(k);
         let f = self.exit_process(Term::Sig(sig));
         if matches!(f, Flow::Signal(_)) {
@@ -1993,7 +2007,7 @@ impl Process {
             }
             if let TState::Futex { addr: a, bitset: b, .. } = self.threads[t].state {
                 if a == addr && b & bitset != 0 {
-                    self.threads[t].state = TState::Runnable;
+                    self.threads[t].state = TState::Runnable; self.smp.woke = true;
                     self.set_ret(t, 0);
                     woken += 1;
                 }
@@ -2008,7 +2022,7 @@ impl Process {
                     }
                     if let TState::Futex { addr: a, bitset: b, .. } = p.threads[t].state {
                         if b & bitset != 0 && p.m.mem.shared_key(a) == Some(key) {
-                            p.threads[t].state = TState::Runnable;
+                            p.threads[t].state = TState::Runnable; self.smp.woke = true;
                             self.waits.runnable.insert(p.pid);
                             if t == p.cur {
                                 p.m.cpu.x[0] = 0;
@@ -2031,7 +2045,7 @@ impl Process {
         for t in 0..self.threads.len() {
             if let TState::Futex { addr, .. } = self.threads[t].state {
                 if self.m.mem.shared_key(addr).is_some() {
-                    self.threads[t].state = TState::Runnable;
+                    self.threads[t].state = TState::Runnable; self.smp.woke = true;
                     self.set_ret(t, 0);
                 }
             }
@@ -2040,7 +2054,7 @@ impl Process {
             for t in 0..p.threads.len() {
                 if let TState::Futex { addr, .. } = p.threads[t].state {
                     if p.m.mem.shared_key(addr).is_some() {
-                        p.threads[t].state = TState::Runnable;
+                        p.threads[t].state = TState::Runnable; self.smp.woke = true;
                         self.waits.runnable.insert(p.pid);
                         if t == p.cur {
                             p.m.cpu.x[0] = 0;
@@ -2057,6 +2071,9 @@ impl Process {
 
     /// Run until the guest exits, stops, faults, or `budget` instructions retire.
     pub fn run(&mut self, out: &mut dyn Write, mut budget: u64) -> Result<Outcome, Fault> {
+        if crate::hv::cpus() > 1 {
+            return self.run_smp(out, budget);
+        }
         loop {
             if budget == 0 {
                 return Ok(Outcome::Stopped(Exit::Limit));
@@ -2083,33 +2100,13 @@ impl Process {
                     self.slice_used += ran;
                     budget = budget.saturating_sub(ran);
                     self.clock.set(self.clock.get() + ran * NS_PER_INSN);
-                    match res {
-                        Ok(Exit::Limit) => {
-                            self.schedule();
-                            continue;
-                        }
-                        Ok(Exit::Svc(_)) => {
-                            let tr = trace_tid(self.tid());
-                            let (nr, a0, a1, pc) = (self.m.cpu.x[0], self.m.cpu.x[7], self.m.cpu.x[6], self.m.cpu.pc);
-                            let t0 = crate::hv::stats::on().then(std::time::Instant::now);
-                            let flow = self.syscall(out);
-                            if let Some(t0) = t0 {
-                                let failed = matches!(flow, Flow::Ret(r) if r < 0);
-                                crate::hv::stats::syscall(nr + if failed { 512 } else { 0 }, t0.elapsed().as_nanos() as u64);
-                            }
-                            if tr {
-                                let r = match &flow { Flow::Ret(r) | Flow::Yield(r) => r.to_string(), Flow::Switch => "block".into(), _ => "other".into() };
-                                eprintln!("[sys {}] nr {nr} ({a0:#x}, {a1:#x}) pc {pc:#x} -> {r}", self.tid());
-                            }
-                            flow
-                        }
-                        Err(f) => match self.fault(f) {
-                            Some(flow) => flow,
-                            None => return Err(f),
-                        },
-                        // A trap in a child process kills just that process.
-                        Ok(_) if self.pid != PID => self.exit_process(Term::Sig(SIGTRAP as i32)),
-                        Ok(other) => return Ok(Outcome::Stopped(other)),
+                    if matches!(res, Ok(Exit::Limit)) {
+                        self.schedule();
+                        continue;
+                    }
+                    match self.stopped(out, res) {
+                        Ok(flow) => flow,
+                        Err(end) => return end,
                     }
                 }
             };
@@ -2144,6 +2141,34 @@ impl Process {
                 }
             }
         }
+    }
+
+    /// See to what the running thread stopped for; an error ends the run.
+    fn stopped(&mut self, out: &mut dyn Write, res: Result<Exit, Fault>) -> Result<Flow, Result<Outcome, Fault>> {
+        Ok(match res {
+            Ok(Exit::Svc(_)) => {
+                let tr = trace_tid(self.tid());
+                let (nr, a0, a1, pc) = (self.m.cpu.x[0], self.m.cpu.x[7], self.m.cpu.x[6], self.m.cpu.pc);
+                let t0 = crate::hv::stats::on().then(std::time::Instant::now);
+                let flow = self.syscall(out);
+                if let Some(t0) = t0 {
+                    let failed = matches!(flow, Flow::Ret(r) if r < 0);
+                    crate::hv::stats::syscall(nr + if failed { 512 } else { 0 }, t0.elapsed().as_nanos() as u64);
+                }
+                if tr {
+                    let r = match &flow { Flow::Ret(r) | Flow::Yield(r) => r.to_string(), Flow::Switch => "block".into(), _ => "other".into() };
+                    eprintln!("[sys {}] nr {nr} ({a0:#x}, {a1:#x}) pc {pc:#x} -> {r}", self.tid());
+                }
+                flow
+            }
+            Err(f) => match self.fault(f) {
+                Some(flow) => flow,
+                None => return Err(Err(f)),
+            },
+            // A trap in a child process kills just that process.
+            Ok(_) if self.pid != PID => self.exit_process(Term::Sig(SIGTRAP as i32)),
+            Ok(other) => return Err(Ok(Outcome::Stopped(other))),
+        })
     }
 
     // ---------------------------------------------------------- signals
@@ -3253,9 +3278,14 @@ impl Process {
             nr::FLOCK => r(self.vfs.fd(fd).map(|_| 0)),
             // One CPU runs every thread: a barrier across threads already
             // holds. QUERY reports the commands that are "supported".
+            // (On several, stopping those that run is one.)
             nr::MEMBARRIER => Flow::Ret(match a[0] {
                 0 => 1 | 8 | 16 | 32 | 64, // GLOBAL, PRIVATE_EXPEDITED (+REGISTER), SYNC_CORE (+REGISTER)
-                _ => 0,
+                16 | 64 => 0,
+                _ => {
+                    self.stop_all();
+                    0
+                }
             }),
             nr::GETRUSAGE => {
                 // struct rusage: user and system time, the rest zero.
@@ -4974,9 +5004,14 @@ impl Process {
                     Ok(v) => (v, self.tid() as u32),
                     Err(e) => return Flow::Ret(-e),
                 };
-                let set = |s: &mut Self, v: u32| s.write_bytes(addr, &v.to_le_bytes());
+                // (If the owner lets go meanwhile, start over.)
+                let set = |s: &mut Self, v: u32| s.m.mem.swap32(addr, cur, v).map_err(|_| EFAULT);
                 if cur & TID_MASK == 0 {
-                    return Flow::Ret(set(self, me | cur & WAITERS).map_or_else(|e| -e, |_| 0));
+                    return match set(self, me | cur & WAITERS) {
+                        Ok(true) => Flow::Ret(0),
+                        Ok(false) => self.futex(a),
+                        Err(e) => Flow::Ret(-e),
+                    };
                 }
                 if cur & TID_MASK == me {
                     return Flow::Ret(-EDEADLK);
@@ -4990,8 +5025,10 @@ impl Process {
                     Ok(t) => t.map(|ns| ns.saturating_sub(self.clock_ns(clock) - self.clock.get())),
                     Err(e) => return Flow::Ret(-e),
                 };
-                if let Err(e) = set(self, cur | WAITERS) {
-                    return Flow::Ret(-e);
+                match set(self, cur | WAITERS) {
+                    Ok(true) => {}
+                    Ok(false) => return self.futex(a),
+                    Err(e) => return Flow::Ret(-e),
                 }
                 self.park(TState::Futex { addr, bitset: u32::MAX, deadline })
             }
@@ -5049,6 +5086,7 @@ impl Process {
             });
         }
         self.threads.push(th);
+        self.smp.woke = true;
         Flow::Ret(tid as i64)
     }
 
@@ -5151,6 +5189,7 @@ impl Process {
             None => *sigpend |= bit(sig),
         }
         self.waits.poked.push(pid);
+        self.nudge(pid);
         Flow::Ret(0)
     }
 
@@ -5217,6 +5256,7 @@ impl Process {
             ended: None,
             cred: self.cred.clone(),
         });
+        self.smp.woke = true;
         Flow::Ret(pid as i64)
     }
 
@@ -6216,6 +6256,7 @@ impl Process {
             ENOEXEC
         })?;
         // Point of no return: replace the address space and all threads.
+        self.land(self.pid);
         self.retired_other += self.m.retired;
         self.m = new.m;
         let mut thread = Thread::new(self.pid, self.m.cpu.clone(), 0, self.cur_mask());

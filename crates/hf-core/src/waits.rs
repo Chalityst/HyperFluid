@@ -48,6 +48,11 @@ pub fn changed(key: Key) {
     });
 }
 
+/// Did anything change that [`take_changed`] will tell?
+pub fn any_changed() -> bool {
+    CHANGED.with(|c| !c.borrow().is_empty())
+}
+
 /// As [`changed`], and what its waiters depend on may be different now (a
 /// timer was set, an epoll set got another member).
 pub fn reshaped(key: Key) {

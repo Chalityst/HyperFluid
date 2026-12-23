@@ -231,15 +231,23 @@ mod win {
         Ok(())
     }
 
-    /// A partition with one virtual processor.
+    /// A partition, and one of its virtual processors (which `set`, `get` and
+    /// `run` are about).
     pub struct Vm {
         a: &'static Api,
         part: Handle,
+        vp: u32,
+        /// Deletes the partition when dropped.
+        owner: bool,
     }
+
+    // SAFETY: the platform's calls may come from any thread; a processor's
+    // registers and runs are used by one thread at a time (see `hv`).
+    unsafe impl Send for Vm {}
 
     /// Stops a running [`Vm::run`] from another thread (time slices).
     #[derive(Clone, Copy)]
-    pub struct Canceler(usize);
+    pub struct Canceler(usize, u32);
 
     // SAFETY: WHvCancelRunVirtualProcessor is meant to be called from
     // another thread; the handle is only used for that.
@@ -273,29 +281,46 @@ mod win {
     impl Canceler {
         pub fn cancel(&self) {
             if let Ok(a) = api() {
-                unsafe { (a.cancel_vp)(self.0 as Handle, 0, 0) };
+                unsafe { (a.cancel_vp)(self.0 as Handle, self.1, 0) };
             }
         }
     }
 
     impl Vm {
         pub fn new() -> Result<Vm, String> {
+            Self::with_processors(1)
+        }
+
+        /// A partition with `n` virtual processors; this is the first one's.
+        pub fn with_processors(n: u32) -> Result<Vm, String> {
             available()?;
             let a = api()?;
             let mut part: Handle = std::ptr::null_mut();
             check("WHvCreatePartition", unsafe { (a.create_partition)(&mut part) })?;
-            let vm = Vm { a, part };
-            let one = 1u32;
+            let vm = Vm { a, part, vp: 0, owner: true };
             // WHvPartitionPropertyCodeProcessorCount
-            vm.property(0x1fff, &one as *const u32 as *const c_void, 4)?;
+            vm.property(0x1fff, &n as *const u32 as *const c_void, 4)?;
             // ExtendedVmExits: ExceptionExit (bit 2).
             let ext = 1u64 << 2;
             vm.property(0x1, &ext as *const u64 as *const c_void, 8)?;
             check("WHvSetupPartition", unsafe { (a.setup_partition)(part) })?;
             // ExceptionExitBitmap: after setup.
             vm.property(0x2, &EXCEPTIONS as *const u64 as *const c_void, 8)?;
-            check("WHvCreateVirtualProcessor", unsafe { (a.create_vp)(part, 0, 0) })?;
+            for i in 0..n {
+                check("WHvCreateVirtualProcessor", unsafe { (a.create_vp)(part, i, 0) })?;
+            }
             Ok(vm)
+        }
+
+        /// Processor `vp` of the same partition. The first one's [`Vm`] has to
+        /// outlive it.
+        pub fn processor(&self, vp: u32) -> Vm {
+            Vm { a: self.a, part: self.part, vp, owner: false }
+        }
+
+        /// Which processor this is.
+        pub fn index(&self) -> u32 {
+            self.vp
         }
 
         fn property(&self, code: u32, p: *const c_void, size: u32) -> Result<(), String> {
@@ -303,7 +328,7 @@ mod win {
         }
 
         pub fn canceler(&self) -> Canceler {
-            Canceler(self.part as usize)
+            Canceler(self.part as usize, self.vp)
         }
 
         pub fn mapper(&self) -> Mapper {
@@ -337,7 +362,7 @@ mod win {
             for (k, r) in regs.iter().enumerate() {
                 (names[k], vals[k]) = *r;
             }
-            check("WHvSetVirtualProcessorRegisters", unsafe { (self.a.set_regs)(self.part, 0, names.as_ptr(), n as u32, vals.as_ptr()) })
+            check("WHvSetVirtualProcessorRegisters", unsafe { (self.a.set_regs)(self.part, self.vp, names.as_ptr(), n as u32, vals.as_ptr()) })
         }
 
         pub fn get(&self, names: &[u32]) -> Result<Vec<Value>, String> {
@@ -349,7 +374,7 @@ mod win {
         /// As [`Vm::get`], into `vals` (one for each name).
         pub fn get_into(&self, names: &[u32], vals: &mut [Value]) -> Result<(), String> {
             assert_eq!(names.len(), vals.len());
-            check("WHvGetVirtualProcessorRegisters", unsafe { (self.a.get_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_mut_ptr()) })
+            check("WHvGetVirtualProcessorRegisters", unsafe { (self.a.get_regs)(self.part, self.vp, names.as_ptr(), names.len() as u32, vals.as_mut_ptr()) })
         }
 
         /// Ring-3 long mode with page tables at `cr3`; the GDT, IDT and TSS
@@ -381,7 +406,7 @@ mod win {
             #[repr(C, align(16))]
             struct Ctx([u8; 256]);
             let mut c = Ctx([0; 256]);
-            check("WHvRunVirtualProcessor", unsafe { (self.a.run_vp)(self.part, 0, c.0.as_mut_ptr() as *mut c_void, 256) })?;
+            check("WHvRunVirtualProcessor", unsafe { (self.a.run_vp)(self.part, self.vp, c.0.as_mut_ptr() as *mut c_void, 256) })?;
             let b = &c.0;
             let u32_at = |k: usize| u32::from_le_bytes(b[k..k + 4].try_into().unwrap());
             let u64_at = |k: usize| u64::from_le_bytes(b[k..k + 8].try_into().unwrap());
@@ -403,7 +428,9 @@ mod win {
 
     impl Drop for Vm {
         fn drop(&mut self) {
-            unsafe { (self.a.delete_partition)(self.part) };
+            if self.owner {
+                unsafe { (self.a.delete_partition)(self.part) };
+            }
         }
     }
 }

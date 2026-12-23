@@ -38,6 +38,8 @@ pub struct Cpu {
     /// hypervisor's processor (reading them on every exit is costly).
     /// [`Machine::sync_fp`] fetches them.
     pub fp_in_vm: bool,
+    /// ... and in which of its processors.
+    pub vcpu: u8,
     /// x86-64: not 0 when `vr` and `fpcr` are stale and the true values
     /// were set aside by the hypervisor layer under this number (see
     /// [`crate::hv`]).
