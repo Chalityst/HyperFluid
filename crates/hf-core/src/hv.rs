@@ -467,6 +467,9 @@ mod imp {
         })) {
             unsafe { vm.map(p, gpa, size as u64, crate::whp::MAP_R | crate::whp::MAP_W | crate::whp::MAP_X)? };
         }
+        if !vm.start_time() && n > 1 {
+            return Err("this Windows can't run several processors (HF_CPUS=1 works)".into());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let mut cpus = Vec::new();
         for i in 0..n {
@@ -547,6 +550,10 @@ mod imp {
     impl Drop for Engine {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            if super::stats::on() {
+                let now: Vec<_> = self.cpus.iter().map(|v| tsc_offset(&v.runner.vm).map_or(0, |o| o.wrapping_sub(v.tsc_offset) as i64)).collect();
+                eprintln!("[hv] the processors' counters moved by {now:?} ticks");
+            }
             // The partition goes after the runs in it.
             for v in &self.cpus {
                 if let Some(w) = v.worker.as_ref().filter(|_| v.flight.is_some()) {
@@ -1072,8 +1079,13 @@ mod imp {
 
     /// Tell programs how to compute the time.
     pub fn show_clock(wall: u64) {
-        let (t, mono) = ANCHOR.get();
         with(|e| {
+            // (From now on: the processors' counters may have begun after
+            // the moment kept so far.)
+            let t = tsc();
+            let (t0, mono) = ANCHOR.get();
+            let mono = mono + ((t.saturating_sub(t0) as u128 * e.tick as u128) >> 32) as u64;
+            ANCHOR.set((t, mono));
             crate::vdso::set_now(mono, wall);
             crate::vdso::enter(t.wrapping_add(e.cpus[0].tsc_offset), e.tick);
         })

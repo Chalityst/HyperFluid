@@ -162,6 +162,7 @@ mod win {
         get_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *mut Value) -> Hresult,
         set_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *const Value) -> Hresult,
         /// (Not in the first versions of the platform.)
+        resume_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
         advise: Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>,
     }
 
@@ -200,6 +201,10 @@ mod win {
                 cancel_vp: f!("WHvCancelRunVirtualProcessor"),
                 get_regs: f!("WHvGetVirtualProcessorRegisters"),
                 set_regs: f!("WHvSetVirtualProcessorRegisters"),
+                resume_time: {
+                    // SAFETY: as above; null becomes None.
+                    unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle) -> Hresult>>(GetProcAddress(dll, c"WHvResumePartitionTime".as_ptr() as *const u8)) }
+                },
                 advise: {
                     // SAFETY: as above; null becomes None.
                     unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>>(GetProcAddress(dll, c"WHvAdviseGpaRange".as_ptr() as *const u8)) }
@@ -316,6 +321,12 @@ mod win {
         /// outlive it.
         pub fn processor(&self, vp: u32) -> Vm {
             Vm { a: self.a, part: self.part, vp, owner: false }
+        }
+
+        /// Start the partition's time (its processors' counters), which else
+        /// stands still until it first runs. False if this Windows can't.
+        pub fn start_time(&self) -> bool {
+            self.a.resume_time.is_some_and(|f| unsafe { f(self.part) } >= 0)
         }
 
         /// Which processor this is.

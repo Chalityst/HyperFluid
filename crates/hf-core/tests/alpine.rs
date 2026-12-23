@@ -105,3 +105,19 @@ fn shell_pipelines_signals_fork_and_exec() {
         }
     });
 }
+
+/// The clock goes on while a program is busy, and jumps over a sleep.
+#[test]
+fn the_clock_goes_with_busy_programs() {
+    alone(|| {
+        let Some(root) = root() else { return };
+        let t = std::time::Instant::now();
+        let script = "date +%s; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; date +%s; sleep 100; date +%s";
+        let (r, out) = busybox(&root, &["sh", "-c", script]);
+        assert!(matches!(r, Outcome::Exited(0)), "{r:?}: {out}");
+        let v: Vec<u64> = out.lines().map(|l| l.trim().parse().unwrap()).collect();
+        let host = t.elapsed().as_secs();
+        assert!(v[1] - v[0] >= host / 3 && v[1] - v[0] <= host + 1, "{v:?} in {host} s");
+        assert!((100..110).contains(&(v[2] - v[1])), "{v:?}");
+    });
+}

@@ -151,6 +151,9 @@ impl Process {
             self.smp.used[i] = 0;
             self.go(i, out, budget)?;
             self.smp.woke = true; // (there may be more)
+            if i == hv::cpus() {
+                break; // (that took a while: look at everything else)
+            }
         }
         Ok(())
     }

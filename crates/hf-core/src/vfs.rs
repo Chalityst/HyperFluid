@@ -2,7 +2,7 @@
 //!
 //! Guest paths are resolved against a host directory (the guest's `/`).
 //! `..` can never climb above that root. A few device nodes are virtual:
-//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
+//! `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random` and `/dev/hw_random`.
 //! Without a root, only the virtual devices exist.
 
 use std::cell::{Cell, RefCell};
@@ -639,7 +639,7 @@ fn device(path: &str) -> Option<Dev> {
         "/dev/kmsg" => Some(Dev::Kmsg),
         // ftrace markers (atrace): accepted and dropped.
         "/sys/kernel/tracing/trace_marker" | "/sys/kernel/debug/tracing/trace_marker" => Some(Dev::Null),
-        "/dev/urandom" | "/dev/random" => Some(Dev::Random),
+        "/dev/urandom" | "/dev/random" | "/dev/hw_random" => Some(Dev::Random),
         "/dev/dma_heap/system" => Some(Dev::Heap),
         _ => None,
     }
