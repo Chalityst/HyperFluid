@@ -212,6 +212,8 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
         Some("image") => cmd_image(&args[1..]),
+        #[cfg(windows)]
+        Some("linux") => hf_core::linuxvm::main(&args[1..]).map(|_| 0),
         Some("hv") => {
             #[cfg(windows)]
             let r = hf_core::whp::self_test().map(|r| print!("Windows Hypervisor Platform: working\n{r}"));

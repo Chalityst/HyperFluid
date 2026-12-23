@@ -56,6 +56,8 @@ pub mod vdso;
 pub mod vfs;
 pub mod waits;
 pub mod watch;
+#[cfg(windows)]
+pub mod linuxvm;
 pub mod whp;
 
 pub use machine::{Cpu, Exit, Fault, Machine};

@@ -317,6 +317,45 @@ mod win {
             Ok(vm)
         }
 
+        /// A whole computer for a guest with its own kernel (see
+        /// [`crate::linuxvm`]): local APICs are the hypervisor's, exceptions
+        /// stay inside. `cpuid` are the answers to change: leaf, then
+        /// eax, ebx, ecx, edx.
+        pub fn computer(n: u32, cpuid: &[(u32, [u32; 4])]) -> Result<Vm, String> {
+            available()?;
+            let a = api()?;
+            let mut part: Handle = std::ptr::null_mut();
+            check("WHvCreatePartition", unsafe { (a.create_partition)(&mut part) })?;
+            let vm = Vm { a, part, vp: 0, owner: true };
+            vm.property(0x1fff, &n as *const u32 as *const c_void, 4)?;
+            // WHvPartitionPropertyCodeLocalApicEmulationMode: xAPIC
+            let apic = 1u32;
+            vm.property(0x1005, &apic as *const u32 as *const c_void, 4)?;
+            // WHvPartitionPropertyCodeCpuidResultList
+            let list: Vec<[u32; 8]> = cpuid.iter().map(|(f, r)| [*f, 0, 0, 0, r[0], r[1], r[2], r[3]]).collect();
+            if !list.is_empty() {
+                vm.property(0x1004, list.as_ptr() as *const c_void, (list.len() * 32) as u32)?;
+            }
+            check("WHvSetupPartition", unsafe { (a.setup_partition)(part) })?;
+            for i in 0..n {
+                check("WHvCreateVirtualProcessor", unsafe { (a.create_vp)(part, i, 0) })?;
+            }
+            Ok(vm)
+        }
+
+        /// A number the platform tells about this PC (`WHV_CAPABILITY_CODE`).
+        pub fn capability(code: u32) -> Result<u64, String> {
+            let (a, mut v, mut n) = (api()?, 0u64, 0u32);
+            check("WHvGetCapability", unsafe { (a.get_capability)(code, &mut v as *mut u64 as *mut c_void, 8, &mut n) })?;
+            Ok(v)
+        }
+
+        /// Run until the guest stops; what for is in `c`
+        /// (`WHV_RUN_VP_EXIT_CONTEXT`).
+        pub fn run_raw(&self, c: &mut [u64; 32]) -> Result<(), String> {
+            check("WHvRunVirtualProcessor", unsafe { (self.a.run_vp)(self.part, self.vp, c.as_mut_ptr() as *mut c_void, 256) })
+        }
+
         /// Processor `vp` of the same partition. The first one's [`Vm`] has to
         /// outlive it.
         pub fn processor(&self, vp: u32) -> Vm {
