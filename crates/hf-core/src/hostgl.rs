@@ -309,6 +309,38 @@ mod win {
     type SwapInterval = unsafe extern "system" fn(Handle, i32) -> u32;
     type GetProc = unsafe extern "system" fn(*const u8) -> *const c_void;
 
+    type BlobSet = unsafe extern "system" fn(*const u8, isize, *const u8, isize);
+    type BlobGet = unsafe extern "system" fn(*const u8, isize, *mut u8, isize) -> isize;
+    type SetBlobCache = unsafe extern "system" fn(Handle, BlobSet, BlobGet);
+
+    /// ANGLE has compiled something: keep it (see [`crate::shaders`]).
+    unsafe extern "system" fn blob_set(key: *const u8, klen: isize, value: *const u8, vlen: isize) {
+        if key.is_null() || value.is_null() || klen <= 0 || vlen <= 0 {
+            return;
+        }
+        // SAFETY: ANGLE's buffers, of these lengths, alive during the call.
+        let (k, v) = unsafe { (std::slice::from_raw_parts(key, klen as usize), std::slice::from_raw_parts(value, vlen as usize)) };
+        crate::shaders::with(|c| c.set(k, v));
+    }
+
+    /// The size of the value for `key` (0: none), copied if it fits.
+    unsafe extern "system" fn blob_get(key: *const u8, klen: isize, value: *mut u8, vlen: isize) -> isize {
+        if key.is_null() || klen <= 0 {
+            return 0;
+        }
+        // SAFETY: as in `blob_set`.
+        let k = unsafe { std::slice::from_raw_parts(key, klen as usize) };
+        crate::shaders::with(|c| {
+            let Some(v) = c.get(k) else { return 0 };
+            if !value.is_null() && v.len() as isize <= vlen {
+                // SAFETY: the buffer holds `vlen` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), value, v.len()) };
+            }
+            v.len() as isize
+        })
+        .unwrap_or(0)
+    }
+
     struct Egl {
         initialize: Initialize,
         choose_config: ChooseConfig,
@@ -404,6 +436,11 @@ mod win {
                 let (mut ma, mut mi) = (0, 0);
                 if dpy.is_null() || (egl.initialize)(dpy, &mut ma, &mut mi) == 0 {
                     return None;
+                }
+                let blobs = (egl.get_proc)(c"eglSetBlobCacheFuncsANDROID".as_ptr() as *const u8);
+                if !blobs.is_null() && crate::shaders::active() {
+                    let f: SetBlobCache = std::mem::transmute(blobs);
+                    f(dpy, blob_set, blob_get);
                 }
                 // ES 3, window and pbuffer, RGBA8 with depth and stencil.
                 let want = [0x3040, 0x40, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE];

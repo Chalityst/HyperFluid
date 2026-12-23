@@ -514,6 +514,9 @@ pub struct Vfs {
     /// probing for libraries that aren't) for paths on the read-only
     /// partitions, which never change; each Windows lookup costs ~100 µs.
     ro_stats: Rc<RefCell<HashMap<String, Result<Stat, i64>>>>,
+    /// Directories of the read-only partitions that were listed, by guest
+    /// path (see [`Vfs::listed`]).
+    ro_dirs: Rc<RefCell<HashMap<String, Option<Listing>>>>,
     /// Host `stat` results for paths (symlinks resolved) elsewhere, or
     /// ENOENT for those the host said don't exist. HyperFluid is the only
     /// one changing the files while it runs, and everything that makes,
@@ -664,6 +667,22 @@ pub const META_TABLE: &str = ".hfmeta";
 /// Entries in each path cache before it starts over.
 const CACHE_MAX: usize = 1 << 17;
 
+
+/// A listed directory: its names in lower case, each with the name as it is
+/// and what is there.
+type Listing = HashMap<String, (String, Listed)>;
+
+/// What a directory's listing tells of a name in it.
+#[derive(Clone, Debug, PartialEq)]
+enum Listed {
+    Absent,
+    /// A regular file, and its `stat`.
+    File(Stat),
+    /// A directory. (Its times in the listing may be old ones.)
+    Dir,
+    /// Ask the host.
+    Unsure,
+}
 
 /// A file's cached pages, and the size and modification time they match.
 type CachedFile = (std::rc::Weak<RefCell<crate::memory::Shm>>, u64, std::time::SystemTime);
@@ -1113,6 +1132,7 @@ impl Vfs {
             fuse_mounts: Default::default(),
             watchers: Default::default(),
             ro_stats: Default::default(),
+            ro_dirs: Default::default(),
             stats: Default::default(),
             writers: Default::default(),
             walks: Default::default(),
@@ -1235,11 +1255,19 @@ impl Vfs {
         if let (Some(l), CacheMode::On) = (&known, self.mode) {
             return Ok(l.clone());
         }
+        let listed = self.listed(real);
+        if self.mode == CacheMode::On && listed != Listed::Unsure {
+            return Ok(None);
+        }
+        let _op = crate::hv::stats::file_op("link", real);
         let host = self.map(real)?;
         let l = match fs::symlink_metadata(&host) {
             Ok(md) if is_link(&md) => Some(fs::read_link(&host).map_err(|e| io_errno(&e))?.to_string_lossy().replace('\\', "/")),
             _ => None,
         };
+        if l.is_some() && listed != Listed::Unsure {
+            self.report_stale("listing", real, &listed, &l);
+        }
         match known {
             Some(k) if k != l => self.report_stale("link", real, &k, &l),
             Some(_) => {}
@@ -1255,6 +1283,47 @@ impl Vfs {
             }
         }
         Ok(l)
+    }
+
+    /// What is at guest path `real` on a read-only partition, from one
+    /// listing of its directory: boots ask for thousands of names there, and
+    /// on Windows asking for each opens a file.
+    fn listed(&self, real: &str) -> Listed {
+        if self.mode == CacheMode::Off || !read_only_fs(real) {
+            return Listed::Unsure;
+        }
+        let Some((dir, name)) = real.rsplit_once('/').filter(|(d, _)| read_only_fs(d)) else { return Listed::Unsure };
+        let mut dirs = self.ro_dirs.borrow_mut();
+        if !dirs.contains_key(dir) {
+            let l = self.map(dir).ok().and_then(|h| Self::list(dir, &h));
+            dirs.insert(dir.to_string(), l);
+        }
+        let Some(l) = &dirs[dir] else { return Listed::Unsure };
+        match l.get(&name.to_lowercase()) {
+            None => Listed::Absent,
+            Some((n, what)) if n == name => what.clone(),
+            // (Windows finds it whatever the case.)
+            Some(_) => Listed::Unsure,
+        }
+    }
+
+    fn list(dir: &str, host: &Path) -> Option<Listing> {
+        let _op = crate::hv::stats::file_op("listing", dir);
+        let mut l = Listing::new();
+        for e in fs::read_dir(host).ok()? {
+            let e = e.ok()?;
+            let name = guest_name(&e.file_name().to_string_lossy());
+            let what = match e.metadata() {
+                Ok(m) if is_link(&m) => Listed::Unsure,
+                Ok(m) if m.is_dir() => Listed::Dir,
+                Ok(m) if m.is_file() => Listed::File(Self::stat_of(&format!("{dir}/{name}"), &m)),
+                _ => Listed::Unsure,
+            };
+            // (Names that differ only in case: the host decides.)
+            let what = if l.contains_key(&name.to_lowercase()) { Listed::Unsure } else { what };
+            l.insert(name.to_lowercase(), (name, what));
+        }
+        Some(l)
     }
 
     fn forget_walks(&self) {
@@ -1314,6 +1383,11 @@ impl Vfs {
     /// directory's `stat`. With `tree`, also about everything under it (a
     /// directory moved, or came with files in it).
     fn changed(&self, real: &str, tree: bool) {
+        if read_only_fs(real) {
+            // (Only what isn't mounted read-only in earnest: /apex/x/y.)
+            let mut dirs = self.ro_dirs.borrow_mut();
+            dirs.retain(|d, _| !under(d, real) && real.rsplit_once('/').is_none_or(|(p, _)| p != d));
+        }
         let mut links = self.link_cache.borrow_mut();
         let was_link = matches!(links.remove(real), Some(Some(_))) || self.links.borrow().contains_key(real);
         let mut stats = self.stats.borrow_mut();
@@ -1347,7 +1421,7 @@ impl Vfs {
     /// Keep the host's answer about `real` (not on a read-only partition).
     fn learn(&self, real: &str, r: Result<Stat, i64>) {
         // The root itself also changes with HyperFluid's own files in it.
-        let own = |n: &str| matches!(n, SYMLINK_TABLE | META_TABLE | crate::pack::NAME | crate::desktop::MODE_FILE);
+        let own = |n: &str| matches!(n, SYMLINK_TABLE | META_TABLE | crate::pack::NAME | crate::shaders::NAME | crate::desktop::MODE_FILE);
         if self.mode == CacheMode::Off || real == "/" || own(&real[1..]) {
             return;
         }
@@ -1361,6 +1435,7 @@ impl Vfs {
     /// Ask the host for `real`'s `stat`, and keep it if it can't change
     /// unnoticed.
     fn ask_stat(&self, real: &str) -> Result<Stat, i64> {
+        let _op = crate::hv::stats::file_op("stat", real);
         let host = self.map(real)?;
         let mut o = OpenOptions::new();
         #[cfg(windows)]
@@ -1738,7 +1813,10 @@ impl Vfs {
             // Most opens: an existing file, to read. Windows refuses to
             // open a directory this way, so one call tells all there is
             // to know (only a directory needs the checks below).
-            match File::open(&host).map_err(|e| io_errno(&e)) {
+            let op = crate::hv::stats::file_op("open", &gpath);
+            let f = File::open(&host);
+            drop(op);
+            match f.map_err(|e| io_errno(&e)) {
                 Ok(f) => return self.install(Fd { node: Node::File(self.opened(&gpath, f, false)), path: gpath, flags, cloexec, via: None }, 0),
                 Err(ENOENT) => {
                     self.learn(&gpath, Err(ENOENT));
@@ -1803,7 +1881,9 @@ impl Vfs {
             if flags & O_TRUNC != 0 && acc != 0 {
                 o.truncate(true);
             }
+            let op = crate::hv::stats::file_op("openw", &gpath);
             let f = o.open(&host).map_err(|e| io_errno(&e))?;
+            drop(op);
             if flags & O_CREAT != 0 && !exists {
                 self.tell(&gpath, crate::watch::CREATE, 0);
             }
@@ -1947,6 +2027,7 @@ impl Vfs {
             fuse_mounts: self.fuse_mounts.clone(),
             watchers: self.watchers.clone(),
             ro_stats: self.ro_stats.clone(),
+            ro_dirs: self.ro_dirs.clone(),
             stats: self.stats.clone(),
             writers: self.writers.clone(),
             walks: self.walks.clone(),
@@ -2205,7 +2286,7 @@ impl Vfs {
                     // (no policy is loaded): once per class is enough.
                     thread_local!(static SEEN: RefCell<std::collections::HashSet<String>> = RefCell::default());
                     if !(s.contains("Unknown class ") && !SEEN.with(|h| h.borrow_mut().insert(s.to_string()))) {
-                        eprintln!("[kmsg] {s}");
+                        crate::logd::print(format!("[kmsg] {s}\n"));
                     }
                 }
                 Ok(WriteTo::Done(data.len() as i64))
@@ -2357,7 +2438,22 @@ impl Vfs {
         if let Some(r) = self.ro_stats.borrow().get(real) {
             return r.clone();
         }
-        let r = Self::stat_host(real, &self.map(real)?);
+        let listed = match self.listed(real) {
+            Listed::Absent => Some(Err(ENOENT)),
+            Listed::File(st) => Some(Ok(st)),
+            Listed::Dir | Listed::Unsure => None,
+        };
+        let r = match listed {
+            Some(r) if self.mode == CacheMode::On => r,
+            known => {
+                let _op = crate::hv::stats::file_op("stat", real);
+                let r = Self::stat_host(real, &self.map(real)?);
+                if let Some(k) = known.filter(|k| *k != r) {
+                    self.report_stale("listing", real, &k, &r);
+                }
+                r
+            }
+        };
         self.ro_stats.borrow_mut().insert(real.to_string(), r.clone());
         r
     }
@@ -2370,6 +2466,7 @@ impl Vfs {
     /// The contents of `real`, a file on a read-only partition, from the
     /// system pack (None: there is no pack).
     fn image(&self, real: &str, st: &Stat) -> Result<Option<ShmRef>, i64> {
+        let _op = crate::hv::stats::file_op("pack", real);
         let mut pack = self.pack.borrow_mut();
         let Some(p) = pack.as_mut() else { return Ok(None) };
         p.file(real, &self.map(real)?, st.size, st.mtime).map(Some).map_err(|e| io_errno(&e))
@@ -2520,6 +2617,7 @@ impl Vfs {
                 Ok(Stat { ino, mode: S_IFREG | perm, size: s.borrow().len() as u64, mtime: 0, rdev: 0, ..Default::default() })
             }
             Node::File(h) => {
+                let _op = crate::hv::stats::file_op("fstat", &f.path);
                 let md = h.metadata().map_err(|e| io_errno(&e))?;
                 let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                 Ok(self.with_meta(&f.path, Stat { ino: ino(&f.path), mode: S_IFREG | 0o755, size: md.len(), mtime, rdev: 0, ..Default::default() }))
@@ -2545,6 +2643,7 @@ impl Vfs {
         let Node::Dir(entries, pos) = &mut f.node else { unreachable!() };
         if entries.is_none() {
             let (gpath, hpath) = &host;
+            let _op = crate::hv::stats::file_op("list", gpath);
             let parent = normalize(gpath, "..");
             let mut v = vec![(ino(gpath), 4u8, ".".to_string()), (ino(&parent), 4, "..".to_string())];
             if let Some(h) = hpath {
@@ -2569,7 +2668,7 @@ impl Vfs {
                         names.push((ino(p), 10, rest.to_string()));
                     }
                 }
-                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME && n.2 != crate::desktop::MODE_FILE);
+                names.retain(|n| n.2 != SYMLINK_TABLE && n.2 != META_TABLE && n.2 != crate::pack::NAME && n.2 != crate::shaders::NAME && n.2 != crate::desktop::MODE_FILE);
                 for crate::desktop::Own { path: p, .. } in overlay {
                     if let Some(name) = p.strip_prefix(&prefix).filter(|n| !n.contains('/') && !names.iter().any(|o| o.2 == *n)) {
                         names.push((ino(p), 8, name.to_string()));
@@ -2609,6 +2708,7 @@ impl Vfs {
         if self.binds.borrow().contains_key(&real) || matches!(self.known_stat(&real), Some(Ok(_))) {
             return Err(EEXIST);
         }
+        let _op = crate::hv::stats::file_op("mkdir", &real);
         fs::create_dir(&host).map_err(|e| io_errno(&e))?;
         // A new cgroup comes with its control files.
         if let Some(root) = crate::cgroup::root_of(&real) {
@@ -2670,6 +2770,7 @@ impl Vfs {
             self.links.borrow_mut().remove(&real);
             return self.save_links(&real);
         }
+        let _op = crate::hv::stats::file_op("unlink", &real);
         let h = self.map(&real)?;
         let is_dir = self.host_link(&real)?.is_none() && self.host_stat(&real)?.is_dir();
         self.changed(&real, is_dir);
@@ -2703,6 +2804,7 @@ impl Vfs {
         let (from, to) = (self.walk(from, false)?, self.walk(to, false)?);
         let (a, b) = (self.map(&from)?, self.map(&to)?);
         let is_dir = self.host_link(&from)?.is_none() && self.host_stat(&from)?.is_dir();
+        let _op = crate::hv::stats::file_op("rename", &from);
         fs::rename(&a, &b).map_err(|e| io_errno(&e))?;
         self.changed(&from, is_dir);
         self.changed(&to, is_dir);
@@ -3277,6 +3379,7 @@ impl Vfs {
             return Ok(obj);
         }
         cache.retain(|_, e| e.0.strong_count() > 0);
+        let _op = crate::hv::stats::file_op("load", &f.path);
         let mut data = Vec::new();
         {
             use std::io::{Read, Seek, SeekFrom};
@@ -3639,6 +3742,33 @@ mod tests {
         if let Ok(pack) = fs::read(dir.0.join(crate::pack::NAME)) {
             assert!(!pack.windows(8).any(|w| w == b"freeform"));
         }
+    }
+
+    #[test]
+    fn a_listing_answers_for_a_read_only_directory() {
+        let dir = TempDir::new("listing").unwrap();
+        fs::create_dir_all(dir.0.join("system/lib/sub")).unwrap();
+        fs::write(dir.0.join("system/lib/a.so"), b"abc").unwrap();
+        fs::write(dir.0.join("system/lib/").join(host_name("x:y").as_ref()), b"").unwrap();
+        for mode in [CacheMode::On, CacheMode::Check, CacheMode::Off] {
+            let mut v = Vfs::new(Some(dir.0.clone()));
+            v.mode = mode;
+            let st = v.stat_path("/system/lib/a.so").unwrap();
+            assert_eq!(st, Vfs::stat_host("/system/lib/a.so", &dir.0.join("system/lib/a.so")).map(|s| v.with_meta("/system/lib/a.so", s)).unwrap());
+            assert!(v.stat_path("/system/lib/sub").unwrap().is_dir());
+            assert!(v.stat_path("/system/lib/x:y").is_ok());
+            assert_eq!(v.stat_path("/system/lib/b.so"), Err(ENOENT));
+            assert_eq!(v.stat_path("/system/none/b.so"), Err(ENOENT));
+            assert_eq!(v.stat_path("/system/lib/A.so").is_ok(), cfg!(windows), "the host's rule for case stays");
+            assert_eq!(v.stale.get(), 0);
+            assert_eq!(v.ro_dirs.borrow().contains_key("/system/lib"), mode != CacheMode::Off);
+        }
+        // A name made there by the guest is noticed.
+        let v = Vfs::new(Some(dir.0.clone()));
+        assert_eq!(v.host_link("/system/lib/new"), Ok(None));
+        assert_eq!(v.listed("/system/lib/new"), Listed::Absent);
+        v.mkdir("/system/lib/new").unwrap();
+        assert!(v.stat_path("/system/lib/new").unwrap().is_dir());
     }
 
     /// A file's cached `stat` never outlives a change to it, whoever made

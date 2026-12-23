@@ -49,6 +49,7 @@ pub mod netfilter;
 pub mod netlink;
 pub mod pack;
 pub mod props;
+pub mod shaders;
 pub mod signal;
 pub mod simd;
 pub mod vdso;

@@ -161,6 +161,8 @@ mod win {
         cancel_vp: unsafe extern "system" fn(Handle, u32, u32) -> Hresult,
         get_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *mut Value) -> Hresult,
         set_regs: unsafe extern "system" fn(Handle, u32, *const u32, u32, *const Value) -> Hresult,
+        /// (Not in the first versions of the platform.)
+        advise: Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>,
     }
 
     fn api() -> Result<&'static Api, String> {
@@ -198,6 +200,10 @@ mod win {
                 cancel_vp: f!("WHvCancelRunVirtualProcessor"),
                 get_regs: f!("WHvGetVirtualProcessorRegisters"),
                 set_regs: f!("WHvSetVirtualProcessorRegisters"),
+                advise: {
+                    // SAFETY: as above; null becomes None.
+                    unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>>(GetProcAddress(dll, c"WHvAdviseGpaRange".as_ptr() as *const u8)) }
+                },
             })
         })
         .as_ref()
@@ -249,6 +255,18 @@ mod win {
         pub unsafe fn map(&self, host: *mut u8, gpa: u64, size: u64) -> Result<(), String> {
             let a = api()?;
             check("WHvMapGpaRange", unsafe { (a.map)(self.0 as Handle, host as *mut c_void, gpa, size, MAP_R | MAP_W | MAP_X) })
+        }
+    }
+
+    impl Mapper {
+        /// Enter `[gpa, gpa + size)` in the hypervisor's own page tables now
+        /// (for writing), instead of page by page as the guest first touches
+        /// it. Only makes that faster: a failure is no matter.
+        pub fn populate(&self, gpa: u64, size: u64) -> bool {
+            let Ok(Some(f)) = api().map(|a| a.advise) else { return false };
+            // WHvAdviseGpaRangeCodePopulate, {flags: none, access: write}
+            let (range, how) = ([gpa, size], [0u32, 1]);
+            unsafe { f(self.0 as Handle, &range, 1, 0, how.as_ptr() as *const c_void, 8) >= 0 }
         }
     }
 
@@ -305,15 +323,33 @@ mod win {
         }
 
         pub fn set(&self, regs: &[(u32, Value)]) -> Result<(), String> {
-            let names: Vec<u32> = regs.iter().map(|r| r.0).collect();
-            let vals: Vec<Value> = regs.iter().map(|r| r.1).collect();
-            check("WHvSetVirtualProcessorRegisters", unsafe { (self.a.set_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_ptr()) })
+            // (Called on every exit: nothing allocated for the usual few.)
+            const FEW: usize = 48;
+            let mut small = ([0u32; FEW], [Value::default(); FEW]);
+            let mut large;
+            let n = regs.len();
+            let (names, vals) = if n <= FEW {
+                (&mut small.0[..n], &mut small.1[..n])
+            } else {
+                large = (vec![0; n], vec![Value::default(); n]);
+                (&mut large.0[..], &mut large.1[..])
+            };
+            for (k, r) in regs.iter().enumerate() {
+                (names[k], vals[k]) = *r;
+            }
+            check("WHvSetVirtualProcessorRegisters", unsafe { (self.a.set_regs)(self.part, 0, names.as_ptr(), n as u32, vals.as_ptr()) })
         }
 
         pub fn get(&self, names: &[u32]) -> Result<Vec<Value>, String> {
             let mut vals = vec![Value::default(); names.len()];
-            check("WHvGetVirtualProcessorRegisters", unsafe { (self.a.get_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_mut_ptr()) })?;
+            self.get_into(names, &mut vals)?;
             Ok(vals)
+        }
+
+        /// As [`Vm::get`], into `vals` (one for each name).
+        pub fn get_into(&self, names: &[u32], vals: &mut [Value]) -> Result<(), String> {
+            assert_eq!(names.len(), vals.len());
+            check("WHvGetVirtualProcessorRegisters", unsafe { (self.a.get_regs)(self.part, 0, names.as_ptr(), names.len() as u32, vals.as_mut_ptr()) })
         }
 
         /// Ring-3 long mode with page tables at `cr3`; the GDT, IDT and TSS
@@ -576,6 +612,87 @@ pub fn self_test() -> Result<String, String> {
         }
     }
     report += &format!("entry changed after a fault, no flush: {stale} of 2000 still stale\n");
+    // 6: segment and control registers one by one, and the guest's first
+    // touch of a page.
+    let mut one = |what: &str, r: Vec<(u32, Value)>| -> Result<(), String> {
+        let s = time(&mut || vm.set(&r))?;
+        let names: Vec<u32> = r.iter().map(|x| x.0).collect();
+        let g = time(&mut || vm.get(&names).map(|_| ()))?;
+        let ip = (reg::RIP, Value::u64(0x40000c));
+        let mut k = 0u64;
+        let between = {
+            let mut set = std::time::Duration::ZERO;
+            for _ in 0..n {
+                // (Another value each time, for what may be one.)
+                k += 1;
+                let r: Vec<_> = r.iter().map(|x| if matches!(x.0, reg::FS | reg::GS) { (x.0, Value([k & 0xff0, x.1 .0[1]])) } else if x.0 == reg::CS && k % 2 == 1 && r.len() == 2 { (x.0, Value::segment(0, 0xffff_ffff, 0x10, 0xA09B)) } else if x.0 == reg::SS && k % 2 == 1 && r.len() == 2 { (x.0, Value::segment(0, 0xffff_ffff, 0x18, 0xC093)) } else { *x }).chain([ip]).collect();
+                let t = std::time::Instant::now();
+                vm.set(&r)?;
+                set += t.elapsed();
+                match vm.run()? {
+                    Exit::Exception { vector: UD, .. } => {}
+                    e => return Err(format!("{what}: {e:?}")),
+                }
+            }
+            set.as_secs_f64() / n as f64 * 1e6
+        };
+        report += &format!("{what}: set {s:.2} us, between runs {between:.2} us, get {g:.2} us\n");
+        Ok(())
+    };
+    let seg = |b: u64| Value::segment(b, 0xffff_ffff, SEL_DATA3, ATTR_DATA3);
+    one("FS", vec![(reg::FS, seg(0x1000))])?;
+    one("FS and GS", vec![(reg::FS, seg(0x1000)), (reg::GS, seg(0))])?;
+    one("RIP", vec![(reg::RIP, Value::u64(0x40000c))])?;
+    one("RFLAGS", vec![(reg::RFLAGS, Value::u64(0x202))])?;
+    one("RSP", vec![(reg::RSP, Value::u64(0x7fff_fff0))])?;
+    one("CR3", vec![(reg::CR3, Value::u64(0))])?;
+    one("XMM0", vec![(0x1000, Value([1, 2]))])?;
+    one("CS",  vec![(reg::CS, Value::segment(0, 0xffff_ffff, SEL_CODE3, ATTR_CODE3))])?;
+    one("SS",  vec![(reg::SS, seg(0))])?;
+    one("ring 0 and 3 in turn", vec![(reg::CS, Value::segment(0, 0xffff_ffff, SEL_CODE3, ATTR_CODE3)), (reg::SS, seg(0))])?;
+    // mov rax, [rdi]; add rdi, 4096; dec ecx; jnz; syscall
+    let touch = [0x48, 0x8b, 0x07, 0x48, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xf2, 0x0f, 0x05];
+    m[code as usize + 0x400..code as usize + 0x400 + touch.len()].copy_from_slice(&touch);
+    let pages = 2560u64; // 10 MiB
+    let mut keep = Vec::new();
+    let mut tables = HostMem::new(1 << 20).ok_or("VirtualAlloc failed")?;
+    unsafe { vm.map(tables.ptr, 1 << 30, tables.size as u64, MAP_R | MAP_W | MAP_X)? };
+    // (One top-level entry leads to separate tables.)
+    let mut pt2 = PageTables::new(tables.bytes(), 1 << 30, 1 << 20);
+    for how in ["never touched", "written by the host", "written by the host, then populated"] {
+        let mut b = HostMem::new(pages as usize * 4096).ok_or("VirtualAlloc failed")?;
+        let gpa = (2 + keep.len() as u64) << 30;
+        unsafe { vm.map(b.ptr, gpa, b.size as u64, MAP_R | MAP_W | MAP_X)? };
+        let va = 0x80_0000_0000u64 + gpa;
+        for i in 0..pages {
+            pt2.map(tables.bytes(), va + i * 4096, gpa + i * 4096, PTE_U | PTE_W | PTE_NX)?;
+        }
+        let t = std::time::Instant::now();
+        if how != "never touched" {
+            b.bytes().iter_mut().step_by(4096).for_each(|x| *x = 1);
+        }
+        let host = t.elapsed();
+        let t = std::time::Instant::now();
+        let done = how.ends_with("populated") && vm.mapper().populate(gpa, b.size as u64);
+        let fill = t.elapsed();
+        m[0x800..0x1000].fill(0);
+        let top = u64::from_le_bytes(tables.bytes()[8..16].try_into().unwrap());
+        m[8..16].copy_from_slice(&top.to_le_bytes());
+        vm.set(&[(reg::CR3, Value::u64(0))])?;
+        let mut times = Vec::new();
+        for _ in 0..2 {
+            vm.set(&[(reg::RIP, Value::u64(0x400400)), (reg::RDI, Value::u64(va)), (reg::RCX, Value::u64(pages))])?;
+            let t = std::time::Instant::now();
+            match vm.run()? {
+                Exit::Exception { vector: UD, .. } => {}
+                e => return Err(format!("touching pages: {e:?}")),
+            }
+            times.push(t.elapsed().as_secs_f64() * 1e6 / pages as f64);
+        }
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6 / pages as f64;
+        report += &format!("pages {how}{}: host {:.2} us, populate {:.2} us; guest's first touch {:.2} us, second {:.2} us each\n", if done { " (done)" } else { "" }, us(host), us(fill), times[0], times[1]);
+        keep.push(b);
+    }
     report += &format!("total {:.1} ms\n", t.elapsed().as_secs_f64() * 1e3);
     Ok(report)
 }

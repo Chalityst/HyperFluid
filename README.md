@@ -126,6 +126,10 @@ file, `.hfpack`, in the image's folder (about 1.2 GB). Later boots read that
 file, which is much faster on Windows than opening thousands of small ones.
 It is safe to delete while HyperFluid isn't running.
 
+Compiled shaders are kept too, in `.hfshaders` in the folder with the phone's
+own files (when `HF_DATA` names one, as HyperFluid Manager does), so a program's
+shaders are compiled only the first time. It is safe to delete as well.
+
 ### HyperFluid Manager
 
 `hf-manager.exe`, beside `hf.exe`, makes instances (separate phones) and
@@ -230,7 +234,7 @@ own, so an app that looks closely can tell.
 | `HF_SCHED=top` | Every five seconds, which threads used the time, and the longest turns |
 | `HF_SOUND=debug`, `HF_SOUND_FILE=<name>.wav` | How often a sound device ran out of frames; save what Android plays |
 | `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
-| `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0` | Turn one optimization off |
+| `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0`, `HF_POPULATE=0`, `HF_SHADER_CACHE=0` | Turn one optimization off |
 
 ### Known problems
 

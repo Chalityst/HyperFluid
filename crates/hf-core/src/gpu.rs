@@ -485,6 +485,7 @@ fn call(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, body: &[u8]) -> Vec<u
         eprintln!("[gpu] {name}: spec {spec:?} reads {at} of {} argument bytes", body.len());
     }
     *h.calls.entry(name).or_insert(0) += 1;
+    let t0 = crate::hv::stats::on().then(std::time::Instant::now);
     let (outs, ret) = if op >= 10000 {
         if std::env::var_os("HF_GPU").is_some() {
             let vals: Vec<String> = args.iter().filter_map(|a| if let Arg::Val(v) = a { Some(format!("{v:#x}")) } else { None }).collect();
@@ -495,6 +496,9 @@ fn call(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, body: &[u8]) -> Vec<u
         let (o, r) = crate::gles::call(h, *cur, name, spec, &mut args);
         (o, r as i64)
     };
+    if let Some(t0) = t0 {
+        crate::hv::stats::add_op(name, "gl", t0.elapsed().as_nanos() as u64);
+    }
     let mut reply = Vec::new();
     let mut outs = outs.into_iter();
     for a in &args {
@@ -875,6 +879,7 @@ mod tests {
 
     #[test]
     fn process_pipe_and_render_control() {
+        let _one = crate::gles::TEST_GL.lock().unwrap_or_else(|e| e.into_inner());
         let host: HostRef = Default::default();
         let p = Conn::new(host.clone());
         assert!(p.borrow_mut().write(b"pipe:nosuch\0").is_err());

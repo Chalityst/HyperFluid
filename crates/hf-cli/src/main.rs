@@ -97,9 +97,17 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         Process::from_machine(m, base + data.len() as u64)
     };
     p.trace = args.iter().any(|a| a == "--strace");
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            hf_core::logd::flush();
+        }
+    }
+    let _flush = Flush; // (after a panic, too)
     let t = Instant::now();
     let prof = std::env::var_os("HF_PROFILE").map(|_| profile::start());
     let out = p.run(&mut std::io::stdout().lock(), limit).map_err(|f| f.to_string())?;
+    hf_core::logd::flush();
     report(out, p.instructions(), t.elapsed().as_secs_f64());
     if let Some(prof) = prof {
         eprint!("{}", prof.report(hf_core::jit::code_range()));

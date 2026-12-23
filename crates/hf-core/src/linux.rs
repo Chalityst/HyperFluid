@@ -1009,6 +1009,7 @@ impl Process {
             p.vfs.props = None;
             p.vfs.logd = None;
             if let Some(r) = p.vfs.own_root() {
+                crate::shaders::start(r);
                 crate::desktop::booting(r, crate::device::current().desktop, crate::desktop::theme());
             }
         }

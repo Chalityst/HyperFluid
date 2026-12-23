@@ -54,7 +54,7 @@ impl Logd {
                     Ok(n) => {
                         if let Some(line) = format(&buf[..n]) {
                             if line.1 >= WARN || self.verbose {
-                                eprintln!("{}", line.0);
+                                print(format!("{}\n", line.0));
                             }
                             self.lines.push(line.0);
                         }
@@ -77,7 +77,57 @@ impl Logd {
 pub fn echo(p: &[u8]) {
     if let Some((line, prio)) = format(p) {
         if prio >= WARN || std::env::var_os("HF_LOGCAT").is_some() {
-            eprintln!("{line}");
+            print(line + "\n");
+        }
+    }
+}
+
+/// Print `text` to stderr from a thread of its own: Android logs hundreds of
+/// lines a second, and each write to a file or console can take the time of
+/// many system calls. [`flush`] waits until all of it is out.
+pub fn print(text: String) {
+    if writer().send(Some(text)).is_err() {
+        eprintln!("[hf] the log's writer is gone");
+    }
+}
+
+/// Wait until everything given to [`print`] so far is written.
+pub fn flush() {
+    if WRITER.get().is_some() && writer().send(None).is_ok() {
+        let _ = DONE.lock().map(|r| r.as_ref().map(|r| r.recv()));
+    }
+}
+
+type Line = Option<String>;
+static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Line>> = std::sync::OnceLock::new();
+static DONE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> = std::sync::Mutex::new(None);
+
+fn writer() -> &'static std::sync::mpsc::SyncSender<Line> {
+    WRITER.get_or_init(|| {
+        // (Bounded: a stopped console holds the guest up, not memory.)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Line>(4096);
+        let (done, wait) = std::sync::mpsc::channel();
+        *DONE.lock().unwrap() = Some(wait);
+        std::thread::spawn(move || write_lines(&rx, &mut std::io::stderr(), &done));
+        tx
+    })
+}
+
+/// Write what comes, as much at once as there is; None asks for a word when
+/// all before it is written.
+fn write_lines(rx: &std::sync::mpsc::Receiver<Line>, out: &mut dyn std::io::Write, done: &std::sync::mpsc::Sender<()>) {
+    while let Ok(first) = rx.recv() {
+        let mut text = String::new();
+        let mut asked = 0;
+        for l in std::iter::once(first).chain(rx.try_iter().take(512)) {
+            match l {
+                Some(l) => text += &l,
+                None => asked += 1,
+            }
+        }
+        let _ = out.write_all(text.as_bytes());
+        for _ in 0..asked {
+            let _ = done.send(());
         }
     }
 }
@@ -112,6 +162,21 @@ fn format(p: &[u8]) -> Option<(String, u8)> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn lines_are_written_in_order_before_the_answer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel();
+        for i in 0..2000 {
+            tx.send(Some(format!("{i}\n"))).unwrap();
+        }
+        tx.send(None).unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        write_lines(&rx, &mut out, &done);
+        assert_eq!(wait.try_iter().count(), 1);
+        assert_eq!(String::from_utf8(out).unwrap(), (0..2000).map(|i| format!("{i}\n")).collect::<String>());
+    }
 
     #[test]
     fn prints_liblog_packets() {
