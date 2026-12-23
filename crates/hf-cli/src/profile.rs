@@ -22,6 +22,7 @@ mod win {
         fn SuspendThread(t: Handle) -> u32;
         fn ResumeThread(t: Handle) -> u32;
         fn GetThreadContext(t: Handle, ctx: *mut c_void) -> i32;
+        fn GetCurrentThreadStackLimits(low: *mut u64, high: *mut u64);
         fn GetModuleHandleExW(flags: u32, addr: *const c_void, m: *mut Handle) -> i32;
         fn GetModuleFileNameW(m: Handle, buf: *mut u16, n: u32) -> u32;
         fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void) -> *mut c_void;
@@ -48,6 +49,64 @@ mod win {
     struct SendHandle(Handle);
     unsafe impl Send for SendHandle {}
 
+    /// Where registers are in a CONTEXT: rbx, rsp, rbp, rsi, rdi, r12..r15.
+    const HELD: [usize; 9] = [0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xd8, 0xe0, 0xe8, 0xf0];
+    const RSP: usize = 0x98;
+    const RIP: usize = 0xf8;
+    /// How much of the stack is looked at, from its end.
+    const STACK: usize = 64 << 10;
+
+    impl Context {
+        fn get(&self, at: usize) -> u64 {
+            u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+        }
+
+        fn set(&mut self, at: usize, v: u64) {
+            self.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// The call stack of registers `c`, whose stack's last `len` bytes are
+    /// in `copy`.
+    fn unwind(c: &mut Context, copy: &[u64], len: u64) -> Vec<u64> {
+        let (old, new) = (c.get(RSP), copy.as_ptr() as u64);
+        let mut frames = vec![c.get(RIP)];
+        while frames.len() < DEPTH {
+            // Pointers into the stack: into the copy instead.
+            for at in HELD {
+                let v = c.get(at);
+                if (old..old + len).contains(&v) {
+                    c.set(at, v - old + new);
+                }
+            }
+            let (pc, sp) = (c.get(RIP), c.get(RSP));
+            if !(new..new + len - 4096.min(len - 8)).contains(&sp) {
+                break;
+            }
+            let mut base = 0u64;
+            // SAFETY: the stack read is the copy; the end (more than a
+            // frame's worth) is left out above.
+            unsafe {
+                let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
+                if !entry.is_null() {
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+                    RtlVirtualUnwind(0, base, pc, entry, c.0.as_mut_ptr() as *mut c_void, &mut data, &mut frame, std::ptr::null_mut());
+                } else if frames.len() == 1 {
+                    // A leaf function: the return address is on top.
+                    c.set(RIP, *(sp as *const u64));
+                    c.set(RSP, sp + 8);
+                } else {
+                    break;
+                }
+            }
+            if c.get(RIP) == 0 {
+                break;
+            }
+            frames.push(c.get(RIP));
+        }
+        frames
+    }
+
     pub fn start() -> Profiler {
         let proc_ = unsafe { GetCurrentProcess() };
         // Undecorated names, symbols loaded when first needed, searched for
@@ -63,54 +122,35 @@ mod win {
         let target = SendHandle(me);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
+        let (mut low, mut top) = (0u64, 0u64);
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut top) };
         let thread = std::thread::spawn(move || {
             let t = target;
             let mut stacks = Vec::new();
+            let mut copy = vec![0u64; STACK / 8];
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
+                // While the thread is paused, only copy its registers and
+                // stack: it may hold the heap's lock, or the loader's,
+                // which unwinding needs.
+                let mut c = Context([0; 1232]);
+                c.0[0x30..0x34].copy_from_slice(&0x0010_000bu32.to_le_bytes()); // CONTEXT_FULL
+                let mut n = 0;
                 unsafe {
                     if SuspendThread(t.0) == u32::MAX {
                         break;
                     }
-                    let mut c = Context([0; 1232]);
-                    let (mut frames, mut n) = ([0u64; DEPTH], 0);
-                    c.0[0x30..0x34].copy_from_slice(&0x0010_000bu32.to_le_bytes()); // CONTEXT_FULL
                     if GetThreadContext(t.0, c.0.as_mut_ptr() as *mut c_void) != 0 {
-                        let r = |c: &Context, o: usize| u64::from_le_bytes(c.0[o..o + 8].try_into().unwrap());
-                        let rip = r(&c, 0xf8);
-                        frames[0] = rip;
-                        n = 1;
-                        // Not StackWalk64: it allocates, and the paused
-                        // thread may hold the heap's lock.
-                        while n < DEPTH {
-                            let (pc, sp) = (r(&c, 0xf8), r(&c, 0x98));
-                            let mut base = 0u64;
-                            let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
-                            if entry.is_null() {
-                                // A leaf function: the return address is on top
-                                // (translated code has no entry either: stop).
-                                if n > 1 || GetModuleHandleExW(0x4 | 0x2, pc as *const c_void, &mut std::ptr::null_mut()) == 0 {
-                                    break;
-                                }
-                                let ret = *(sp as *const u64);
-                                c.0[0xf8..0x100].copy_from_slice(&ret.to_le_bytes());
-                                c.0[0x98..0xa0].copy_from_slice(&(sp + 8).to_le_bytes());
-                            } else {
-                                let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-                                RtlVirtualUnwind(0, base, pc, entry, c.0.as_mut_ptr() as *mut c_void, &mut data, &mut frame, std::ptr::null_mut());
-                            }
-                            let pc = r(&c, 0xf8);
-                            if pc == 0 {
-                                break;
-                            }
-                            frames[n] = pc;
-                            n += 1;
+                        let sp = c.get(RSP);
+                        if (low..top).contains(&sp) {
+                            n = ((top - sp) as usize).min(STACK);
+                            std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr() as *mut u8, n);
                         }
                     }
                     ResumeThread(t.0);
-                    if n > 0 {
-                        stacks.push(frames[..n].to_vec());
-                    }
+                }
+                if n > 0 {
+                    stacks.push(unwind(&mut c, &copy, n as u64));
                 }
             }
             stacks
