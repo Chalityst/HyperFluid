@@ -21,6 +21,10 @@ USAGE:
     hf image <file> [--part NAME] [ls PATH | extract PATH DEST | decompress DEST]
         Look inside an Android disk image (GPT, ext4, EROFS, sparse): list its
         partitions, list a directory, or copy a tree out to a host folder.
+    hf linux --image DIR --phone DIR [--light] [--cpus N] [--mb N] [--append TEXT]
+        Start a phone on Android's own Linux kernel (Windows). --image is
+        Google's unzipped emulator image; --phone keeps the phone's disks,
+        made when missing. --light: 2 processors, 1536 MB, a smaller screen.
     hf bench [--iters N]
     hf gpu                      (the host OpenGL the renderer would use)
     hf hv                       (test the Windows Hypervisor Platform engine)

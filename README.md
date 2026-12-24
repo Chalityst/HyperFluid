@@ -5,29 +5,33 @@ A high-performance Android emulator written from scratch in Rust.
 > Status: **prototype.** On Windows, HyperFluid boots Google's x86-64
 > Android 17 and Android 14 emulator images to its own home screen: Android's
 > `init`, `zygote`, `system_server` and SystemUI run at near-native speed
-> on the Windows Hypervisor Platform, and draw through the host's GPU. There
-> is no Linux kernel in it: HyperFluid itself answers every system call.
+> on the Windows Hypervisor Platform, and draw through the host's GPU.
+>
+> There are two kinds of phone. A **light** one runs Android 17 on Google's
+> own Linux kernel, in a virtual machine whose devices are HyperFluid's: it
+> starts faster and leaves room for several at once. In a **classic** one
+> there is no Linux kernel: HyperFluid itself answers every system call.
 >
 > **You can use it with the mouse and keyboard**, as a phone or as a desktop
 > with apps in windows, both with HyperFluid's own look, and it is on the
-> internet and plays sound. **HyperFluid Manager** makes and starts as many
+> internet. Classic phones play sound; light ones don't yet. **HyperFluid Manager** makes and starts as many
 > separate phones as you like. ARM64 programs run too, through HyperFluid's own
 > CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
 
 | Works | Not yet |
 |---|---|
-| Android 17 and 14 (x86-64), with mouse and keyboard | Multi-touch gestures, game controllers |
+| Android 17 (light and classic) and 14 (classic), x86-64, with mouse and keyboard | Multi-touch gestures, game controllers |
 | HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | |
 | Google's own apps, from its Google Play image: Clock, Files, Photos, Chrome and Play Store open | Installing from the store is untested |
 | Internet over IPv4, through the PC's connection | IPv6, connections from outside to the phone, per-app network limits |
-| Several separate phones, made and started with HyperFluid Manager | |
+| Several separate phones, made and started with HyperFluid Manager; four light ones at once on a 6-core PC | |
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
-| Sound, through the PC's speakers | Microphone (apps record silence) |
-| Java apps and system services, Binder, SELinux in permissive mode | Camera, sensors |
-| Bluetooth turns on (a virtual controller, no radio) | Real Bluetooth devices |
+| Sound, through the PC's speakers (classic) | Sound on light phones; microphone (apps record silence) |
+| Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera, sensors |
+| Bluetooth turns on (classic; a virtual controller, no radio) | Real Bluetooth devices |
 | ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
-| One processor core | Several cores |
+| Up to 4 processor cores (light) | Several cores on classic phones |
 
 ## Why from scratch
 
@@ -40,7 +44,8 @@ one can be measured and optimized on its own:
 3. **JIT**: translate hot basic blocks to host x86-64 code *(done for ARM64
    guests on x86-64 hosts)*
 4. **Hypervisor**: run x86-64 Android's code directly on the processor
-   *(done on Windows, with one virtual processor; several are being prepared)*
+   *(done on Windows: with HyperFluid's own Linux layer on one virtual
+   processor, or with a real Linux kernel on several)*
 5. **Android**: bionic, the linker, ART, Binder, the services and the GPU
    *(boots to the home screen and takes input, is online and has sound)*
 6. **Google services**: run apps that depend on Google Play Services (sign-in,
@@ -61,6 +66,8 @@ crates/
              Linux       linux.rs signal.rs waits.rs ipc.rs vfs.rs pack.rs cgroup.rs bpf.rs netfilter.rs vdso.rs
              Android     binder.rs props.rs logd.rs device.rs (the phone's identity and screen)
              devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth), inet.rs netlink.rs (network), snd.rs (sound)
+             light phones  linuxvm.rs and linuxvm/: the computer a real Linux kernel sees
+                         (disks, screen, touch, network), a phone's disks, HyperFluid's files
              images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
   hf-manager/  HyperFluid Manager: makes, sets up and starts instances
@@ -102,6 +109,45 @@ on ("Turn Windows features on or off") and virtualization enabled in the
 firmware. `hf hv` checks it, and measures what each step of leaving and
 entering the virtual machine costs.
 
+### Light phones
+
+These run Google's image as it is, with the Linux kernel in it. There is
+nothing to unpack:
+
+1. Get the *Google Play* x86-64 emulator image of Android 17
+   (`x86_64-37.2_r08.zip`), under the Android SDK License Agreement, and unzip
+   it. The folder with `system.img` and `kernel-ranchu` in it is the image.
+   (Other images are untested.) Images are never part of this repository.
+2. Get ANGLE and build HyperFluid's interface: steps 2 and 3 of the classic
+   phones, below.
+3. Start one from HyperFluid Manager, or:
+
+```powershell
+$env:HF_ANGLE_DIR = "C:\path\to\angle"
+hf linux --image C:/path/to/x86_64 --phone C:/phones/first --light
+```
+
+`--phone` is the folder with the phone's own disks, made if it isn't there.
+They can grow to 16 GB and take only the room that Android has written to:
+about 1 GB after the first start. Two phones can't use one folder at a time.
+
+`--light` gives the phone 2 processors, 1.5 GB of memory and a 720x1560
+screen. `--cpus` (4 at most so far tried), `--mb` (3000 at most) and `HF_SCREEN`
+choose others.
+
+Measured on an Intel Core i5-8400T (6 cores) with 24 GB:
+
+| | Light phone |
+|---|---|
+| First start | 50-60 s |
+| Later starts | 19-24 s; the last of four started together, 45-50 s |
+| Memory taken from the PC | 1.8 GB |
+| Processor, when nothing happens | about 0.1 of a core, once Android has settled (a minute or two after a start, longer on a new phone) |
+
+Closing the window has Linux write everything to its disks first.
+
+### Classic phones
+
 1. Get Google's x86-64 emulator image of Android 17 (`x86_64-37.2_r08.zip`)
    or 14 (`x86_64-34_r04.zip`), under the Android SDK License Agreement, and
    extract its partitions and APEXes with `hf image`, the way
@@ -135,16 +181,21 @@ shaders are compiled only the first time. It is safe to delete as well.
 `hf-manager.exe`, beside `hf.exe`, makes instances (separate phones) and
 starts them, without a command line:
 
-- For each: a name, CPU cores, memory, graphics card, phone or desktop mode,
-  and a fast or a sharp screen. Android runs on one core in this version, so
-  a higher number of cores is only remembered.
+- For each: light or classic, a name, CPU cores, memory, graphics card, phone
+  or desktop mode, and a fast or a sharp screen. A phone stays light or
+  classic for good, because the two keep their files differently. Classic
+  ones run on one core in this version, so a higher number is only remembered.
 - The dashboard shows how much memory and processor each one uses.
-- All share Android's files, chosen once in Settings. Each has its own apps,
-  accounts and files, in `%LOCALAPPDATA%\HyperFluid` (or `HF_MANAGER_HOME`),
-  and several can run at once. Deleting one moves it to the Recycle Bin.
+- Light ones share Google's image, classic ones its unpacked files. Both are
+  chosen once in Settings, as is ANGLE's folder; folders named `image`,
+  `android` and `angle` beside the program are found by themselves.
+- Each has its own apps, accounts and files, and several can run at once.
+  Deleting one moves it to the Recycle Bin.
+- They are kept in a folder named `home` beside the program if there is one,
+  or else in `%LOCALAPPDATA%\HyperFluid`. `HF_MANAGER_HOME` names another.
 
 An instance's first start takes longer, as on a new phone. Without the
-manager, `HF_DATA=<folder>` keeps a run's own files in that folder instead of
+manager, for a classic phone, `HF_DATA=<folder>` keeps a run's own files in that folder instead of
 the image's.
 
 ### Using it
@@ -158,7 +209,7 @@ the image's.
 | Esc | Back | Back |
 | Other keys | Typed, by Android's keyboard layout | The same |
 
-Closing the window ends the run. While the window is open, Android's clock
+Closing the window ends the run. While the window is open, a classic phone's clock
 keeps time with the PC's.
 
 `HF_MODE=desktop` starts a 1920x1080 desktop instead of a phone: apps open in
@@ -196,11 +247,26 @@ own, so an app that looks closely can tell.
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
 | `HF_NET=0` | No internet |
-| `HF_SOUND=0` | No sound (`1`: also without a window) |
+| `HF_SOUND=0` | No sound (`1`: also without a window); classic phones |
 | `HF_SHELL=<file>` | HyperFluid's home screen (default: `HyperFluidShell.apk` beside the program; `0`: Android's own) |
 | `HF_THEME=<folder>` | HyperFluid's look for Android itself, built by `shell/build_overlays.py` (default: `HyperFluidTheme` beside the program; `0`: Android's own look) |
 
-### How x86-64 guests run
+### How light phones run
+
+- The Linux kernel does what kernels do: system calls, page faults and
+  switches between programs never leave the virtual machine. HyperFluid is
+  only the computer around it: virtio disks, input, network and sockets on a
+  PCI bus, and the emulator's own graphics pipe, whose OpenGL ES calls go to
+  the same renderer that classic phones use.
+- HyperFluid's home screen, look and settings come in a `/product` partition
+  made in memory. It lists the image's files and ours; the contents of the
+  image's own are read from the image, which is never changed.
+- Services that wait for chips this computer hasn't got (Bluetooth) are
+  stopped, or they would keep a processor busy.
+- The network is a small router whose other side is ordinary Windows sockets,
+  so nothing about the PC's network has to change.
+
+### How classic phones run
 
 - Android's programs run in ring 3 of a virtual machine that has **no kernel**.
   A `syscall` instruction leaves the machine, and HyperFluid's Linux layer
@@ -221,6 +287,10 @@ own, so an app that looks closely can tell.
 
 ### Settings for debugging
 
+Most are for classic phones; `HF_DISPLAY`, `HF_SCREENSHOT` and the `HF_GPU_` ones
+work for both. A light phone's kernel log is printed with
+`--append loglevel=7`.
+
 | Variable | Effect |
 |---|---|
 | `HF_LOGCAT=1` | Print all of Android's log, not just warnings |
@@ -238,16 +308,19 @@ own, so an app that looks closely can tell.
 
 ### Known problems
 
+- The first tap or click after the home screen appears is sometimes ignored
+  (seen on light phones).
+- The start logo is stretched to the height of the screen on Android 17.
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
-- Shared storage is the folder `data/media/0` in the guest's root. Any app that
+- On classic phones shared storage is the folder `data/media/0` in the guest's root. Any app that
   uses a file's path can reach every file there (Android's per-app rules only
   hold for apps that go through its media library), and a file saved by path is
   in Gallery only after Android's next scan.
 - On Android 17 a window brought back from the taskbar may come back in the
   middle of the screen, and desktop icons are hidden while a window is open.
 - For a minute or two after the home screen appears, Google's own background
-  work keeps the one processor core busy, and apps open slowly. A page change
-  may then show a black screen for some seconds.
+  work keeps the processor busy, and apps open slowly. On classic phones a
+  page change may then show a black screen for some seconds.
 - There is no modem and no NFC chip, and Android is told so: Google's Phone and
   Messages apps can't call or text.
 - The desktop's "Phone mode" and "Power" don't do anything yet.
