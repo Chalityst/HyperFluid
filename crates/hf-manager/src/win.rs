@@ -152,6 +152,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn K32GetProcessMemoryInfo(h: Handle, m: *mut [usize; 9], size: u32) -> i32;
     fn TerminateProcess(h: Handle, code: u32) -> i32;
+    fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
     fn GlobalMemoryStatusEx(m: *mut MemoryStatus) -> i32;
 }
 
@@ -551,6 +552,14 @@ pub fn recycle(h: Handle, dir: &Path) -> bool {
     let mut op = FileOp { hwnd: h, func: 3, from: from.as_ptr(), to: null_mut(), flags: 0x40 | 0x10 | 0x4000, aborted: 0, mappings: null_mut(), title: null_mut() };
     unsafe { SHFileOperationW(&mut op) };
     !dir.exists()
+}
+
+/// What a file takes on the disk (disks of phones are mostly empty).
+pub fn file_size(path: &Path) -> u64 {
+    let name = wide(&path.to_string_lossy());
+    let mut high = 0;
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    if (low, high) == (u32::MAX, 0) { 0 } else { (high as u64) << 32 | low as u64 }
 }
 
 /// The PC's memory, in GB (rounded up).

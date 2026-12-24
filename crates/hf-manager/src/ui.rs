@@ -2,10 +2,10 @@
 //! chosen one's pages at the left, and the page. Every change draws it all
 //! anew; drawing also notes what can be clicked where ([`App::spots`]).
 
-use crate::config::{self, Gpu, Home, Instance, Settings, CORES, RAM_GB};
+use crate::config::{self, Gpu, Home, Instance, Settings};
 use crate::win::{self, Align, Canvas, Handle, RectF};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,7 @@ enum Act {
     OpenFolder(PathBuf),
     OpenLog,
     PickAndroid,
+    PickImage,
     PickAngle,
 }
 
@@ -69,6 +70,8 @@ struct Shown {
     i: Instance,
     /// Its process, and whether its window is open yet.
     running: Option<(u32, bool)>,
+    /// Its window has closed, and it writes down what it has.
+    stopping: bool,
 }
 
 /// How much of the PC an instance used: each second's share of the whole
@@ -95,6 +98,8 @@ struct App {
     /// The name being typed.
     name: String,
     using: HashMap<PathBuf, Use>,
+    /// Processes whose window was open once.
+    opened: HashSet<u32>,
     /// Size of each instance's files, counted aside; `None` while it is.
     sizes: Arc<Mutex<HashMap<PathBuf, Option<u64>>>>,
     spots: Vec<(RectF, Act)>,
@@ -114,6 +119,12 @@ pub fn main() {
     if settings.android.is_none() {
         settings.android = beside("android").filter(|d| config::is_android(d));
     }
+    if settings.image.is_none() {
+        settings.image = beside("image").filter(|d| config::is_image(d));
+    }
+    if settings.angle.is_none() {
+        settings.angle = beside("angle").filter(|d| config::is_angle(d));
+    }
     if settings.angle.is_none() {
         settings.angle = std::env::var_os("HF_ANGLE_DIR").map(PathBuf::from).filter(|d| config::is_angle(d));
     }
@@ -130,6 +141,7 @@ pub fn main() {
         draft: Instance::default(),
         name: String::new(),
         using: HashMap::new(),
+        opened: HashSet::new(),
         sizes: Default::default(),
         spots: vec![],
         mouse: (-1.0, -1.0),
@@ -330,6 +342,16 @@ fn perform(h: Handle, act: Act) {
                 }
             }
         }
+        Act::PickImage => {
+            if let Some(d) = win::pick_folder(h, "Choose the folder with Google's Android image (it has system.img and kernel-ranchu in it)") {
+                if config::is_image(&d) {
+                    a.settings.image = Some(d);
+                    a.keep_settings();
+                } else {
+                    a.problem = "There is no Android image in that folder (system.img, kernel-ranchu, ramdisk.img and encryptionkey.img).".into();
+                }
+            }
+        }
         Act::PickAngle => {
             if let Some(d) = win::pick_folder(h, "Choose the folder with libEGL.dll and libGLESv2.dll") {
                 if config::is_angle(&d) {
@@ -357,7 +379,7 @@ fn running(dir: &Path) -> Option<u32> {
 
 /// Bytes in a folder.
 fn folder_size(dir: &Path) -> u64 {
-    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.metadata().map_or(0, |m| if m.is_dir() { folder_size(&e.path()) } else { m.len() })).sum()
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.metadata().map_or(0, |m| if m.is_dir() { folder_size(&e.path()) } else { win::file_size(&e.path()) })).sum()
 }
 
 /// "640 MB", "2.9 GB".
@@ -388,6 +410,12 @@ fn shown(p: &std::path::Path) -> String {
     p.display().to_string().replace('/', "\\")
 }
 
+/// "4 GB", "1.5 GB" (to the nearest half).
+fn gb(mb: u32) -> String {
+    let halves = (mb + 256) / 512;
+    format!("{}{} GB", halves / 2, if halves % 2 == 1 { ".5" } else { "" })
+}
+
 fn gpu_name(g: &Gpu) -> String {
     match g {
         Gpu::Auto => "Automatic".into(),
@@ -414,25 +442,42 @@ impl App {
         if p == Page::New {
             let names: Vec<_> = self.list.iter().map(|s| s.i.name.clone()).collect();
             self.name = (1..).map(|n| if n == 1 { "Phone".to_string() } else { format!("Phone {n}") }).find(|n| config::check_name(n, &names).is_ok()).unwrap();
-            self.draft = Instance { ram_gb: if self.ram < 8 { 2 } else { 4 }, ..Default::default() };
+            self.draft = Instance::default().of_kind(self.settings.image.is_some() || self.settings.android.is_none(), self.classic_ram());
         } else {
             self.name = self.current().map(|s| s.i.name.clone()).unwrap_or_default();
         }
         if let (Page::Dashboard | Page::Storage, Some(dir)) = (p, self.chosen.clone()) {
-            // Count its files aside: there are thousands.
-            let sizes = self.sizes.clone();
-            if sizes.lock().unwrap().insert(dir.clone(), None) != Some(None) {
-                std::thread::spawn(move || {
-                    let n = folder_size(&dir);
-                    sizes.lock().unwrap().insert(dir, Some(n));
-                });
-            }
+            self.count(dir);
         }
+    }
+
+    /// Count its files aside: there can be thousands.
+    fn count(&self, dir: PathBuf) {
+        let sizes = self.sizes.clone();
+        if sizes.lock().unwrap().insert(dir.clone(), None) != Some(None) {
+            std::thread::spawn(move || {
+                let n = folder_size(&dir);
+                sizes.lock().unwrap().insert(dir, Some(n));
+            });
+        }
+    }
+
+    fn classic_ram(&self) -> u32 {
+        if self.ram < 8 { 2048 } else { 4096 }
+    }
+
+    /// Where the Android of instances of this kind is.
+    fn system(&self, light: bool) -> Option<&Path> {
+        if light { self.settings.image.as_deref() } else { self.settings.android.as_deref() }
     }
 
     fn refresh(&mut self) {
         let list = self.home.instances();
-        self.list = list.into_iter().map(|(dir, i)| Shown { running: running(&dir).map(|p| (p, win::phone_window(p).is_some())), dir, i }).collect();
+        let ran: Vec<_> = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.dir.clone()).collect();
+        let list = list.into_iter().map(|(dir, i)| (running(&dir).map(|p| (p, win::phone_window(p).is_some())), dir, i));
+        self.list = list.map(|(running, dir, i)| Shown { running, stopping: running.is_some_and(|r| !r.1 && self.opened.contains(&r.0)), dir, i }).collect();
+        self.list.iter().filter(|s| s.running.is_none() && ran.contains(&s.dir)).for_each(|s| self.count(s.dir.clone()));
+        self.opened = self.list.iter().filter_map(|s| s.running.filter(|r| r.1 || s.stopping)).map(|r| r.0).collect();
         if self.current().is_none() {
             self.chosen = self.list.first().map(|s| s.dir.clone());
             match (&self.chosen, self.page) {
@@ -578,6 +623,7 @@ impl App {
             let name = &s.i.name;
             let state = match s.running {
                 None => ("Off", DIM),
+                _ if s.stopping => ("Stopping", AMBER),
                 Some((_, false)) => ("Starting", AMBER),
                 Some((_, true)) => ("On", GREEN),
             };
@@ -647,12 +693,17 @@ impl App {
         c.outline(icon, 3.0, TEAL, 1.8);
         c.fill(rect(icon.x + w / 2.0 - 3.0, icon.y + h - 4.5, 6.0, 1.5), 0.0, TEAL);
         let n = c.text(&i.name, rect(a.x + 42.0, a.y, a.w - 380.0, 36.0), 21.0, true, TEXT, Align::Left);
-        let system = self.settings.android.as_deref().and_then(config::android_version).unwrap_or("No Android chosen".into());
+        let system = self.system(i.light).and_then(config::android_version).unwrap_or("No Android chosen".into());
+        let system = if i.light { system + ", light" } else { system };
         c.fill(rect(a.x + 42.0 + n + 12.0, a.y + 12.0, 1.0, 14.0), 0.0, LINE);
         c.text(&system, rect(a.x + 42.0 + n + 24.0, a.y + 1.0, 160.0, 36.0), 13.0, false, DIM, Align::Left);
         let right = a.x + a.w;
         match run {
-            None if self.settings.android.is_none() => self.button(c, rect(right - 170.0, a.y + 2.0, 170.0, 32.0), "Choose Android's files", BLUE, true, Act::PickAndroid),
+            _ if self.current().is_some_and(|s| s.stopping) => _ = c.text("Saving…", rect(right - 120.0, a.y + 2.0, 120.0, 32.0), 13.5, true, AMBER, Align::Right),
+            None if self.system(i.light).is_none() => {
+                let (label, act) = if i.light { ("Choose Android's image", Act::PickImage) } else { ("Choose Android's files", Act::PickAndroid) };
+                self.button(c, rect(right - 180.0, a.y + 2.0, 180.0, 32.0), label, BLUE, true, act)
+            }
             None => self.button(c, rect(right - 120.0, a.y + 2.0, 120.0, 32.0), "Start", BLUE, true, Act::Start),
             Some((_, open)) => {
                 self.button(c, rect(right - 100.0, a.y + 2.0, 100.0, 32.0), "Stop", RED, false, Act::Stop);
@@ -675,15 +726,15 @@ impl App {
         let (x, y) = (p.x + 134.0, p.y + 46.0 + (p.h - 62.0) / 2.0);
         c.arc(x, y, r, 12.0, 0.0, 360.0, 0xff24_3450);
         let used = u.map_or(0, |u| u.memory);
-        let part = (used as f32 / ((i.ram_gb as u64) << 30) as f32).min(1.0);
+        let part = (used as f32 / ((i.most_mb() as u64) << 20) as f32).min(1.0);
         let steps = (part * 120.0).ceil() as u32;
         for k in 0..steps {
             // (Each a little longer, so that no gaps show.)
             c.arc(x, y, r, 12.0, k as f32 * 3.0, 3.6f32.min(part * 360.0 - k as f32 * 3.0 + 0.6), mix(VIOLET, TEAL, k as f32 / steps as f32));
         }
         let (top, big, low) = match run {
-            None => ("Turned off", format!("{} GB", i.ram_gb), "when it starts".to_string()),
-            Some((_, open)) => (if open { "In use" } else { "Starting" }, bytes(used), format!("of {} GB", i.ram_gb)),
+            None => ("Turned off", gb(i.most_mb()), "when it starts".to_string()),
+            Some((_, open)) => (if open { "In use" } else if self.current().is_some_and(|s| s.stopping) { "Stopping" } else { "Starting" }, bytes(used), format!("of {}", gb(i.most_mb()))),
         };
         c.text(top, rect(x - 70.0, y - 40.0, 140.0, 20.0), 12.5, false, SOFT, Align::Center);
         c.text(&big, rect(x - 70.0, y - 20.0, 140.0, 38.0), 26.0, true, if run.is_some() { TEXT } else { SOFT }, Align::Center);
@@ -723,7 +774,7 @@ impl App {
         let w = (a.w - 32.0) / 2.0;
         let shares = [
             ("Processor cores", format!("{} of {}", i.cores, self.threads), i.cores as f32 / self.threads as f32, BLUE),
-            ("Memory it may use", format!("{} of {} GB", i.ram_gb, self.ram), i.ram_gb as f32 / self.ram as f32, TEAL),
+            ("Memory it may use", format!("{} of {} GB", gb(i.most_mb()), self.ram), i.most_mb() as f32 / 1024.0 / self.ram as f32, TEAL),
         ];
         for (k, (label, value, part, color)) in shares.into_iter().enumerate() {
             let x = a.x + k as f32 * (w + 32.0);
@@ -803,16 +854,17 @@ impl App {
         c.fill(p, 8.0, PANEL);
         c.text("CPU cores", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left);
         c.text(&format!("This PC has {}", self.threads), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right);
-        let stops = CORES.iter().map(|&n| (n.to_string(), (n <= self.threads).then(|| with(&|i| i.cores = n)))).collect();
-        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, CORES.iter().position(|n| *n == i.cores).unwrap());
-        c.text("Android runs on 1 core in this version. A higher choice is kept for when more work.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, AMBER, Align::Left);
+        let stops = i.all_cores().iter().map(|&n| (n.to_string(), (n <= self.threads).then(|| with(&|i| i.cores = n)))).collect();
+        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, i.all_cores().iter().position(|n| *n == i.cores).unwrap());
+        let (note, color) = if i.light { ("2 cores are enough for most apps, and leave more for other instances.", DIM) } else { ("Android runs on 1 core in this version. A higher choice is kept for when more work.", AMBER) };
+        c.text(note, rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, color, Align::Left);
         let p = rect(a.x, a.y + 158.0, a.w, 146.0);
         c.fill(p, 8.0, PANEL);
         c.text("Memory", rect(p.x + 20.0, p.y + 14.0, 200.0, 22.0), 14.0, true, TEXT, Align::Left);
         c.text(&format!("This PC has {} GB", self.ram), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right);
-        let stops = RAM_GB.iter().map(|&n| (format!("{n} GB"), (n < self.ram).then(|| with(&|i| i.ram_gb = n)))).collect();
-        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, RAM_GB.iter().position(|n| *n == i.ram_gb).unwrap());
-        c.text("Android 17 is best with 4 GB or more.", rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left);
+        let stops = i.all_ram().iter().map(|&n| (gb(n), (n < self.ram * 1024).then(|| with(&|i| i.ram_mb = n)))).collect();
+        self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, i.all_ram().iter().position(|n| *n == i.ram_mb).unwrap());
+        c.text(if i.light { "1.5 GB is enough for everyday apps. Drawing the screen takes up to 0.5 GB more of the PC's." } else { "Android 17 is best with 4 GB or more." }, rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, DIM, Align::Left);
         p.y + p.h + 16.0
     }
 
@@ -925,24 +977,31 @@ impl App {
         let w = (a.w - 24.0) / 2.0;
         self.name_field(c, a.x, y, w);
         let _ = self.mode(c, rect(a.x + w + 24.0, y, w, 0.0), &i);
-        let y = self.processor(c, rect(a.x, y + 86.0, a.w, 0.0), &i);
+        // (Its kind is for good: the two keep their files differently.)
+        let half = (a.w - 8.0) / 2.0;
+        for (k, (name, note, light)) in [("Light", "Starts fast, little memory, no sound yet", true), ("Classic", "HyperFluid's own Linux, with sound", false)].into_iter().enumerate() {
+            let to = if light == i.light { i.clone() } else { i.clone().of_kind(light, self.classic_ram()) };
+            self.option(c, rect(a.x + k as f32 * (half + 8.0), y + 82.0, half, 40.0), name, note, i.light == light, to);
+        }
+        let y = self.processor(c, rect(a.x, y + 134.0, a.w, 0.0), &i);
         c.text("Graphics card", rect(a.x, y - 4.0, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
         let all: Vec<_> = [Gpu::Auto].into_iter().chain(self.cards.iter().map(|x| Gpu::Card(x.0.clone()))).chain([Gpu::Software]).collect();
         let w = (a.w - 8.0 * (all.len() - 1) as f32) / all.len() as f32;
         for (k, gpu) in all.into_iter().enumerate() {
             self.option(c, rect(a.x + k as f32 * (w + 8.0), y + 24.0, w, 40.0), &gpu_name(&gpu), "", i.gpu == gpu, Instance { gpu, ..i.clone() });
         }
-        let y = y + 48.0;
-        self.button(c, rect(a.x, y + 32.0, 130.0, 34.0), "Create", BLUE, true, Act::Create);
+        // (Where an instance's own buttons are.)
+        let right = a.x + a.w;
+        self.button(c, rect(right - 120.0, a.y + 2.0, 120.0, 32.0), "Create", BLUE, true, Act::Create);
         if self.chosen.is_some() {
-            self.button(c, rect(a.x + 142.0, y + 32.0, 110.0, 34.0), "Cancel", BLUE, false, Act::Go(Page::Dashboard));
+            self.button(c, rect(right - 230.0, a.y + 2.0, 100.0, 32.0), "Cancel", BLUE, false, Act::Go(Page::Dashboard));
         }
     }
 
     fn draw_pc(&mut self, c: &Canvas, a: RectF) {
         self.title(c, a, "This PC");
-        let on: u32 = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.i.ram_gb).sum();
-        let mut rows = vec![("Processor".to_string(), format!("{} threads", self.threads)), ("Memory".into(), format!("{} GB", self.ram)), ("Given to running instances".into(), if on == 0 { "Nothing is running".into() } else { format!("Up to {on} GB") })];
+        let on: u32 = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.i.most_mb()).sum();
+        let mut rows = vec![("Processor".to_string(), format!("{} threads", self.threads)), ("Memory".into(), format!("{} GB", self.ram)), ("Given to running instances".into(), if on == 0 { "Nothing is running".into() } else { format!("Up to {}", gb(on)) })];
         rows.extend(self.cards.iter().enumerate().map(|(k, x)| (format!("Graphics card {}", k + 1), gpu_name(&Gpu::Card(x.0.clone())))));
         for (k, (label, value)) in rows.into_iter().enumerate() {
             let r = rect(a.x, a.y + 54.0 + k as f32 * 46.0, a.w, 42.0);
@@ -956,10 +1015,12 @@ impl App {
         self.title(c, a, "Settings");
         let android = self.settings.android.clone();
         let angle = self.settings.angle.clone();
-        let version = android.as_deref().and_then(config::android_version).map_or(String::new(), |v| v + ". ");
+        let image = self.settings.image.clone();
+        let version = |d: &Option<PathBuf>| d.as_deref().and_then(config::android_version).map_or(String::new(), |v| v + ". ");
         let near = beside("").is_some_and(|d| config::is_angle(&d));
         let rows = [
-            ("Android's files", format!("{version}All instances share them; each keeps its own apps and data."), android, "Not chosen", Act::PickAndroid),
+            ("Android's image, for light instances", format!("{}Google's, as downloaded. All light instances share it.", version(&image)), image, "Not chosen", Act::PickImage),
+            ("Android's files, for classic instances", format!("{}The image, unpacked. All classic instances share them.", version(&android)), android, "Not chosen", Act::PickAndroid),
             ("Graphics files (ANGLE)", "libEGL.dll and libGLESv2.dll. Nothing is drawn without them.".to_string(), angle, if near { "Beside the program" } else { "Not chosen" }, Act::PickAngle),
         ];
         let mut y = a.y + 54.0;

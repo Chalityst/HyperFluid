@@ -33,14 +33,7 @@ fn ask_linux(to: Feed) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(at));
         for k in keys {
-            for (code, down) in [(56, 1), (SYSRQ, 1), (k, 1), (k, 0), (SYSRQ, 0), (56, 0)] {
-                let mut e = [0u8; 8];
-                e[0] = 1;
-                e[2..4].copy_from_slice(&u16::to_le_bytes(code));
-                e[4] = down;
-                to.events.lock().unwrap().extend([e, [0; 8]]);
-            }
-            to.dev.poke();
+            to.sysrq(k);
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     });
@@ -55,8 +48,22 @@ pub struct Feed {
     events: Arc<Mutex<VecDeque<[u8; 8]>>>,
 }
 
+impl Feed {
+    /// Ask Linux itself for something (31 is S: write everything down).
+    pub fn sysrq(&self, key: u16) {
+        for (code, down) in [(56, 1), (SYSRQ, 1), (key, 1), (key, 0), (SYSRQ, 0), (56, 0)] {
+            let mut e = [0u8; 8];
+            e[0] = 1;
+            e[2..4].copy_from_slice(&u16::to_le_bytes(code));
+            e[4] = down;
+            self.events.lock().unwrap().extend([e, [0; 8]]);
+        }
+        self.dev.poke();
+    }
+}
+
 /// What a device says of itself, asked as Linux programs ask.
-fn settings(kind: Kind) -> HashMap<[u8; 2], Vec<u8>> {
+fn settings(kind: Kind, sysrq: bool) -> HashMap<[u8; 2], Vec<u8>> {
     let c = input::open(kind);
     let ask = |nr: u64| match c.borrow_mut().ioctl(2 << 30 | 128 << 16 | 0x45 << 8 | nr, |_| Err(0)) {
         Ok(Reply::Data(d)) => d,
@@ -84,21 +91,21 @@ fn settings(kind: Kind) -> HashMap<[u8; 2], Vec<u8>> {
             all.insert([0x12, axis], a[4..].to_vec());
         }
     }
-    if let (Kind::Keyboard, Some(_), Some(keys)) = (kind, asked(), all.get_mut(&[0x11, 1])) {
+    if let (Kind::Keyboard, true, Some(keys)) = (kind, sysrq, all.get_mut(&[0x11, 1])) {
         keys[SYSRQ as usize / 8] |= 1 << (SYSRQ % 8);
     }
     all.retain(|_, v| v.iter().any(|b| *b != 0));
     all
 }
 
-pub fn start(ram: Ram, irq: Interrupter) -> Vec<(Arc<Virtio>, Feed)> {
+pub fn start(ram: Ram, irq: Interrupter, sysrq: bool) -> Vec<(Arc<Virtio>, Feed)> {
     let kinds = [Kind::Touch, Kind::Keyboard, Kind::Mouse];
     let n = if input::desktop() { 3 } else { 2 };
-    kinds[..n].iter().zip(SLOT..).map(|(&kind, slot)| device(kind, slot, ram, irq)).collect()
+    kinds[..n].iter().zip(SLOT..).map(|(&kind, slot)| device(kind, slot, ram, irq, sysrq || asked().is_some())).collect()
 }
 
-fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter) -> (Arc<Virtio>, Feed) {
-    let dev = Virtio::new(slot, (18, 9), 0, Settings::Asked(settings(kind)), 2, ram, irq);
+fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter, sysrq: bool) -> (Arc<Virtio>, Feed) {
+    let dev = Virtio::new(slot, (18, 9), 0, Settings::Asked(settings(kind, sysrq)), 2, ram, irq);
     let events: Arc<Mutex<VecDeque<[u8; 8]>>> = Default::default();
     let (mut w, from) = (Worker::new(dev.clone()), events.clone());
     let begun = Instant::now();
@@ -188,13 +195,13 @@ mod tests {
 
     #[test]
     fn devices_say_what_they_are() {
-        let t = settings(Kind::Touch);
+        let t = settings(Kind::Touch, false);
         assert_eq!(t[&[1, 0]], b"virtio_input_multi_touch_1");
         assert_eq!(t[&[0x10, 0]][0], 2, "on the display itself");
         assert_eq!(t[&[0x12, 0x35]].len(), 20);
         assert_eq!(t[&[0x12, 0x35]][4..8], (crate::device::current().width as i32 - 1).to_le_bytes());
         assert!(!t.contains_key(&[0x11, 0x14]) && !t.contains_key(&[0x12, 0]));
-        let k = settings(Kind::Keyboard);
+        let k = settings(Kind::Keyboard, false);
         assert!(k.contains_key(&[0x11, 1]) && k.contains_key(&[0x11, 0x14]) && !k.contains_key(&[0x10, 0]));
         assert!(k.values().all(|v| v.len() <= 128));
     }

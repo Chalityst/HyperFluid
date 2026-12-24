@@ -4,13 +4,20 @@
 //! `name=value`), `data` (that phone's own files; see `HF_DATA`), `log.txt`
 //! of the last run and `running` (its process, while it runs). Android's
 //! system files are shared by all.
+//!
+//! A light instance runs Android's own Linux kernel (`hf linux`) from
+//! Google's image as it is; its `data` holds disks. The others run on
+//! HyperFluid's own Linux, from unpacked files. Neither can become the other.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub const CORES: [u32; 4] = [1, 2, 4, 8];
-pub const RAM_GB: [u32; 5] = [2, 4, 6, 8, 12];
+pub const RAM_MB: [u32; 5] = [2048, 4096, 6144, 8192, 12288];
+/// For light ones (the kernel's devices leave room for 3 GB).
+pub const LIGHT_CORES: [u32; 3] = [1, 2, 4];
+pub const LIGHT_RAM_MB: [u32; 3] = [1536, 2048, 3000];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Gpu {
@@ -25,8 +32,9 @@ pub enum Gpu {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     pub name: String,
+    pub light: bool,
     pub cores: u32,
-    pub ram_gb: u32,
+    pub ram_mb: u32,
     pub gpu: Gpu,
     pub desktop: bool,
     /// The full number of pixels, rather than fewer and faster.
@@ -35,28 +43,54 @@ pub struct Instance {
 
 impl Default for Instance {
     fn default() -> Self {
-        Instance { name: String::new(), cores: 1, ram_gb: 4, gpu: Gpu::Auto, desktop: false, sharp: false }
+        Instance { name: String::new(), light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, sharp: false }
     }
 }
 
 impl Instance {
+    /// With what suits its kind.
+    pub fn of_kind(self, light: bool, ram_mb: u32) -> Instance {
+        let (cores, ram_mb) = if light { (2, 1536) } else { (1, ram_mb) };
+        Instance { light, cores, ram_mb, ..self }
+    }
+
+    pub fn all_cores(&self) -> &'static [u32] {
+        if self.light { &LIGHT_CORES } else { &CORES }
+    }
+
+    pub fn all_ram(&self) -> &'static [u32] {
+        if self.light { &LIGHT_RAM_MB } else { &RAM_MB }
+    }
+
+    /// All the memory it may take from the PC: drawing needs some besides
+    /// a light one's own.
+    pub fn most_mb(&self) -> u32 {
+        self.ram_mb + if self.light { 512 } else { 0 }
+    }
+
     pub fn to_text(&self) -> String {
         let gpu = match &self.gpu {
             Gpu::Auto => "auto".into(),
             Gpu::Software => "software".into(),
             Gpu::Card(c) => format!("card:{c}"),
         };
-        format!("name={}\ncores={}\nram_gb={}\ngpu={gpu}\nmode={}\nscreen={}\n", self.name, self.cores, self.ram_gb, if self.desktop { "desktop" } else { "phone" }, if self.sharp { "sharp" } else { "fast" })
+        format!("name={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\n", self.name, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, if self.sharp { "sharp" } else { "fast" })
     }
 
     /// (What is missing or unreadable keeps its default.)
     pub fn from_text(text: &str) -> Instance {
         let mut i = Instance::default();
+        if text.lines().any(|l| l.trim() == "kind=light") {
+            i = i.of_kind(true, 0);
+        }
+        // (Older ones have whole GB.)
+        let ram = |v: Option<u32>, i: &Instance| v.filter(|r| i.all_ram().contains(r)).unwrap_or(i.ram_mb);
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             match k {
                 "name" => i.name = v.trim().into(),
-                "cores" => i.cores = v.parse().ok().filter(|c| CORES.contains(c)).unwrap_or(i.cores),
-                "ram_gb" => i.ram_gb = v.parse().ok().filter(|r| RAM_GB.contains(r)).unwrap_or(i.ram_gb),
+                "cores" => i.cores = v.parse().ok().filter(|c| i.all_cores().contains(c)).unwrap_or(i.cores),
+                "ram_gb" => i.ram_mb = ram(v.parse::<u32>().ok().and_then(|g| g.checked_mul(1024)), &i),
+                "ram_mb" => i.ram_mb = ram(v.parse().ok(), &i),
                 "gpu" => {
                     i.gpu = match (v, v.strip_prefix("card:")) {
                         (_, Some(c)) => Gpu::Card(c.into()),
@@ -102,6 +136,8 @@ pub fn check_name(name: &str, others: &[String]) -> Result<(), &'static str> {
 pub struct Settings {
     /// Android's unpacked system.
     pub android: Option<PathBuf>,
+    /// Google's image as downloaded (`system.img` and more), for light ones.
+    pub image: Option<PathBuf>,
     /// Where ANGLE's two files are, if not beside `hf.exe`.
     pub angle: Option<PathBuf>,
 }
@@ -111,14 +147,19 @@ pub fn is_android(dir: &Path) -> bool {
     dir.join("system/bin/init").is_file()
 }
 
+/// A folder with Google's image in it?
+pub fn is_image(dir: &Path) -> bool {
+    ["kernel-ranchu", "ramdisk.img", "system.img", "encryptionkey.img"].iter().all(|f| dir.join(f).is_file())
+}
+
 /// A folder with ANGLE in it?
 pub fn is_angle(dir: &Path) -> bool {
     ["libEGL.dll", "libGLESv2.dll"].iter().all(|f| dir.join(f).is_file())
 }
 
-/// "Android 17", from the image itself.
+/// "Android 17", from the files or the image itself.
 pub fn android_version(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("system/build.prop")).ok()?;
+    let text = std::fs::read_to_string(dir.join("system/build.prop")).or_else(|_| std::fs::read_to_string(dir.join("build.prop"))).ok()?;
     let v = text.lines().find_map(|l| l.strip_prefix("ro.build.version.release=").or(l.strip_prefix("ro.system.build.version.release=")))?;
     Some(format!("Android {}", v.trim()))
 }
@@ -126,8 +167,14 @@ pub fn android_version(dir: &Path) -> Option<String> {
 /// The program's arguments and environment for an instance kept in `dir`.
 /// `card`: the graphics card it names, as this start of Windows numbers it.
 pub fn command(i: &Instance, dir: &Path, s: &Settings, card: Option<u64>) -> Result<(Vec<OsString>, Vec<(&'static str, OsString)>), String> {
-    let root = s.android.as_ref().filter(|r| is_android(r)).ok_or("Choose the folder with Android's files first (Settings).")?;
-    let args: Vec<OsString> = vec!["run".into(), "--mem".into(), (i.ram_gb * 1024).to_string().into(), "--root".into(), root.into(), "/system/bin/init".into(), "--".into(), "second_stage".into()];
+    let ram = i.ram_mb.to_string();
+    let args: Vec<OsString> = if i.light {
+        let image = s.image.as_ref().filter(|r| is_image(r)).ok_or("Choose the folder with Android's image first (Settings).")?;
+        vec!["linux".into(), "--image".into(), image.into(), "--phone".into(), dir.join("data").into(), "--cpus".into(), i.cores.to_string().into(), "--mb".into(), ram.into()]
+    } else {
+        let root = s.android.as_ref().filter(|r| is_android(r)).ok_or("Choose the folder with Android's files first (Settings).")?;
+        vec!["run".into(), "--mem".into(), ram.into(), "--root".into(), root.into(), "/system/bin/init".into(), "--".into(), "second_stage".into()]
+    };
     let mut env: Vec<(&str, OsString)> = vec![
         ("HF_DATA", dir.join("data").into()),
         ("HF_TITLE", i.name.clone().into()),
@@ -151,22 +198,24 @@ pub fn command(i: &Instance, dir: &Path, s: &Settings, card: Option<u64>) -> Res
 pub struct Home(pub PathBuf);
 
 impl Home {
-    /// `HF_MANAGER_HOME`, or in the user's local application data.
+    /// `HF_MANAGER_HOME`, or the folder `home` beside this program if there
+    /// is one, or in the user's local application data.
     pub fn find() -> Home {
         let own = std::env::var_os("HF_MANAGER_HOME").map(PathBuf::from);
-        Home(own.unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("HyperFluid")))
+        let near = || Some(std::env::current_exe().ok()?.with_file_name("home")).filter(|d| d.is_dir());
+        Home(own.or_else(near).unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("HyperFluid")))
     }
 
     pub fn settings(&self) -> Settings {
         let text = std::fs::read_to_string(self.0.join("settings.cfg")).unwrap_or_default();
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).filter(|v| !v.is_empty()).map(PathBuf::from);
-        Settings { android: get("android"), angle: get("angle") }
+        Settings { android: get("android"), image: get("image"), angle: get("angle") }
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
         std::fs::create_dir_all(&self.0)?;
         let show = |p: &Option<PathBuf>| p.as_ref().map_or(String::new(), |p| p.display().to_string());
-        write(&self.0.join("settings.cfg"), &format!("android={}\nangle={}\n", show(&s.android), show(&s.angle)))
+        write(&self.0.join("settings.cfg"), &format!("android={}\nimage={}\nangle={}\n", show(&s.android), show(&s.image), show(&s.angle)))
     }
 
     /// Every instance: its folder and settings, by name.
@@ -222,8 +271,8 @@ mod tests {
     fn instances_are_kept() {
         let h = home("kept");
         assert!(h.instances().is_empty());
-        let a = Instance { name: "Work = play".into(), cores: 4, ram_gb: 8, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, sharp: true };
-        let b = Instance { name: "b".into(), ..Default::default() };
+        let a = Instance { name: "Work = play".into(), light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, sharp: true };
+        let b = Instance { name: "b".into(), ..Default::default() }.of_kind(true, 0);
         let dir = h.create(&a).unwrap();
         assert_ne!(h.create(&b).unwrap(), dir);
         assert_eq!(h.instances().iter().map(|i| &i.1).collect::<Vec<_>>(), [&b, &a]);
@@ -231,7 +280,9 @@ mod tests {
         assert_eq!(h.instances()[0].1.name, "A");
         // Damaged settings are the defaults.
         assert_eq!(Instance::from_text("name=x\ncores=3\nram_gb=-1\nnonsense"), Instance { name: "x".into(), ..Default::default() });
-        let s = Settings { android: Some("C:/a b".into()), angle: None };
+        assert_eq!(Instance::from_text("name=x\nram_gb=8").ram_mb, 8192, "from before");
+        assert_eq!(Instance::from_text("ram_mb=8192\nkind=light"), Instance::default().of_kind(true, 0), "too much for a light one");
+        let s = Settings { android: Some("C:/a b".into()), image: Some("D:/i".into()), angle: None };
         h.save_settings(&s).unwrap();
         assert_eq!(h.settings(), s);
         std::fs::remove_dir_all(&h.0).unwrap();
@@ -250,8 +301,8 @@ mod tests {
     fn how_one_is_started() {
         let h = home("start");
         let root = h.0.join("android");
-        let mut s = Settings { android: Some(root.clone()), angle: None };
-        let i = Instance { name: "P".into(), ram_gb: 6, gpu: Gpu::Card("X".into()), ..Default::default() };
+        let mut s = Settings { android: Some(root.clone()), ..Default::default() };
+        let i = Instance { name: "P".into(), ram_mb: 6144, gpu: Gpu::Card("X".into()), ..Default::default() };
         assert!(command(&i, &h.0, &s, Some(1)).is_err(), "no Android there");
         std::fs::create_dir_all(root.join("system/bin")).unwrap();
         std::fs::write(root.join("system/bin/init"), "").unwrap();
@@ -265,6 +316,14 @@ mod tests {
         assert_eq!(get("HF_GPU_CARD").unwrap(), "1234");
         assert_eq!((get("HF_SCREEN").unwrap(), get("HF_ANGLE_DIR").unwrap()), ("720x1560@280".into(), "C:/angle".into()));
         assert!(get("HF_DATA").unwrap().ends_with("data"));
+        let i = i.of_kind(true, 0);
+        assert!(command(&i, &h.0, &s, Some(1)).is_err(), "no image");
+        for f in ["kernel-ranchu", "ramdisk.img", "system.img", "encryptionkey.img"] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        s.image = Some(root);
+        let (args, _) = command(&i, &h.0, &s, Some(1)).unwrap();
+        assert_eq!((&args[0], &args[5..]), (&"linux".into(), &["--cpus", "2", "--mb", "1536"].map(OsString::from)[..]));
         std::fs::remove_dir_all(&h.0).unwrap();
     }
 }

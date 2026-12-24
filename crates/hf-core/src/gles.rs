@@ -296,6 +296,13 @@ pub fn save(h: &mut Host, path: &str) -> bool {
     px.map(|px| save_bmp(path, w, hh, &px)).is_some()
 }
 
+/// Show the frame that is on show once more.
+pub fn post_again(h: &mut Host) {
+    if let Some((tex, w, hh)) = h.posted.and_then(|id| h.buffers.get(&id)).map(|b| (b.tex, b.width, b.height)) {
+        post(h, tex, w, hh);
+    }
+}
+
 /// rcFBPost: show a color buffer in the window (its first row at the top),
 /// and with `HF_SCREENSHOT=<file.bmp>` save it there.
 pub fn post(h: &mut Host, tex: u32, width: u32, height: u32) {

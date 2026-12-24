@@ -10,7 +10,7 @@ use crate::inet::sys::Bell;
 use crate::whp::Interrupter;
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{fence, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -485,7 +485,8 @@ struct Disk {
 /// Start a disk, with a thread of its own (it ends with this program:
 /// the guest's memory is given back only then).
 pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) -> Result<Arc<Virtio>, String> {
-    let file = File::options().read(true).write(!readonly).open(path).map_err(|e| format!("{path}: {e}"))?;
+    // (FILE_SHARE_READ: two phones writing to one disk would ruin it.)
+    let file = File::options().read(true).write(!readonly).share_mode(if readonly { 7 } else { 1 }).open(path).map_err(|e| format!("{path}: {e}"))?;
     let sectors = file.metadata().map_err(|e| e.to_string())?.len() / 512;
     Ok(start(slot, Store::File(file), sectors, readonly, ram, irq))
 }
@@ -525,7 +526,18 @@ impl Disk {
         let mut offset = sector * 512;
         let mut wrote = 1;
         let mut ok = 0u8;
-        for &(addr, len, to_guest) in &parts[1..parts.len() - 1] {
+        let mut parts = &parts[1..parts.len() - 1];
+        if kind == 1 {
+            // Many zeros (Android readies unused tables so) need no room.
+            let all: u64 = parts.iter().map(|p| p.1 as u64).sum();
+            let zeros = |p: &(u64, usize, bool)| self.ram.bytes(p.0, p.1).is_some_and(|b| b.iter().all(|v| *v == 0));
+            if let Store::File(f) = &self.store {
+                if all >= 1 << 16 && !self.readonly && offset + all <= self.sectors * 512 && parts.iter().all(zeros) && super::phone::zero(f, offset, all).is_ok() {
+                    parts = &[];
+                }
+            }
+        }
+        for &(addr, len, to_guest) in parts {
             let Some(b) = self.ram.bytes(addr, len) else {
                 ok = 1;
                 break;

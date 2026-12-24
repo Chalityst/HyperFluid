@@ -9,7 +9,8 @@
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
 //! [--mb n] [--light] [--append <text>] [--seconds n] [--populate]
 //! [--disk <slot>:<file>] [--rodisk <slot>:<file>] [--bootconfig <file>]
-//! [--picture <file.bmp>]`
+//! [--picture <file.bmp>]`, or for a phone with its own disks in a folder
+//! `hf linux --image <folder> --phone <folder> [--light] ...` ([`phone`])
 
 use crate::whp::{reg, HostMem, Value, Vm, MAP_R, MAP_W, MAP_X};
 use std::io::Write;
@@ -20,6 +21,7 @@ mod goldfish;
 mod input;
 mod net;
 mod pci;
+mod phone;
 mod product;
 mod vsock;
 
@@ -80,12 +82,17 @@ struct Args {
     disks: Vec<(u8, String, bool)>,
     /// Android's settings (`androidboot.x=y`), a file of lines.
     bootconfig: Option<String>,
+    /// The same, as text.
+    settings: String,
+    /// A phone with its disks in a folder.
+    phone: bool,
     /// Save the screen here at the end.
     picture: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false, disks: Vec::new(), bootconfig: None, picture: None };
+    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false, disks: Vec::new(), bootconfig: None, settings: String::new(), phone: false, picture: None };
+    let (mut image, mut phone) = (None, None);
     let mut it = args.iter();
     while let Some(k) = it.next() {
         let mut v = || it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -111,11 +118,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 let (slot, file) = d.split_once(':').ok_or("--disk <slot>:<file>")?;
                 a.disks.push((num(slot.into())?.clamp(1, 31) as u8, file.into(), k == "--rodisk"));
             }
+            "--image" => image = Some(v()?),
+            "--phone" => phone = Some(v()?),
             "--bootconfig" => a.bootconfig = Some(v()?),
             "--picture" => a.picture = Some(v()?),
             "--populate" => a.populate = true,
             _ => a.kernel = k.clone(),
         }
+    }
+    if let Some(dir) = phone {
+        let image = image.ok_or("--phone needs --image <folder with Google's image>")?;
+        (a.phone, a.seconds) = (true, if args.iter().any(|k| k == "--seconds") { a.seconds } else { u64::MAX });
+        phone::set_up(&mut a, image.as_ref(), dir.as_ref())?;
     }
     if a.kernel.is_empty() {
         return Err("which kernel? (hf linux <kernel> --init <program>)".into());
@@ -231,6 +245,23 @@ fn clock(k: u8) -> u8 {
     (v / 10 * 16 + v % 10) as u8
 }
 
+/// Linux has said that all it had for the disks is written.
+static SAVED: AtomicBool = AtomicBool::new(false);
+
+/// Have Linux write everything down, and wait for it (10 s at most).
+fn save(keyboard: &input::Feed) {
+    // (Key 5: let it say so. Then S.)
+    keyboard.sysrq(6);
+    keyboard.sysrq(31);
+    let t = std::time::Instant::now();
+    while !SAVED.load(Relaxed) && t.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !SAVED.load(Relaxed) {
+        println!("[hf] Linux didn't say that it had saved everything");
+    }
+}
+
 /// What the processors share: the serial port and the I/O APIC.
 struct Devices {
     ier: u8,
@@ -276,6 +307,9 @@ impl Devices {
             0 => {
                 self.line.push(v);
                 if v == b'\n' {
+                    if self.line.windows(23).any(|w| w == b"Emergency Sync complete") {
+                        SAVED.store(true, Relaxed);
+                    }
                     let mut o = std::io::stdout().lock();
                     let _ = write!(o, "{:7.3} ", self.started.elapsed().as_secs_f64());
                     let _ = o.write_all(&self.line);
@@ -483,9 +517,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
             Err(e) => eprintln!("[hf] Android starts without HyperFluid's own files: {}: {e}", d.1),
         }
     }
-    if let Some(p) = &a.bootconfig {
+    if a.bootconfig.is_some() || !a.settings.is_empty() {
         // Settings at the end of the initrd, as the kernel looks for them.
-        let mut t = file(p)?;
+        let mut t = a.settings.clone().into_bytes();
+        t.extend(a.bootconfig.as_ref().map(|p| file(p)).transpose()?.unwrap_or_default());
         t.retain(|c| *c != b'\r');
         t.push(0);
         while (initrd.len() + t.len()) % 4 != 0 {
@@ -512,7 +547,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
         return Err("too little memory for this kernel".into());
     }
     mem[at as usize..at as usize + initrd.len()].copy_from_slice(&initrd);
-    let line = format!("console=ttyS0 8250.nr_uarts=1 panic=-1 reboot=k {}\0", a.append);
+    // (The counter is right by itself. On a busy PC Linux's own check of it,
+    // by counting ticks, fails: then its clock runs fast, up to twice.)
+    let line = format!("console=ttyS0 8250.nr_uarts=1 panic=-1 reboot=k tsc=reliable {}\0", a.append);
     mem[CMDLINE as usize..CMDLINE as usize + line.len()].copy_from_slice(line.as_bytes());
     acpi_tables(mem, a.cpus);
     // The boot parameters ("zero page").
@@ -589,7 +626,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let area = HostMem::new(goldfish::AREA_SIZE as usize).ok_or("not enough memory")?;
     // SAFETY: it is never given back.
     unsafe { vm.map(area.ptr, goldfish::AREA, goldfish::AREA_SIZE, MAP_R | MAP_W)? };
-    let (hands, feeds): (Vec<_>, Vec<_>) = input::start(memory, vm.interrupter()).into_iter().unzip();
+    let (hands, feeds): (Vec<_>, Vec<_>) = input::start(memory, vm.interrupter(), a.phone).into_iter().unzip();
+    let keyboard = feeds[1].clone();
     devices.extend(hands);
     devices.extend(net::start(memory, vm.interrupter()));
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
@@ -611,6 +649,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
         while !off.load(Relaxed) && !gold.closed() && started.elapsed().as_secs() < a.seconds {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        if a.phone && !off.load(Relaxed) {
+            // What Linux hasn't written to the disk yet would be lost.
+            save(&keyboard);
+        }
         if let Some(p) = &a.picture {
             println!("[hf] picture {}", if gold.picture(p) { "saved" } else { "not saved: nothing was shown" });
         }
@@ -626,6 +668,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     gold.stop();
     let n = |i: usize| EXITS[i].load(Relaxed);
     println!("[hf] {:.2} s; stops: {} port, {} device memory, {} other, {} recalled", started.elapsed().as_secs_f64(), n(2), n(1), n(0), n(3));
+    // (WHvX64RegisterTsc: with more time than went by, its clock is wrong.)
+    if let Ok(v) = vm.get(&[0x2000]) {
+        println!("[hf] its counter: {:.2} s", v[0].0[0] as f64 / tsc as f64);
+    }
     if let Some(what) = std::env::var("HF_FIND").ok().filter(|w| !w.is_empty()) {
         find(memory.bytes(0, size as usize).unwrap(), &what);
     }

@@ -457,6 +457,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let mut started = false;
     let mut hands = input::Hands::new(feeds, begun);
     let (mut looked, mut shots) = (Instant::now(), 0);
+    let mut shown = (Instant::now(), 0);
     loop {
         // The window's messages, also while there is always more to draw.
         if looked.elapsed() > Duration::from_millis(4) {
@@ -476,6 +477,15 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             if idle.elapsed() < Duration::from_micros(50) {
                 std::hint::spin_loop();
                 continue;
+            }
+            // Windows drops what is drawn while the monitor sleeps, and a
+            // quiet phone draws nothing new for long: show it once more.
+            if shown.0.elapsed() > Duration::from_secs(1) {
+                let mut h = host.borrow_mut();
+                if h.frames == shown.1 {
+                    crate::gles::post_again(&mut h);
+                }
+                shown = (Instant::now(), h.frames);
             }
             g.asleep.store(true, SeqCst);
             if g.jobs.lock().unwrap().is_empty() {
