@@ -68,6 +68,7 @@ fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter) -> (Arc<Virtio>, Fee
     let dev = Virtio::new(slot, (18, 9), 0, Settings::Asked(settings(kind)), 2, ram, irq);
     let events: Arc<Mutex<VecDeque<[u8; 8]>>> = Default::default();
     let (mut w, from) = (Worker::new(dev.clone()), events.clone());
+    let begun = Instant::now();
     let trace = std::env::var("HF_INPUT").is_ok_and(|v| v == "2");
     std::thread::spawn(move || loop {
         w.wait(None);
@@ -87,7 +88,7 @@ fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter) -> (Arc<Virtio>, Fee
             any = true;
         }
         if trace && (n > 0 || !events.is_empty()) {
-            eprintln!("[input] {kind:?}: {n} events, {} wait; {}", events.len(), w.about(0));
+            eprintln!("[input] {:.3} {kind:?}: {n} events, {} wait; {}", begun.elapsed().as_secs_f64(), events.len(), w.about(0));
         }
         drop(events);
         if any {
