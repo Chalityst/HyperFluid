@@ -116,6 +116,9 @@ pub struct Hands {
 impl Hands {
     /// (On the window's thread.)
     pub fn new(feeds: Vec<Feed>, begun: Instant) -> Hands {
+        // (Android 17 is the only one that starts this way.)
+        input::set_gain(Some(37));
+        input::paced();
         Hands { feeds: feeds.into_iter().map(|f| (input::open(f.kind), f)).map(|(c, f)| (f, c)).collect(), begun }
     }
 

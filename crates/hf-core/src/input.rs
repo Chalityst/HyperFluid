@@ -146,8 +146,16 @@ struct State {
 ///   a corner puts it in a known place. That happens whenever its place is
 ///   not known (`at` is `None`), as on entering the window, and motion that
 ///   ends at an edge is a push past that edge.
+///
+/// A real Linux kernel gives events its own times (see [`paced`]). There,
+/// motion really waits until Android takes the pointer as stopped, and what
+/// comes after it waits too; of several motions in a row the last counts.
+/// (The host's cursor, which is the one to be seen, doesn't wait.)
 #[derive(Default)]
 struct Mouse {
+    /// What waits, and when Android last got motion (host ns).
+    later: VecDeque<Host>,
+    moved: Option<u64>,
     /// Where Android's pointer is.
     at: Option<(f64, f64)>,
     buttons: BTreeSet<u16>,
@@ -159,6 +167,8 @@ struct Mouse {
 
 /// Longer than the 40 ms after which Android takes a pointer as stopped.
 const HOLD: u64 = 41_000_000;
+/// The same with room for some delay on the way.
+const PACE: u64 = 45_000_000;
 
 thread_local! {
     static POSTED: RefCell<VecDeque<Host>> = const { RefCell::new(VecDeque::new()) };
@@ -166,6 +176,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
     static DUMP: Cell<bool> = const { Cell::new(false) };
     static GAIN: Cell<f64> = const { Cell::new(1.0) };
+    static PACED: Cell<bool> = const { Cell::new(false) };
     /// The window is on show (or `HF_INPUT=1`).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Android has read the mouse's events, so it draws a pointer.
@@ -185,9 +196,15 @@ pub fn hides_cursor() -> bool {
 
 /// How far Android `sdk` moves its pointer for one step of the mouse,
 /// standing still before, with the pointer speed setting in the middle.
-/// (After 14: the first segment of its acceleration curve.)
+/// (After 14: the first segment of its acceleration curve, by the setting,
+/// and by the display's density.)
 pub fn set_gain(sdk: Option<u32>) {
-    GAIN.with(|g| g.set(if sdk.is_some_and(|v| v > 34) { 3.19 * 0.24 } else { 1.0 }));
+    GAIN.with(|g| g.set(if sdk.is_some_and(|v| v > 34) { 3.19 * 0.64 * crate::device::current().dpi as f64 / 320.0 } else { 1.0 }));
+}
+
+/// Events' times will be the guest's own.
+pub fn paced() {
+    PACED.with(|p| p.set(true));
 }
 
 /// The files of `/dev/input`.
@@ -233,9 +250,9 @@ pub fn post(e: Host) {
     let _ = POSTED.try_with(|p| p.borrow_mut().push_back(e));
 }
 
-/// Anything to deliver, or a wheel's drag to go on with?
+/// Anything to deliver, or something that waited to go on with?
 pub fn pending() -> bool {
-    POSTED.with(|p| !p.borrow().is_empty()) || STATE.with(|s| s.borrow().wheel.is_some())
+    POSTED.with(|p| !p.borrow().is_empty()) || STATE.with(|s| s.borrow().wheel.is_some() || !s.borrow().mouse.later.is_empty())
 }
 
 pub fn open(kind: Kind) -> Ref {
@@ -321,7 +338,38 @@ impl Mouse {
         }
     }
 
-    fn go(&mut self, to: (i32, i32), now: Now) {
+    /// Give Android what has waited long enough.
+    fn catch_up(&mut self, now: Now) {
+        while let Some(&e) = self.later.front() {
+            let done = match e {
+                Host::MouseMove(p) | Host::Button(_, _, p) | Host::Scroll(_, _, p) => self.go(p.pixel(), now),
+                Host::MouseLeave => self.leave(now),
+                _ => true,
+            };
+            if !done {
+                return;
+            }
+            self.later.pop_front();
+            match e {
+                Host::Button(code, down, _) => self.button(code, down, now),
+                Host::Scroll(x, y, _) => self.scroll([x, y], now),
+                Host::MouseLost => self.let_go(now),
+                _ => {}
+            }
+        }
+    }
+
+    /// May Android get motion now?
+    fn may_move(&mut self, now: Now) -> bool {
+        if PACED.with(Cell::get) && self.moved.is_some_and(|t| now.host < t + PACE) {
+            return false;
+        }
+        self.moved = Some(now.host);
+        true
+    }
+
+    /// Move there. False if that has to wait.
+    fn go(&mut self, to: (i32, i32), now: Now) -> bool {
         let d = crate::device::current();
         let gain = GAIN.with(Cell::get);
         // Steps that go at least this many pixels.
@@ -330,6 +378,9 @@ impl Mouse {
         let from = match self.at {
             Some(at) => at,
             None => {
+                if !self.may_move(now) {
+                    return false;
+                }
                 self.at = Some((0.0, 0.0));
                 self.emit(now, &[(EV_REL, REL_X, -2 * over(w)), (EV_REL, REL_Y, -2 * over(h))]);
                 (0.0, 0.0)
@@ -347,12 +398,16 @@ impl Mouse {
             }
         };
         let (x, y) = (by(from.0, to.0, w), by(from.1, to.1, h));
-        self.at = known.then_some((x.1, y.1));
         let moves = [(EV_REL, REL_X, x.0), (EV_REL, REL_Y, y.0)];
         let moves: Vec<_> = moves.into_iter().filter(|m| m.2 != 0).collect();
+        if !moves.is_empty() && !self.may_move(now) {
+            return false;
+        }
+        self.at = known.then_some((x.1, y.1));
         if !moves.is_empty() {
             self.emit(now, &moves);
         }
+        true
     }
 
     fn button(&mut self, code: u16, down: bool, now: Now) {
@@ -395,13 +450,16 @@ impl Mouse {
 
     /// The host's cursor left. A mouse has no event for that; Android's
     /// pointer goes to the right edge, which takes it out of sight and off
-    /// what it hovered over.
-    fn leave(&mut self, now: Now) {
+    /// what it hovered over. False if that has to wait.
+    fn leave(&mut self, now: Now) -> bool {
         self.wheel = [0; 2];
         if let (Some((_, y)), true) = (self.at, self.buttons.is_empty()) {
-            self.go((crate::device::current().width as i32 - 1, y.round() as i32), now);
+            if !self.go((crate::device::current().width as i32 - 1, y.round() as i32), now) {
+                return false;
+            }
             self.at = None;
         }
+        true
     }
 }
 
@@ -498,21 +556,20 @@ pub fn deliver(now: Now) -> bool {
                         None => {}
                     }
                 }
-                Host::MouseMove(p) => s.mouse.go(p.pixel(), now),
-                Host::Button(code, down, p) => {
-                    s.mouse.go(p.pixel(), now);
-                    s.mouse.button(code, down, now);
+                Host::MouseMove(_) | Host::Button(..) | Host::Scroll(..) | Host::MouseLeave | Host::MouseLost => {
+                    if let (Host::MouseMove(_), Some(Host::MouseMove(_))) = (e, s.mouse.later.back()) {
+                        s.mouse.later.pop_back();
+                    }
+                    s.mouse.later.push_back(e);
+                    if !PACED.with(Cell::get) {
+                        s.mouse.catch_up(now);
+                    }
                 }
-                Host::Scroll(x, y, p) => {
-                    s.mouse.go(p.pixel(), now);
-                    s.mouse.scroll([x, y], now);
-                }
-                Host::MouseLeave => s.mouse.leave(now),
-                Host::MouseLost => s.mouse.let_go(now),
                 Host::Key(code, down) => s.key(code, down, now),
                 Host::Release => {
                     s.lift(now);
-                    s.mouse.let_go(now);
+                    s.mouse.later.push_back(Host::MouseLost);
+                    s.mouse.catch_up(now);
                     for k in std::mem::take(&mut s.keys) {
                         emit(Kind::Keyboard, now, &[(EV_KEY, k, 0)]);
                     }
@@ -520,6 +577,7 @@ pub fn deliver(now: Now) -> bool {
                 Host::Close => close = true,
             }
         }
+        s.mouse.catch_up(now);
         s.roll(now);
     });
     close
@@ -880,7 +938,7 @@ mod tests {
         assert!(!t.borrow().readable() && POINTER.with(Cell::get));
     }
 
-    /// Android 17 moves its pointer three quarters of what is asked.
+    /// Android 17 moves its pointer more or less than what is asked.
     #[test]
     fn a_scaled_pointer_is_where_the_cursor_is() {
         let m = open(Kind::Mouse);
@@ -903,9 +961,42 @@ mod tests {
                     at[axis] = (at[axis] + v as f64 * gain).clamp(0.0, [w, h][axis] as f64 - 1.0);
                 }
             }
-            assert!((at[0] - to.0 as f64).abs() <= 0.5 && (at[1] - to.1 as f64).abs() <= 0.5, "{i}: {at:?} for {to:?}");
+            assert!((at[0] - to.0 as f64).abs() <= gain / 2.0 + 1e-6 && (at[1] - to.1 as f64).abs() <= gain / 2.0 + 1e-6, "{i}: {at:?} for {to:?}");
         }
         set_gain(None);
+    }
+
+    /// Where the guest's kernel gives events their times, motion waits.
+    #[test]
+    fn a_paced_pointer_gets_there_before_the_click() {
+        let m = open(Kind::Mouse);
+        paced();
+        let mut pointer = Cursor::default();
+        let mut got = Vec::new();
+        for ms in 0..400u64 {
+            match ms {
+                0..=99 => post(Host::MouseMove(spot(10 + ms as i32, 20))),
+                100 => post(Host::Button(BTN_LEFT, true, spot(300, 40))),
+                101 => post(Host::Button(BTN_LEFT, false, spot(300, 40))),
+                102 => post(Host::MouseMove(spot(5, 6))),
+                _ => {}
+            }
+            deliver(at_ms(ms));
+            // (When it came: what the guest's kernel would say.)
+            let before = pointer.last;
+            pointer.last = 0;
+            let new = pointer.read(&m);
+            if !new.is_empty() {
+                got.extend(new.into_iter().map(|e| (ms, e)));
+            }
+            pointer.last = before;
+        }
+        PACED.with(|p| p.set(false));
+        let moves: Vec<_> = got.iter().filter(|g| g.1.2.is_empty()).collect();
+        assert!(moves.windows(2).all(|w| w[1].0 >= w[0].0 + 41), "{got:?}");
+        let clicks: Vec<_> = got.iter().filter(|g| !g.1.2.is_empty()).map(|g| (g.1.0, g.1.1, g.1.2[0])).collect();
+        assert_eq!(clicks, [(300, 40, (EV_KEY, BTN_LEFT, 1)), (300, 40, (EV_KEY, BTN_LEFT, 0))]);
+        assert_eq!((pointer.at, pending()), ((5, 6), false));
     }
 
     #[test]
