@@ -311,9 +311,10 @@ impl Ext4 {
     }
 
     /// Where a file's contents are, in order: (bytes into the image's
-    /// partition, length in whole blocks). `None` if they aren't all in
-    /// blocks of their own.
-    pub fn places(&mut self, ino: &Inode) -> io::Result<Option<Vec<(u64, u64)>>> {
+    /// partition, or `None` for zeros; length in whole blocks). `None` if they
+    /// aren't in blocks of their own.
+    #[allow(clippy::type_complexity)]
+    pub fn places(&mut self, ino: &Inode) -> io::Result<Option<Vec<(Option<u64>, u64)>>> {
         if ino.flags & INLINE_DATA_FL != 0 || ino.flags & EXTENTS_FL == 0 {
             return Ok(None);
         }
@@ -322,13 +323,17 @@ impl Ext4 {
         ext.sort();
         let (bs, mut at, mut out) = (self.block_size, 0, Vec::new());
         for (logical, phys, count) in ext {
-            if logical != at {
-                return Ok(None); // (a hole)
+            if logical > at {
+                out.push((None, (logical - at) * bs));
             }
-            at += count;
-            out.push((phys * bs, count * bs));
+            at = logical + count;
+            out.push((Some(phys * bs), count * bs));
         }
-        Ok((at * bs >= ino.size).then_some(out))
+        let all = ino.size.div_ceil(bs);
+        if all > at {
+            out.push((None, (all - at) * bs));
+        }
+        Ok(Some(out))
     }
 
     /// A file's (or directory's, or long symlink's) contents.

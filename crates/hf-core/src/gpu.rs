@@ -119,7 +119,7 @@ enum Service {
     Unconnected,
     ProcessPipe,
     Refcount,
-    /// `multidisplay`.
+    /// `multidisplay` and others: takes everything and says nothing.
     Silent,
     /// `opengles`: has the client-flags word arrived?
     Gles { flags: bool },
@@ -152,6 +152,10 @@ impl Conn {
                 // (Without a real Linux kernel, programs do without these.)
                 Some("qemud:boot-properties") if self.vm() => Service::Properties,
                 Some("QemuMiscPipe") if self.vm() => Service::Misc,
+                // The host's clipboard, and touches of the fingerprint
+                // sensor: nothing ever comes. Refused, Android would try
+                // again at once, thousands of times a second.
+                Some("clipboard" | "qemud:fingerprintlisten") if self.vm() => Service::Silent,
                 _ => {
                     if std::env::var_os("HF_GPU").is_some() {
                         eprintln!("[gpu] no pipe service {name:?}");

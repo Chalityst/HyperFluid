@@ -26,10 +26,30 @@ const BLOCK: usize = 4096;
 const INODE: usize = 128;
 const SYSTEM_FILE: &[u8] = b"u:object_r:system_file:s0\0";
 
+/// Services for radios that this computer hasn't got. Left on, Bluetooth's
+/// asks for its chip for ever and keeps a processor busy.
+/// (They are the vendor's: init doesn't let this partition redefine them.)
+const SERVICES: (&str, &str) = ("etc/init/hyperfluid.rc", "\
+on property:init.svc.vendor.bluetooth-default=running
+    stop vendor.bluetooth-default
+
+on property:init.svc.vendor.bluetooth.ranging-default=running
+    stop vendor.bluetooth.ranging-default
+");
+const RADIOS: (&str, &str) = ("etc/sysconfig/hyperfluid-radios.xml", r#"<?xml version="1.0" encoding="utf-8"?>
+<config>
+    <unavailable-feature name="android.hardware.bluetooth" />
+    <unavailable-feature name="android.hardware.bluetooth_le" />
+    <unavailable-feature name="android.hardware.bluetooth_le.channel_sounding" />
+    <unavailable-feature name="android.hardware.uwb" />
+    <unavailable-feature name="android.hardware.thread_network" />
+</config>
+"#);
+
 enum Data {
     Memory(Vec<u8>),
-    /// Places in the image (whole blocks), and the size.
-    Image(Vec<(u64, u64)>, u64),
+    /// Places in the image (`None`: zeros; whole blocks), and the size.
+    Image(Vec<(Option<u64>, u64)>, u64),
     Folder(BTreeMap<String, usize>),
 }
 
@@ -49,6 +69,9 @@ pub fn disk(system: &Path) -> std::io::Result<(Store, u64)> {
     let ours = crate::desktop::files(device.desktop);
     for f in ours {
         put(&mut nodes, place(f), f.data);
+    }
+    for (path, text) in [SERVICES, RADIOS] {
+        put(&mut nodes, path, text.as_bytes());
     }
     properties(&mut nodes, device, ours, system)?;
     let (pieces, size) = image(nodes);
@@ -80,6 +103,7 @@ fn properties(nodes: &mut Vec<Node>, device: &crate::device::Device, ours: &[Own
         mix(f.path.as_bytes());
         mix(f.data);
     }
+    mix(RADIOS.1.as_bytes());
     mix(&b);
     b.extend(format!("ro.odm.build.fingerprint={}-hf{hash:016x}\n", fingerprint.unwrap_or("hyperfluid")).bytes());
     put(nodes, PATH, &b);
@@ -109,7 +133,7 @@ fn product(image: &Path) -> std::io::Result<Vec<Node>> {
                     Data::Folder(BTreeMap::new())
                 }
                 S_IFREG => match fs.places(&i)? {
-                    Some(p) => Data::Image(p.into_iter().map(|(at, len)| (base + at, len)).collect(), i.size),
+                    Some(p) => Data::Image(p.into_iter().map(|(at, len)| (at.map(|a| base + a), len)).collect(), i.size),
                     None => Data::Memory(fs.read_file(&i)?),
                 },
                 S_IFLNK => Data::Memory(fs.read_file(&i)?),
@@ -194,24 +218,24 @@ fn image(nodes: Vec<Node>) -> (Vec<(u64, u64, Piece)>, u64) {
     for (i, (node, folder)) in nodes.into_iter().zip(folders).enumerate() {
         let start = at;
         let mut links = 1;
-        let mut add = |len: u64, p: Piece| {
-            pieces.push((at, len, p));
+        let mut add = |len: u64, p: Option<Piece>| {
+            pieces.extend(p.map(|p| (at, len, p)));
             at = (at + len).next_multiple_of(BLOCK as u64);
         };
         let size = match (node.data, folder) {
             (_, Some((b, n))) => {
                 links = n;
                 let size = b.len() as u64;
-                add(size, Piece::Memory(b));
+                add(size, Some(Piece::Memory(b)));
                 size
             }
             (Data::Memory(b), _) => {
                 let size = b.len() as u64;
-                add(size, Piece::Memory(b));
+                add(size, Some(Piece::Memory(b)));
                 size
             }
             (Data::Image(places, size), _) => {
-                places.into_iter().for_each(|(from, len)| add(len, Piece::File(from)));
+                places.into_iter().for_each(|(from, len)| add(len, from.map(Piece::File)));
                 size
             }
             (Data::Folder(_), None) => 0,
@@ -315,7 +339,7 @@ mod tests {
         put(&mut nodes, "z", b"");
         put(&mut nodes, "app", b"");
         let app = nodes.len() - 1;
-        nodes[app].data = Data::Image(vec![(2 * BLOCK as u64, BLOCK as u64), (0, BLOCK as u64)], 5000);
+        nodes[app].data = Data::Image(vec![(Some(2 * BLOCK as u64), BLOCK as u64), (None, BLOCK as u64), (Some(0), BLOCK as u64)], 9000);
         // (More names than fit in one block.)
         (0..200).for_each(|i| put(&mut nodes, &format!("many/a rather long name for a file {i:03}"), &[i]));
         let (pieces, size) = image(nodes);
@@ -334,7 +358,7 @@ mod tests {
             e.read_file(&i).unwrap()
         };
         assert_eq!(read("etc/permissions/a.xml"), b"<a/>");
-        assert_eq!(read("app"), [vec![3; BLOCK], vec![1; 5000 - BLOCK]].concat());
+        assert_eq!(read("app"), [vec![3; BLOCK], vec![0; BLOCK], vec![1; 9000 - 2 * BLOCK]].concat());
         assert!(read("z").is_empty());
         (0..200).for_each(|i| assert_eq!(read(&format!("many/a rather long name for a file {i:03}")), [i]));
         let _ = (std::fs::remove_file(from), std::fs::remove_file(to));

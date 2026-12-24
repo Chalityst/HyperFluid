@@ -7,7 +7,7 @@
 //! and switches between programs never leave the virtual machine.
 //!
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
-//! [--mb n] [--append <text>] [--seconds n] [--populate]
+//! [--mb n] [--light] [--append <text>] [--seconds n] [--populate]
 //! [--disk <slot>:<file>] [--rodisk <slot>:<file>] [--bootconfig <file>]
 //! [--picture <file.bmp>]`
 
@@ -93,6 +93,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match k.as_str() {
             "--initrd" => a.initrd = Some(v()?),
             "--init" => a.init = Some(v()?),
+            // For many phones at once: less memory, two processors and
+            // (unless told otherwise) a smaller screen of the same shape.
+            "--light" => {
+                (a.cpus, a.mb) = (2, 1536);
+                if std::env::var_os("HF_SCREEN").is_none() && !crate::input::desktop() {
+                    // SAFETY: no other thread runs yet.
+                    unsafe { std::env::set_var("HF_SCREEN", "720x1560@280") };
+                }
+            }
             "--append" => a.append = v()?,
             "--cpus" => a.cpus = num(v()?)?.clamp(1, 16) as u32,
             "--mb" => a.mb = num(v()?)?.clamp(256, 3000),
@@ -535,6 +544,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             mem[t + 0x2000 + (g * 512 + i) as usize * 8..][..8].copy_from_slice(&((g << 30 | i << 21) | 0x83).to_le_bytes());
         }
     }
+    drop((kernel, initrd)); // (50 MB, in the guest now)
 
     // The counters' speeds, so that the kernel has nothing to measure.
     let (tsc, apic) = (Vm::capability(0x1004)?, Vm::capability(0x1005)?);

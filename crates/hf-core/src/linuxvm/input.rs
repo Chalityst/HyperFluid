@@ -17,7 +17,37 @@ const SLOT: u8 = 10;
 /// More events than this wait for nobody.
 const MOST: usize = 4096;
 
+/// To look into the guest: `HF_SYSRQ=<seconds>:<codes>` presses Alt+SysRq and
+/// a key (`50` is M: memory; `38` is L: what runs), one a second, and Linux
+/// writes the answer on its console (with `--append
+/// "sysrq_always_enabled loglevel=7"`).
+const SYSRQ: u16 = 99;
+fn asked() -> Option<(u64, Vec<u16>)> {
+    let v = std::env::var("HF_SYSRQ").ok()?;
+    let (at, keys) = v.split_once(':')?;
+    Some((at.parse().ok()?, keys.split(',').filter_map(|k| k.parse().ok()).collect()))
+}
+
+fn ask_linux(to: Feed) {
+    let Some((at, keys)) = asked() else { return };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(at));
+        for k in keys {
+            for (code, down) in [(56, 1), (SYSRQ, 1), (k, 1), (k, 0), (SYSRQ, 0), (56, 0)] {
+                let mut e = [0u8; 8];
+                e[0] = 1;
+                e[2..4].copy_from_slice(&u16::to_le_bytes(code));
+                e[4] = down;
+                to.events.lock().unwrap().extend([e, [0; 8]]);
+            }
+            to.dev.poke();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+}
+
 /// Where a device's events go.
+#[derive(Clone)]
 pub struct Feed {
     kind: Kind,
     dev: Arc<Virtio>,
@@ -53,6 +83,9 @@ fn settings(kind: Kind) -> HashMap<[u8; 2], Vec<u8>> {
         if a.len() == 24 {
             all.insert([0x12, axis], a[4..].to_vec());
         }
+    }
+    if let (Kind::Keyboard, Some(_), Some(keys)) = (kind, asked(), all.get_mut(&[0x11, 1])) {
+        keys[SYSRQ as usize / 8] |= 1 << (SYSRQ % 8);
     }
     all.retain(|_, v| v.iter().any(|b| *b != 0));
     all
@@ -104,7 +137,11 @@ fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter) -> (Arc<Virtio>, Fee
             w.tell(1);
         }
     });
-    (dev.clone(), Feed { kind, dev, events })
+    let feed = Feed { kind, dev: dev.clone(), events };
+    if kind == Kind::Keyboard {
+        ask_linux(feed.clone());
+    }
+    (dev, feed)
 }
 
 /// The window's side.
