@@ -201,7 +201,7 @@ impl Ext4 {
         Ok(v)
     }
 
-    pub fn inode(&mut self, ino: u32) -> io::Result<Inode> {
+    fn raw_inode(&mut self, ino: u32, len: usize) -> io::Result<Vec<u8>> {
         if ino == 0 {
             return Err(bad("inode 0"));
         }
@@ -211,7 +211,11 @@ impl Ext4 {
         if self.desc_size >= 64 {
             table |= (le32(&d, 0x28) as u64) << 32;
         }
-        let b = self.read(table * self.block_size + index as u64 * self.inode_size, 128)?;
+        self.read(table * self.block_size + index as u64 * self.inode_size, len)
+    }
+
+    pub fn inode(&mut self, ino: u32) -> io::Result<Inode> {
+        let b = self.raw_inode(ino, 128)?;
         Ok(Inode {
             ino,
             mode: le16(&b, 0),
@@ -221,6 +225,26 @@ impl Ext4 {
             flags: le32(&b, 32),
             block: b[40..100].try_into().unwrap(),
         })
+    }
+
+    /// What SELinux calls the file (its `security.selinux` attribute).
+    pub fn label(&mut self, ino: u32) -> io::Result<Option<Vec<u8>>> {
+        let b = self.raw_inode(ino, self.inode_size as usize)?;
+        // Attributes are in the rest of the inode, or in a block of their own.
+        if b.len() > 132 {
+            let at = 128 + le16(&b, 128) as usize;
+            if at + 4 <= b.len() && le32(&b, at) == 0xea02_0000 {
+                if let Some(v) = selinux(&b[at + 4..], 0) {
+                    return Ok(Some(v));
+                }
+            }
+        }
+        let block = le32(&b, 104) as u64 | (le16(&b, 118) as u64) << 32;
+        if block == 0 {
+            return Ok(None);
+        }
+        let b = self.read(block * self.block_size, self.block_size as usize)?;
+        Ok(if le32(&b, 0) == 0xea02_0000 { selinux(&b, 32) } else { None })
     }
 
     /// The file's physical extents: (logical block, physical block, count).
@@ -286,6 +310,27 @@ impl Ext4 {
         Ok(())
     }
 
+    /// Where a file's contents are, in order: (bytes into the image's
+    /// partition, length in whole blocks). `None` if they aren't all in
+    /// blocks of their own.
+    pub fn places(&mut self, ino: &Inode) -> io::Result<Option<Vec<(u64, u64)>>> {
+        if ino.flags & INLINE_DATA_FL != 0 || ino.flags & EXTENTS_FL == 0 {
+            return Ok(None);
+        }
+        let mut ext = Vec::new();
+        self.extents(&ino.block.clone(), &mut ext, 6)?;
+        ext.sort();
+        let (bs, mut at, mut out) = (self.block_size, 0, Vec::new());
+        for (logical, phys, count) in ext {
+            if logical != at {
+                return Ok(None); // (a hole)
+            }
+            at += count;
+            out.push((phys * bs, count * bs));
+        }
+        Ok((at * bs >= ino.size).then_some(out))
+    }
+
     /// A file's (or directory's, or long symlink's) contents.
     pub fn read_file(&mut self, ino: &Inode) -> io::Result<Vec<u8>> {
         let size = ino.size as usize;
@@ -332,6 +377,19 @@ impl Ext4 {
         }
         Ok(out)
     }
+}
+
+/// `security.selinux` in a list of attributes that begins at `at`; the
+/// values' places count from the start of `b`.
+fn selinux(b: &[u8], mut at: usize) -> Option<Vec<u8>> {
+    while at + 16 <= b.len() && le32(b, at) != 0 {
+        let (len, value, size) = (b[at] as usize, le16(b, at + 2) as usize, le32(b, at + 8) as usize);
+        if b[at + 1] == 6 && b.get(at + 16..at + 16 + len)? == b"selinux" {
+            return b.get(value..value + size).map(<[u8]>::to_vec);
+        }
+        at += (16 + len).next_multiple_of(4);
+    }
+    None
 }
 
 impl Fs for Ext4 {

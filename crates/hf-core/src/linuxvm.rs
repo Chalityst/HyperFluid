@@ -19,8 +19,8 @@ use std::sync::Mutex;
 mod goldfish;
 mod input;
 mod net;
-mod oem;
 mod pci;
+mod product;
 mod vsock;
 
 /// The guest's memory, for devices.
@@ -466,10 +466,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
         _ => Vec::new(),
     };
     let mut initrd = initrd;
-    // Android gets a few settings of ours.
-    let ours = oem::ramdisk(&initrd);
-    let android = ours.is_some();
-    initrd = ours.unwrap_or(initrd);
+    // Android gets our settings, home screen and look besides its own files.
+    let mut own = None;
+    if let (Some(d), Some(with)) = (a.disks.iter().find(|d| d.0 == 3), product::ramdisk(&initrd)) {
+        match product::disk(d.1.as_ref()) {
+            Ok(p) => (own, initrd) = (Some(p), with),
+            Err(e) => eprintln!("[hf] Android starts without HyperFluid's own files: {}: {e}", d.1),
+        }
+    }
     if let Some(p) = &a.bootconfig {
         // Settings at the end of the initrd, as the kernel looks for them.
         let mut t = file(p)?;
@@ -569,8 +573,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let dev = Mutex::new(Devices { ier: 0, lcr: 0, mcr: 0, scr: 0, div: [0; 2], line: Vec::new(), clock: 0, started });
     let memory = Ram(ram.ptr, size);
     let mut devices = a.disks.iter().map(|(slot, path, ro)| pci::disk(*slot, path, *ro, memory, vm.interrupter())).collect::<Result<Vec<_>, _>>()?;
-    if android {
-        devices.push(pci::disk_of(oem::SLOT, oem::image(&oem::files()), memory, vm.interrupter()));
+    if let Some((store, size)) = own {
+        devices.push(pci::disk_of(product::SLOT, store, size, memory, vm.interrupter()));
     }
     let area = HostMem::new(goldfish::AREA_SIZE as usize).ok_or("not enough memory")?;
     // SAFETY: it is never given back.

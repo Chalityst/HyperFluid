@@ -427,20 +427,39 @@ impl Worker {
 }
 
 /// What a disk holds.
-enum Store {
+pub enum Store {
     File(File),
-    /// (Read-only.)
+    /// Read-only, put together from pieces: (place, length, contents), in
+    /// order, some of them parts of a file. Zeros in between.
+    Pieces(File, Vec<(u64, u64, Piece)>),
+}
+
+pub enum Piece {
     Memory(Vec<u8>),
+    /// From this place in the file.
+    File(u64),
 }
 
 impl Store {
-    fn read(&self, b: &mut [u8], at: u64) -> std::io::Result<usize> {
+    pub fn read(&self, b: &mut [u8], at: u64) -> std::io::Result<usize> {
         match self {
             Store::File(f) => f.seek_read(b, at),
-            Store::Memory(m) => {
-                let from = m.get(at as usize..).unwrap_or_default();
-                let n = from.len().min(b.len());
-                b[..n].copy_from_slice(&from[..n]);
+            Store::Pieces(f, pieces) => {
+                let k = pieces.partition_point(|p| p.0 <= at);
+                let next = pieces.get(k).map_or(u64::MAX, |p| p.0);
+                let Some((start, len, piece)) = k.checked_sub(1).map(|k| &pieces[k]) else { return Ok(0) };
+                let into = at - start;
+                if into >= *len {
+                    // Between two pieces.
+                    let n = b.len().min((next - at) as usize);
+                    b[..n].fill(0);
+                    return Ok(n);
+                }
+                let n = b.len().min((len - into) as usize);
+                match piece {
+                    Piece::Memory(m) => b[..n].copy_from_slice(&m[into as usize..][..n]),
+                    Piece::File(from) => return f.seek_read(&mut b[..n], from + into),
+                }
                 Ok(n)
             }
         }
@@ -449,7 +468,7 @@ impl Store {
     fn write(&self, b: &[u8], at: u64) -> std::io::Result<usize> {
         match self {
             Store::File(f) => f.seek_write(b, at),
-            Store::Memory(_) => Ok(0),
+            Store::Pieces(..) => Ok(0),
         }
     }
 }
@@ -472,9 +491,8 @@ pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) ->
 }
 
 /// A read-only disk with this on it.
-pub fn disk_of(slot: u8, data: Vec<u8>, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
-    let sectors = data.len() as u64 / 512;
-    start(slot, Store::Memory(data), sectors, true, ram, irq)
+pub fn disk_of(slot: u8, store: Store, size: u64, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
+    start(slot, store, size / 512, true, ram, irq)
 }
 
 fn start(slot: u8, store: Store, sectors: u64, readonly: bool, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
