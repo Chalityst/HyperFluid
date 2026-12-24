@@ -6,7 +6,7 @@
 //! only hand it what programs write, in order, and go on; they wait for it
 //! when a program reads an answer.
 
-use super::{pci, Ram, IOAPIC};
+use super::{input, pci, Ram, IOAPIC};
 use crate::whp::Interrupter;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -115,6 +115,8 @@ struct Shared {
     asleep: AtomicBool,
     /// Pipes to wake: (id, flags).
     signals: Mutex<Vec<(u32, u32)>>,
+    /// The window was closed.
+    closed: AtomicBool,
     /// Fence timelines to advance, and by how much.
     fences: Mutex<VecDeque<(u64, u32)>>,
 }
@@ -195,19 +197,24 @@ const ERR_INVAL: i32 = -1;
 const ERR_AGAIN: i32 = -2;
 
 impl Devices {
-    pub fn new(ram: Ram, irq: Interrupter, area: usize, begun: Instant) -> Devices {
+    pub fn new(ram: Ram, irq: Interrupter, area: usize, begun: Instant, hands: Vec<input::Feed>) -> Devices {
         let shared = Arc::new(Shared {
             ram,
             pins: Pins { state: Mutex::new(([0x1_0000; 64], 0)), irq },
             jobs: Default::default(),
             asleep: AtomicBool::new(false),
             signals: Default::default(),
+            closed: AtomicBool::new(false),
             fences: Default::default(),
         });
         let s = shared.clone();
         // (Like the disks' threads, it ends with this program.)
-        std::thread::Builder::new().name("renderer".into()).stack_size(16 << 20).spawn(move || render(&s, area, begun)).expect("a thread");
+        std::thread::Builder::new().name("renderer".into()).stack_size(16 << 20).spawn(move || render(&s, area, begun, hands)).expect("a thread");
         Devices { shared, regs: Default::default() }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.shared.closed.load(SeqCst)
     }
 
     /// End the renderer: the program must not end while it draws.
@@ -442,13 +449,28 @@ impl Devices {
 }
 
 /// The renderer's thread.
-fn render(g: &Shared, area: usize, begun: Instant) {
+fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let host: crate::gpu::HostRef = Default::default();
     host.borrow().shared.borrow_mut().area = Some((area, AREA_SIZE as usize));
     let mut conns: HashMap<u32, crate::gpu::ConnRef> = HashMap::new();
     let mut idle = Instant::now();
     let mut started = false;
+    let mut hands = input::Hands::new(feeds, begun);
+    let (mut looked, mut shots) = (Instant::now(), 0);
     loop {
+        // The window's messages, also while there is always more to draw.
+        if looked.elapsed() > Duration::from_millis(4) {
+            crate::hostgl::pump();
+            looked = Instant::now();
+        }
+        if crate::input::pending() && hands.deliver() {
+            g.closed.store(true, SeqCst);
+        }
+        if let (true, Ok(to)) = (crate::input::take_dump(), std::env::var("HF_SHOTS")) {
+            // (Ctrl+F12, or a script: what is on show, as `<HF_SHOTS>1.bmp`...)
+            shots += 1;
+            crate::gles::save(&mut host.borrow_mut(), &format!("{to}{shots}.bmp"));
+        }
         let job = g.jobs.lock().unwrap().pop_front();
         let Some(job) = job else {
             if idle.elapsed() < Duration::from_micros(50) {
@@ -458,8 +480,9 @@ fn render(g: &Shared, area: usize, begun: Instant) {
             g.asleep.store(true, SeqCst);
             if g.jobs.lock().unwrap().is_empty() {
                 // (Or until the window has a message.)
-                crate::hostgl::wait(100_000_000);
+                crate::hostgl::wait(if crate::input::pending() { 4_000_000 } else { 100_000_000 });
                 crate::hostgl::pump();
+                looked = Instant::now();
             }
             g.asleep.store(false, SeqCst);
             continue;

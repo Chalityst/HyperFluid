@@ -2,7 +2,7 @@
 //!
 //! Here HyperFluid is only the computer: processors, memory, a serial port
 //! and an I/O APIC, disks ([`pci`]) and Android's emulator graphics
-//! ([`goldfish`], [`vsock`]). The guest's kernel does the rest, so system calls, page
+//! ([`goldfish`], [`vsock`]), touch and keys ([`input`]). The guest's kernel does the rest, so system calls, page
 //! faults and switches between programs never leave the virtual machine.
 //!
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 mod goldfish;
+mod input;
 mod pci;
 mod vsock;
 
@@ -565,7 +566,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let area = HostMem::new(goldfish::AREA_SIZE as usize).ok_or("not enough memory")?;
     // SAFETY: it is never given back.
     unsafe { vm.map(area.ptr, goldfish::AREA, goldfish::AREA_SIZE, MAP_R | MAP_W)? };
-    let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started);
+    let (hands, feeds): (Vec<_>, Vec<_>) = input::start(memory, vm.interrupter()).into_iter().unzip();
+    devices.extend(hands);
+    let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));
     let bus = pci::Bus::new(devices, goldfish::Space::new(memory));
@@ -581,13 +584,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
                 })
             })
             .collect();
-        while !off.load(Relaxed) && started.elapsed().as_secs() < a.seconds {
+        while !off.load(Relaxed) && !gold.closed() && started.elapsed().as_secs() < a.seconds {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if let Some(p) = &a.picture {
             println!("[hf] picture {}", if gold.picture(p) { "saved" } else { "not saved: nothing was shown" });
         }
-        let late = !off.swap(true, Relaxed);
+        let late = !gold.closed() && !off.load(Relaxed);
+        off.store(true, Relaxed);
         while !all.iter().all(|t| t.is_finished()) {
             (0..a.cpus).for_each(|i| vm.processor(i).canceler().cancel());
             std::thread::sleep(std::time::Duration::from_millis(1));

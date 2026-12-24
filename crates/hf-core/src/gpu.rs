@@ -125,7 +125,7 @@ enum Service {
     Gles { flags: bool },
     /// `qemud:sensors`.
     Sensors,
-    /// `qemud:boot-properties`: settings to add at the start (none).
+    /// `qemud:boot-properties`: settings to add at the start.
     Properties,
     /// `QemuMiscPipe`: the guest tells that it lives, and has started.
     Misc,
@@ -210,7 +210,11 @@ impl Conn {
             Service::Properties => {
                 while let Some(msg) = qemud_message(&mut self.input) {
                     if msg == b"list" {
-                        self.output.extend(b"0001\0");
+                        // (An empty one ends the list.)
+                        let density = format!("qemu.sf.lcd_density={}", crate::device::current().dpi);
+                        for p in [&density, "\0"] {
+                            self.output.extend(format!("{:04x}{p}", p.len()).bytes());
+                        }
                     }
                 }
             }

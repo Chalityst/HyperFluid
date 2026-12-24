@@ -5,7 +5,7 @@
 //! `/dev/goldfish_pipe` has them. Nothing listens on other ports.
 
 use super::goldfish::Remote;
-use super::pci::{Virtio, Worker};
+use super::pci::{Settings, Virtio, Worker};
 use super::Ram;
 use crate::whp::Interrupter;
 use std::collections::{HashMap, VecDeque};
@@ -63,7 +63,7 @@ fn packet(key: Key, op: u16, got: u32, data: &[u8]) -> Vec<u8> {
 pub fn start(ram: Ram, irq: Interrupter, mut open: impl FnMut(&Arc<Virtio>) -> Remote + Send + 'static) -> Arc<Virtio> {
     let mut own = [0; 64];
     own[..8].copy_from_slice(&GUEST.to_le_bytes());
-    let dev = Virtio::new(SLOT, (19, 7), 0, own, 3, ram, irq);
+    let dev = Virtio::new(SLOT, (19, 7), 0, Settings::Fixed(own), 3, ram, irq);
     let mut w = Worker::new(dev.clone());
     std::thread::spawn(move || {
         let mut links: HashMap<Key, Link> = HashMap::new();

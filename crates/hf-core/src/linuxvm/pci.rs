@@ -7,6 +7,7 @@
 use super::goldfish::{self, Space, AREA, AREA_SIZE};
 use super::Ram;
 use crate::whp::Interrupter;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::atomic::{fence, Ordering::SeqCst};
@@ -56,18 +57,28 @@ struct State {
     queue_select: u16,
     isr: u8,
     table: Vec<u32>,
+    /// Messages held back while the guest masked them, a bit for each.
+    held: u64,
     /// The guest (or the host) told of something new.
     told: bool,
     /// Counts resets: requests from before are forgotten.
     age: u64,
+    /// What the guest asks for (see [`Settings::Asked`]).
+    asked: [u8; 2],
+}
+
+/// What a device tells of itself.
+pub enum Settings {
+    Fixed([u8; 64]),
+    /// An input device's answers, by what the guest asks for (two bytes).
+    Asked(HashMap<[u8; 2], Vec<u8>>),
 }
 
 /// A virtio device: its registers and queues. What it does is done by a
 /// [`Worker`].
 pub struct Virtio {
     slot: u8,
-    /// Its own settings.
-    own: [u8; 64],
+    own: Settings,
     state: Mutex<State>,
     bell: Condvar,
     ram: Ram,
@@ -76,7 +87,7 @@ pub struct Virtio {
 
 impl Virtio {
     /// A device of virtio's type `kind`, and of a PCI `class`.
-    pub fn new(slot: u8, (kind, class): (u16, u8), features: u64, own: [u8; 64], queues: usize, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
+    pub fn new(slot: u8, (kind, class): (u16, u8), features: u64, own: Settings, queues: usize, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
         let mut c = [0u8; 256];
         let mut put = |at: usize, b: &[u8]| c[at..at + b.len()].copy_from_slice(b);
         put(0, &0x1af4u16.to_le_bytes());
@@ -116,8 +127,10 @@ impl Virtio {
             queue_select: 0,
             isr: 0,
             table: [0, 0, 0, 1].repeat(queues + 1),
+            held: 0,
             told: false,
             age: 0,
+            asked: [0; 2],
         };
         Arc::new(Virtio { slot, own, state: Mutex::new(state), bell: Condvar::new(), ram, irq })
     }
@@ -126,6 +139,20 @@ impl Virtio {
     pub fn poke(&self) {
         self.state.lock().unwrap().told = true;
         self.bell.notify_one();
+    }
+
+    /// Send the messages that wait and may go. (Linux masks one while it
+    /// moves it to another processor: what happens then must not be lost.)
+    fn release(&self, s: &mut State) {
+        if s.held == 0 || s.config[MSIX + 3] & 0xc0 != 0x80 {
+            return;
+        }
+        for (i, e) in s.table.chunks_exact(4).enumerate() {
+            if s.held >> i & 1 != 0 && e[3] & 1 == 0 {
+                s.held &= !(1 << i);
+                self.irq.message(e[0], e[2]);
+            }
+        }
     }
 
     fn config_read(&self, at: usize) -> u32 {
@@ -142,7 +169,10 @@ impl Virtio {
             let b = (v >> (8 * i)) as u8;
             match at + i {
                 4 | 5 | 0x3c => s.config[at + i] = b,
-                k if k == MSIX + 3 => s.config[k] = b & 0xc0,
+                k if k == MSIX + 3 => {
+                    s.config[k] = b & 0xc0;
+                    self.release(&mut s);
+                }
                 _ => {}
             }
         }
@@ -175,7 +205,14 @@ impl Virtio {
                 put(0x30, &q.used.to_le_bytes());
             }
             ISR => put(0, &[std::mem::take(&mut s.isr)]),
-            DEVICE => put(0, &self.own),
+            DEVICE => match &self.own {
+                Settings::Fixed(b) => put(0, b),
+                Settings::Asked(all) => {
+                    let b = all.get(&s.asked).map_or(&[][..], |b| &b[..b.len().min(128)]);
+                    put(0, &[s.asked[0], s.asked[1], b.len() as u8]);
+                    put(8, b);
+                }
+            },
             TABLE => s.table.iter().enumerate().for_each(|(i, v)| put(i * 4, &v.to_le_bytes())),
             _ => {}
         };
@@ -209,6 +246,7 @@ impl Virtio {
                     s.queues.fill(FRESH);
                     s.accepted = 0;
                     s.isr = 0;
+                    s.held = 0;
                     s.age += 1;
                 }
             }
@@ -225,6 +263,13 @@ impl Virtio {
                     _ => {}
                 }
             }
+            DEVICE..NOTIFY => {
+                for i in 0..size.min(8) {
+                    if let Some(b) = s.asked.get_mut((at - DEVICE) as usize + i) {
+                        *b = (v >> (8 * i)) as u8;
+                    }
+                }
+            }
             NOTIFY..TABLE => {
                 s.told = true;
                 self.bell.notify_one();
@@ -233,6 +278,7 @@ impl Virtio {
                 if let Some(x) = s.table.get_mut((at - TABLE) as usize / 4) {
                     *x = v as u32;
                 }
+                self.release(s);
             }
             _ => {}
         }
@@ -281,6 +327,18 @@ impl Worker {
         same
     }
 
+    /// Has the guest's driver set queue `i` up?
+    pub fn ready(&self, i: usize) -> bool {
+        self.queues.get(i).is_some_and(|q| q.on)
+    }
+
+    /// Queue `i`, for a trace: how far each side is, and its message.
+    pub fn about(&self, i: usize) -> String {
+        let (q, ram, s) = (&self.queues[i], &self.dev.ram, self.dev.state.lock().unwrap());
+        let e = s.table.chunks_exact(4).nth(q.vector as usize);
+        format!("given {}, taken {}, flags {}, vector {} {e:x?}, held {}", ram.get::<u16>(q.avail + 2), self.next[i], ram.get::<u16>(q.avail), q.vector, s.held)
+    }
+
     /// The next request of queue `i`.
     pub fn take(&mut self, i: usize) -> Option<Request> {
         let (q, ram) = (self.queues.get(i).filter(|q| q.on && q.size > 0)?, &self.dev.ram);
@@ -322,9 +380,9 @@ impl Worker {
         let q = &self.queues[i];
         if s.age == self.age && self.dev.ram.get::<u16>(q.avail) & 1 == 0 {
             s.isr |= 1;
-            let v = q.vector as usize * 4;
-            if s.config[MSIX + 3] & 0xc0 == 0x80 && v < s.table.len() && s.table[v + 3] & 1 == 0 {
-                self.dev.irq.message(s.table[v], s.table[v + 2]);
+            if (q.vector as usize) < s.table.len() / 4 {
+                s.held |= 1 << q.vector;
+                self.dev.release(&mut s);
             }
         }
     }
@@ -349,7 +407,7 @@ pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) ->
     c[12..16].copy_from_slice(&(QUEUE as u32 - 2).to_le_bytes());
     c[20..24].copy_from_slice(&512u32.to_le_bytes());
     let features = F_BLK_SEG_MAX | F_BLK_FLUSH | if readonly { F_BLK_RO } else { 0 };
-    let dev = Virtio::new(slot, (2, 1), features, c, 1, ram, irq);
+    let dev = Virtio::new(slot, (2, 1), features, Settings::Fixed(c), 1, ram, irq);
     let (d, mut w) = (Disk { file, sectors, readonly, slot, ram }, Worker::new(dev.clone()));
     std::thread::spawn(move || loop {
         w.wait(None);
