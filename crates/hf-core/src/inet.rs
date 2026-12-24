@@ -104,7 +104,7 @@ pub fn local(a: Ipv4Addr) -> bool {
 
 /// The host's address for one the guest names; the name server's is
 /// looked up now and then, as the host may change networks.
-fn outside(to: SocketAddrV4) -> Result<SocketAddrV4, i64> {
+pub(crate) fn outside(to: SocketAddrV4) -> Result<SocketAddrV4, i64> {
     let a = *to.ip();
     if !on() {
         return Err(ENETUNREACH);
@@ -520,11 +520,25 @@ pub fn prepare(root: &std::path::Path, own: &std::path::Path) {
 }
 
 #[cfg(not(windows))]
-mod sys {
+pub(crate) mod sys {
     //! No network on other hosts yet.
     use std::net::{Ipv4Addr, SocketAddrV4};
+    pub const READ: i32 = 1;
     pub const CONNECT: i32 = 16;
     pub const WRITE: i32 = 2;
+    pub const CLOSE: i32 = 32;
+    #[derive(Clone, Copy)]
+    pub struct Bell;
+    impl Bell {
+        pub fn new() -> Bell {
+            Bell
+        }
+        pub fn ring(self) {}
+        pub fn wait(self, most: std::time::Duration) -> bool {
+            std::thread::sleep(most.min(std::time::Duration::from_millis(5)));
+            false
+        }
+    }
     pub enum Socket {}
     impl Socket {
         pub fn new(_: bool) -> Result<Socket, i64> {
@@ -569,7 +583,7 @@ mod sys {
 }
 
 #[cfg(windows)]
-mod sys {
+pub(crate) mod sys {
     //! Windows' sockets.
     use std::cell::Cell;
     use std::ffi::c_void;
@@ -627,6 +641,7 @@ mod sys {
         fn CreateEventW(security: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
         fn SetEvent(h: *mut c_void) -> i32;
         fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+        fn WaitForMultipleObjects(n: u32, h: *const *mut c_void, all: i32, ms: u32) -> u32;
     }
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
@@ -634,6 +649,35 @@ mod sys {
     }
 
     thread_local!(static EVENT: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) });
+
+    fn make_event() {
+        if event().is_none() {
+            EVENT.set(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        }
+    }
+
+    /// Wakes a thread that waits for its sockets.
+    #[derive(Clone, Copy)]
+    pub struct Bell(usize);
+
+    impl Bell {
+        /// (It is there for good.)
+        pub fn new() -> Bell {
+            Bell(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize)
+        }
+
+        pub fn ring(self) {
+            unsafe { SetEvent(self.0 as *mut c_void) };
+        }
+
+        /// Wait for the bell or this thread's sockets. True: something
+        /// happened on those.
+        pub fn wait(self, most: std::time::Duration) -> bool {
+            make_event();
+            let all = [EVENT.get(), self.0 as *mut c_void];
+            unsafe { WaitForMultipleObjects(2, all.as_ptr(), 0, most.as_millis() as u32) == 0 }
+        }
+    }
 
     /// What this thread's sockets signal, once there is one.
     pub fn event() -> Option<*mut c_void> {
@@ -722,9 +766,7 @@ mod sys {
             START.call_once(|| unsafe {
                 WSAStartup(0x202, [0u64; 64].as_mut_ptr().cast());
             });
-            if event().is_none() {
-                EVENT.set(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
-            }
+            make_event();
             let (ty, protocol) = if stream { (1, 6) } else { (2, 17) };
             // WSA_FLAG_OVERLAPPED, WSA_FLAG_NO_HANDLE_INHERIT
             let s = unsafe { WSASocketW(2, ty, protocol, std::ptr::null(), 0, 0x81) };

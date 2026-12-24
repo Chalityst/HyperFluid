@@ -90,7 +90,7 @@ const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 /// `eth1`'s service (see [`crate::inet`]) only starts on a device that has
 /// this.
-const WIRED: Own = Own {
+pub(crate) const WIRED: Own = Own {
     path: "/system/etc/permissions/android.hardware.ethernet.xml",
     data: b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<permissions>\n    <feature name=\"android.hardware.ethernet\" />\n</permissions>\n",
     mtime: 0,

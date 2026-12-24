@@ -6,12 +6,13 @@
 
 use super::goldfish::{self, Space, AREA, AREA_SIZE};
 use super::Ram;
+use crate::inet::sys::Bell;
 use crate::whp::Interrupter;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::atomic::{fence, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The devices' memory windows: one per slot.
@@ -81,6 +82,8 @@ pub struct Virtio {
     own: Settings,
     state: Mutex<State>,
     bell: Condvar,
+    /// Another one, for a worker that waits for more than this device.
+    second: OnceLock<Bell>,
     ram: Ram,
     irq: Interrupter,
 }
@@ -132,13 +135,24 @@ impl Virtio {
             age: 0,
             asked: [0; 2],
         };
-        Arc::new(Virtio { slot, own, state: Mutex::new(state), bell: Condvar::new(), ram, irq })
+        Arc::new(Virtio { slot, own, state: Mutex::new(state), bell: Condvar::new(), second: OnceLock::new(), ram, irq })
     }
 
     /// The host has something for the device's worker.
     pub fn poke(&self) {
         self.state.lock().unwrap().told = true;
+        self.ring();
+    }
+
+    fn ring(&self) {
         self.bell.notify_one();
+        if let Some(b) = self.second.get() {
+            b.ring();
+        }
+    }
+
+    pub fn ring_too(&self, b: Bell) {
+        let _ = self.second.set(b);
     }
 
     /// Send the messages that wait and may go. (Linux masks one while it
@@ -272,7 +286,7 @@ impl Virtio {
             }
             NOTIFY..TABLE => {
                 s.told = true;
-                self.bell.notify_one();
+                self.ring();
             }
             TABLE.. => {
                 if let Some(x) = s.table.get_mut((at - TABLE) as usize / 4) {
@@ -374,6 +388,30 @@ impl Worker {
         fence(SeqCst);
     }
 
+    /// Several requests are done, which belong together.
+    pub fn done_all(&self, i: usize, all: &[(Request, u32)]) {
+        let (q, ram) = (&self.queues[i], &self.dev.ram);
+        let used = ram.get::<u16>(q.used + 2);
+        for (k, (r, n)) in all.iter().enumerate() {
+            let e = q.used + 4 + (used.wrapping_add(k as u16) % q.size) as u64 * 8;
+            ram.put(e, r.head as u32);
+            ram.put(e + 4, *n);
+        }
+        fence(SeqCst);
+        ram.put(q.used + 2, used.wrapping_add(all.len() as u16));
+        fence(SeqCst);
+    }
+
+    /// How many requests of queue `i` can be taken.
+    pub fn spare(&self, i: usize) -> usize {
+        self.queues.get(i).filter(|q| q.on && q.size > 0).map_or(0, |q| self.dev.ram.get::<u16>(q.avail + 2).wrapping_sub(self.next[i]) as usize)
+    }
+
+    /// The features the guest's driver chose.
+    pub fn accepted(&self) -> u64 {
+        self.dev.state.lock().unwrap().accepted
+    }
+
     /// Tell the guest of what is done in queue `i`, if it wants to know.
     pub fn tell(&self, i: usize) {
         let mut s = self.dev.state.lock().unwrap();
@@ -388,9 +426,37 @@ impl Worker {
     }
 }
 
-/// A disk: a file.
+/// What a disk holds.
+enum Store {
+    File(File),
+    /// (Read-only.)
+    Memory(Vec<u8>),
+}
+
+impl Store {
+    fn read(&self, b: &mut [u8], at: u64) -> std::io::Result<usize> {
+        match self {
+            Store::File(f) => f.seek_read(b, at),
+            Store::Memory(m) => {
+                let from = m.get(at as usize..).unwrap_or_default();
+                let n = from.len().min(b.len());
+                b[..n].copy_from_slice(&from[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    fn write(&self, b: &[u8], at: u64) -> std::io::Result<usize> {
+        match self {
+            Store::File(f) => f.seek_write(b, at),
+            Store::Memory(_) => Ok(0),
+        }
+    }
+}
+
+/// A disk.
 struct Disk {
-    file: File,
+    store: Store,
     sectors: u64,
     readonly: bool,
     slot: u8,
@@ -402,13 +468,23 @@ struct Disk {
 pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) -> Result<Arc<Virtio>, String> {
     let file = File::options().read(true).write(!readonly).open(path).map_err(|e| format!("{path}: {e}"))?;
     let sectors = file.metadata().map_err(|e| e.to_string())?.len() / 512;
+    Ok(start(slot, Store::File(file), sectors, readonly, ram, irq))
+}
+
+/// A read-only disk with this on it.
+pub fn disk_of(slot: u8, data: Vec<u8>, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
+    let sectors = data.len() as u64 / 512;
+    start(slot, Store::Memory(data), sectors, true, ram, irq)
+}
+
+fn start(slot: u8, store: Store, sectors: u64, readonly: bool, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
     let mut c = [0u8; 64];
     c[..8].copy_from_slice(&sectors.to_le_bytes());
     c[12..16].copy_from_slice(&(QUEUE as u32 - 2).to_le_bytes());
     c[20..24].copy_from_slice(&512u32.to_le_bytes());
     let features = F_BLK_SEG_MAX | F_BLK_FLUSH | if readonly { F_BLK_RO } else { 0 };
     let dev = Virtio::new(slot, (2, 1), features, Settings::Fixed(c), 1, ram, irq);
-    let (d, mut w) = (Disk { file, sectors, readonly, slot, ram }, Worker::new(dev.clone()));
+    let (d, mut w) = (Disk { store, sectors, readonly, slot, ram }, Worker::new(dev.clone()));
     std::thread::spawn(move || loop {
         w.wait(None);
         let mut any = false;
@@ -420,7 +496,7 @@ pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) ->
             w.tell(0);
         }
     });
-    Ok(dev)
+    dev
 }
 
 impl Disk {
@@ -440,7 +516,7 @@ impl Disk {
                 (0, true) => {
                     let mut k = 0;
                     while k < len {
-                        match self.file.seek_read(&mut b[k..], offset + k as u64) {
+                        match self.store.read(&mut b[k..], offset + k as u64) {
                             Ok(0) => {
                                 b[k..].fill(0);
                                 k = len;
@@ -457,7 +533,7 @@ impl Disk {
                 (1, false) if !self.readonly && offset + len as u64 <= self.sectors * 512 => {
                     let mut k = 0;
                     while k < len {
-                        match self.file.seek_write(&b[k..], offset + k as u64) {
+                        match self.store.write(&b[k..], offset + k as u64) {
                             Ok(n) if n > 0 => k += n,
                             _ => {
                                 ok = 1;

@@ -208,6 +208,13 @@ struct Entry {
 
 /// Decompress an LZ4 block: `len` more bytes onto `out`.
 fn lz4(data: &[u8], out: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    let end = out.len() + len;
+    lz4_all(data, out, len)?;
+    if out.len() == end { Ok(()) } else { Err(bad("bad LZ4 data")) }
+}
+
+/// The same for a block that doesn't say how much is in it: at most `len`.
+pub(crate) fn lz4_all(data: &[u8], out: &mut Vec<u8>, len: usize) -> io::Result<()> {
     let (base, end) = (out.len(), out.len() + len);
     let mut at = 0;
     while out.len() < end {
@@ -216,7 +223,7 @@ fn lz4(data: &[u8], out: &mut Vec<u8>, len: usize) -> io::Result<()> {
         let from = data.get(at..at + literals).ok_or_else(|| bad("bad LZ4 data"))?;
         out.extend(&from[..literals.min(end - out.len())]);
         at += literals;
-        if out.len() >= end {
+        if out.len() >= end || at == data.len() {
             break;
         }
         let back = byte(data, &mut at)? as usize | (byte(data, &mut at)? as usize) << 8;

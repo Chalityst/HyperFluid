@@ -2,8 +2,9 @@
 //!
 //! Here HyperFluid is only the computer: processors, memory, a serial port
 //! and an I/O APIC, disks ([`pci`]) and Android's emulator graphics
-//! ([`goldfish`], [`vsock`]), touch and keys ([`input`]). The guest's kernel does the rest, so system calls, page
-//! faults and switches between programs never leave the virtual machine.
+//! ([`goldfish`], [`vsock`]), touch and keys ([`input`]) and a network
+//! ([`net`]). The guest's kernel does the rest, so system calls, page faults
+//! and switches between programs never leave the virtual machine.
 //!
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
 //! [--mb n] [--append <text>] [--seconds n] [--populate]
@@ -17,6 +18,8 @@ use std::sync::Mutex;
 
 mod goldfish;
 mod input;
+mod net;
+mod oem;
 mod pci;
 mod vsock;
 
@@ -114,24 +117,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
 /// An uncompressed initramfs with `program` as /init, and /dev.
 fn initramfs(program: &[u8]) -> Vec<u8> {
     let mut o = Vec::new();
-    let mut add = |name: &str, mode: u32, dev: (u32, u32), data: &[u8]| {
-        o.extend(format!("070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}", 0, mode, 0, 0, 1, 0, data.len(), 0, 0, dev.0, dev.1, name.len() + 1, 0).bytes());
-        o.extend(name.bytes());
-        o.push(0);
-        while o.len() % 4 != 0 {
-            o.push(0);
-        }
-        o.extend(data);
-        while o.len() % 4 != 0 {
-            o.push(0);
-        }
-    };
+    let mut add = |name: &str, mode: u32, dev: (u32, u32), data: &[u8]| cpio(&mut o, name, mode, dev, data);
     add("dev", 0o040755, (0, 0), &[]);
     add("dev/kmsg", 0o020600, (1, 11), &[]);
     add("dev/console", 0o020600, (5, 1), &[]);
     add("init", 0o100755, (0, 0), program);
     add("TRAILER!!!", 0, (0, 0), &[]);
     o
+}
+
+/// One more file in an archive of start-up files.
+fn cpio(o: &mut Vec<u8>, name: &str, mode: u32, dev: (u32, u32), data: &[u8]) {
+    o.extend(format!("070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}", 0, mode, 0, 0, 1, 0, data.len(), 0, 0, dev.0, dev.1, name.len() + 1, 0).bytes());
+    o.extend(name.bytes());
+    o.push(0);
+    o.resize(o.len().next_multiple_of(4), 0);
+    o.extend(data);
+    o.resize(o.len().next_multiple_of(4), 0);
 }
 
 /// An ACPI table: header, then `body`, with its checksum.
@@ -464,6 +466,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
         _ => Vec::new(),
     };
     let mut initrd = initrd;
+    // Android gets a few settings of ours.
+    let ours = oem::ramdisk(&initrd);
+    let android = ours.is_some();
+    initrd = ours.unwrap_or(initrd);
     if let Some(p) = &a.bootconfig {
         // Settings at the end of the initrd, as the kernel looks for them.
         let mut t = file(p)?;
@@ -563,11 +569,15 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let dev = Mutex::new(Devices { ier: 0, lcr: 0, mcr: 0, scr: 0, div: [0; 2], line: Vec::new(), clock: 0, started });
     let memory = Ram(ram.ptr, size);
     let mut devices = a.disks.iter().map(|(slot, path, ro)| pci::disk(*slot, path, *ro, memory, vm.interrupter())).collect::<Result<Vec<_>, _>>()?;
+    if android {
+        devices.push(pci::disk_of(oem::SLOT, oem::image(&oem::files()), memory, vm.interrupter()));
+    }
     let area = HostMem::new(goldfish::AREA_SIZE as usize).ok_or("not enough memory")?;
     // SAFETY: it is never given back.
     unsafe { vm.map(area.ptr, goldfish::AREA, goldfish::AREA_SIZE, MAP_R | MAP_W)? };
     let (hands, feeds): (Vec<_>, Vec<_>) = input::start(memory, vm.interrupter()).into_iter().unzip();
     devices.extend(hands);
+    devices.extend(net::start(memory, vm.interrupter()));
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));
@@ -605,8 +615,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     if let Some(what) = std::env::var("HF_FIND").ok().filter(|w| !w.is_empty()) {
         find(memory.bytes(0, size as usize).unwrap(), &what);
     }
-    // Disk threads may still use the memory.
+    // The devices' threads may still use the memory and send interrupts:
+    // both go with the program.
     std::mem::forget(ram);
+    std::mem::forget(vm);
     if end? {
         println!("[hf] stopped after {} s", a.seconds);
     }
