@@ -1,18 +1,21 @@
-//! A PCI bus with virtio disks for [`super`]'s computer.
+//! A PCI bus with virtio devices, such as disks, for [`super`]'s computer.
 //!
 //! Devices are "modern" virtio: one memory window each, and interrupts as
-//! messages (MSI-X), so no interrupt lines are needed. Every disk has a
-//! thread of its own, so processors go on while it reads.
+//! messages (MSI-X), so no interrupt lines are needed. Every device has
+//! a thread of its own, so processors go on while a disk reads.
 
+use super::goldfish::{self, Space, AREA, AREA_SIZE};
 use super::Ram;
 use crate::whp::Interrupter;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
+use std::sync::atomic::{fence, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The devices' memory windows: one per slot.
 pub const WINDOWS: u64 = 0xc000_0000;
-const WINDOW: u64 = 0x8000;
+pub const WINDOW: u64 = 0x8000;
 /// Where in a window what is.
 const ISR: u64 = 0x1000;
 const DEVICE: u64 = 0x2000;
@@ -38,6 +41,8 @@ struct Queue {
     used: u64,
 }
 
+const FRESH: Queue = Queue { size: QUEUE, vector: 0xffff, on: false, desc: 0, avail: 0, used: 0 };
+
 struct State {
     config: [u8; 256],
     /// The last write to the window's address asked for its size.
@@ -47,37 +52,37 @@ struct State {
     select: [u32; 2],
     status: u8,
     config_vector: u16,
-    queue: Queue,
+    queues: Vec<Queue>,
     queue_select: u16,
     isr: u8,
-    table: [u32; 8],
-    /// The guest told of new requests.
+    table: Vec<u32>,
+    /// The guest (or the host) told of something new.
     told: bool,
     /// Counts resets: requests from before are forgotten.
     age: u64,
 }
 
-pub struct Disk {
-    file: File,
-    sectors: u64,
-    readonly: bool,
+/// A virtio device: its registers and queues. What it does is done by a
+/// [`Worker`].
+pub struct Virtio {
+    slot: u8,
+    /// Its own settings.
+    own: [u8; 64],
     state: Mutex<State>,
     bell: Condvar,
     ram: Ram,
     irq: Interrupter,
-    slot: u8,
 }
 
-impl Disk {
-    pub fn new(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) -> Result<Arc<Disk>, String> {
-        let file = File::options().read(true).write(!readonly).open(path).map_err(|e| format!("{path}: {e}"))?;
-        let sectors = file.metadata().map_err(|e| e.to_string())?.len() / 512;
+impl Virtio {
+    /// A device of virtio's type `kind`, and of a PCI `class`.
+    pub fn new(slot: u8, (kind, class): (u16, u8), features: u64, own: [u8; 64], queues: usize, ram: Ram, irq: Interrupter) -> Arc<Virtio> {
         let mut c = [0u8; 256];
         let mut put = |at: usize, b: &[u8]| c[at..at + b.len()].copy_from_slice(b);
         put(0, &0x1af4u16.to_le_bytes());
-        put(2, &0x1042u16.to_le_bytes()); // a virtio disk
+        put(2, &(0x1040 + kind).to_le_bytes());
         put(6, &0x10u16.to_le_bytes()); // has capabilities
-        put(8, &[1, 0, 0, 1]); // revision 1; storage
+        put(8, &[1, 0, 0, class]); // revision 1
         put(0x10, &((WINDOWS + slot as u64 * WINDOW) as u32).to_le_bytes());
         put(0x2c, &0x1af4u16.to_le_bytes());
         put(0x2e, &0x1100u16.to_le_bytes());
@@ -96,12 +101,31 @@ impl Disk {
         cap(0x50, 0x68, 2, NOTIFY, 0x1000);
         cap(0x68, 0x78, 3, ISR, 0x1000);
         cap(0x78, MSIX, 4, DEVICE, 0x1000);
-        put(MSIX, &[0x11, 0, 1, 0]); // two vectors
+        put(MSIX, &[0x11, 0, queues as u8, 0]); // a vector for each, and one for settings
         put(MSIX + 4, &(TABLE as u32).to_le_bytes());
         put(MSIX + 8, &(PENDING as u32).to_le_bytes());
-        let features = F_VERSION_1 | F_BLK_SEG_MAX | F_BLK_FLUSH | if readonly { F_BLK_RO } else { 0 };
-        let state = State { config: c, sizing: false, features, accepted: 0, select: [0; 2], status: 0, config_vector: 0xffff, queue: Queue { size: QUEUE, vector: 0xffff, ..Default::default() }, queue_select: 0, isr: 0, table: [0, 0, 0, 1, 0, 0, 0, 1], told: false, age: 0 };
-        Ok(Arc::new(Disk { file, sectors, readonly, state: Mutex::new(state), bell: Condvar::new(), ram, irq, slot }))
+        let state = State {
+            config: c,
+            sizing: false,
+            features: features | F_VERSION_1,
+            accepted: 0,
+            select: [0; 2],
+            status: 0,
+            config_vector: 0xffff,
+            queues: vec![FRESH; queues],
+            queue_select: 0,
+            isr: 0,
+            table: [0, 0, 0, 1].repeat(queues + 1),
+            told: false,
+            age: 0,
+        };
+        Arc::new(Virtio { slot, own, state: Mutex::new(state), bell: Condvar::new(), ram, irq })
+    }
+
+    /// The host has something for the device's worker.
+    pub fn poke(&self) {
+        self.state.lock().unwrap().told = true;
+        self.bell.notify_one();
     }
 
     fn config_read(&self, at: usize) -> u32 {
@@ -128,27 +152,19 @@ impl Disk {
         }
     }
 
-    fn device_config(&self) -> [u8; 64] {
-        let mut c = [0u8; 64];
-        c[..8].copy_from_slice(&self.sectors.to_le_bytes());
-        c[12..16].copy_from_slice(&(QUEUE as u32 - 2).to_le_bytes());
-        c[20..24].copy_from_slice(&512u32.to_le_bytes());
-        c
-    }
-
     fn read(&self, at: u64, size: usize) -> u64 {
         let mut s = self.state.lock().unwrap();
-        let mut regs = [0u8; 0x40];
-        let from: &[u8] = match at & !0xfff {
+        let mut regs = [0u8; 0x100];
+        let mut put = |at: usize, b: &[u8]| regs[at..at + b.len()].copy_from_slice(b);
+        match at & !0xfff {
             0 => {
-                let q = if s.queue_select == 0 { s.queue } else { Queue::default() };
-                let f = (s.features >> (32 * s.select[0].min(2) as u64 % 64)) as u32 * (s.select[0] < 2) as u32;
-                let mut put = |at: usize, b: &[u8]| regs[at..at + b.len()].copy_from_slice(b);
+                let q = s.queues.get(s.queue_select as usize).copied().unwrap_or_default();
+                let f = if s.select[0] < 2 { (s.features >> (32 * s.select[0])) as u32 } else { 0 };
                 put(0, &s.select[0].to_le_bytes());
                 put(4, &f.to_le_bytes());
                 put(8, &s.select[1].to_le_bytes());
                 put(0x10, &s.config_vector.to_le_bytes());
-                put(0x12, &1u16.to_le_bytes());
+                put(0x12, &(s.queues.len() as u16).to_le_bytes());
                 put(0x14, &[s.status, 0]);
                 put(0x16, &s.queue_select.to_le_bytes());
                 put(0x18, &q.size.to_le_bytes());
@@ -157,40 +173,28 @@ impl Disk {
                 put(0x20, &q.desc.to_le_bytes());
                 put(0x28, &q.avail.to_le_bytes());
                 put(0x30, &q.used.to_le_bytes());
-                &regs
             }
-            ISR => {
-                regs[0] = std::mem::take(&mut s.isr);
-                &regs
-            }
-            DEVICE => {
-                regs = self.device_config();
-                &regs
-            }
-            TABLE => {
-                for (i, v) in s.table.iter().enumerate() {
-                    regs[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                &regs
-            }
-            _ => &regs,
+            ISR => put(0, &[std::mem::take(&mut s.isr)]),
+            DEVICE => put(0, &self.own),
+            TABLE => s.table.iter().enumerate().for_each(|(i, v)| put(i * 4, &v.to_le_bytes())),
+            _ => {}
         };
         let k = (at & 0xfff) as usize;
         let mut v = [0u8; 8];
-        if k + size <= from.len() {
-            v[..size].copy_from_slice(&from[k..k + size]);
+        if k + size <= regs.len() {
+            v[..size].copy_from_slice(&regs[k..k + size]);
         }
         u64::from_le_bytes(v)
     }
 
     fn write(&self, at: u64, size: usize, v: u64) {
         let mut s = self.state.lock().unwrap();
+        let s = &mut *s;
         let half = |old: u64, high: bool| match (size, high) {
             (8, _) => v,
             (_, false) => old & !0xffff_ffff | v & 0xffff_ffff,
             (_, true) => old & 0xffff_ffff | v << 32,
         };
-        let q0 = s.queue_select == 0;
         match at {
             0x00 => s.select[0] = v as u32,
             0x08 => s.select[1] = v as u32,
@@ -202,83 +206,168 @@ impl Disk {
             0x14 => {
                 s.status = v as u8;
                 if v as u8 == 0 {
-                    s.queue = Queue { size: QUEUE, vector: 0xffff, ..Default::default() };
+                    s.queues.fill(FRESH);
                     s.accepted = 0;
                     s.isr = 0;
                     s.age += 1;
                 }
             }
             0x16 => s.queue_select = v as u16,
-            0x18 if q0 => s.queue.size = (v as u16).min(QUEUE),
-            0x1a if q0 => s.queue.vector = v as u16,
-            0x1c if q0 => s.queue.on = v & 1 != 0,
-            0x20 | 0x24 if q0 => s.queue.desc = half(s.queue.desc, at == 0x24),
-            0x28 | 0x2c if q0 => s.queue.avail = half(s.queue.avail, at == 0x2c),
-            0x30 | 0x34 if q0 => s.queue.used = half(s.queue.used, at == 0x34),
+            0x18..0x38 => {
+                let Some(q) = s.queues.get_mut(s.queue_select as usize) else { return };
+                match at {
+                    0x18 => q.size = (v as u16).min(QUEUE),
+                    0x1a => q.vector = v as u16,
+                    0x1c => q.on = v & 1 != 0,
+                    0x20 | 0x24 => q.desc = half(q.desc, at == 0x24),
+                    0x28 | 0x2c => q.avail = half(q.avail, at == 0x2c),
+                    0x30 | 0x34 => q.used = half(q.used, at == 0x34),
+                    _ => {}
+                }
+            }
             NOTIFY..TABLE => {
                 s.told = true;
                 self.bell.notify_one();
             }
-            _ if (TABLE..TABLE + 32).contains(&at) => s.table[(at - TABLE) as usize / 4] = v as u32,
+            TABLE.. => {
+                if let Some(x) = s.table.get_mut((at - TABLE) as usize / 4) {
+                    *x = v as u32;
+                }
+            }
             _ => {}
         }
     }
+}
 
-    /// Serve requests, for as long as the computer runs.
-    pub fn serve(&self) {
-        let (mut next, mut age) = (0u16, 0u64);
-        let mut s = self.state.lock().unwrap();
-        loop {
-            while !s.told {
-                s = self.bell.wait(s).unwrap();
-            }
-            s.told = false;
-            let q = s.queue;
-            if s.age != age {
-                (next, age) = (0, s.age);
-            }
-            drop(s);
-            let mut done = 0;
-            if q.on && q.size > 0 {
-                while self.ram.get::<u16>(q.avail + 2) != next {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    let head = self.ram.get::<u16>(q.avail + 4 + (next % q.size) as u64 * 2);
-                    let n = self.request(&q, head);
-                    let used = self.ram.get::<u16>(q.used + 2);
-                    let e = q.used + 4 + (used % q.size) as u64 * 8;
-                    self.ram.put(e, head as u32);
-                    self.ram.put(e + 4, n);
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    self.ram.put(q.used + 2, used.wrapping_add(1));
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    next = next.wrapping_add(1);
-                    done += 1;
-                }
-            }
-            s = self.state.lock().unwrap();
-            if done > 0 && s.age == age && self.ram.get::<u16>(q.avail) & 1 == 0 {
-                s.isr |= 1;
-                let v = q.vector as usize;
-                if s.config[MSIX + 3] & 0xc0 == 0x80 && v < 2 && s.table[v * 4 + 3] & 1 == 0 {
-                    self.irq.message(s.table[v * 4], s.table[v * 4 + 2]);
-                }
-            }
-        }
+/// A request: where it is, and its buffers (address, length, for the
+/// device to write).
+pub struct Request {
+    head: u16,
+    pub parts: Vec<(u64, usize, bool)>,
+}
+
+/// A device's side of its queues.
+pub struct Worker {
+    pub dev: Arc<Virtio>,
+    queues: Vec<Queue>,
+    next: Vec<u16>,
+    age: u64,
+}
+
+impl Worker {
+    pub fn new(dev: Arc<Virtio>) -> Worker {
+        Worker { dev, queues: Vec::new(), next: Vec::new(), age: u64::MAX }
     }
 
-    /// One request (a chain of buffers): bytes written to the guest.
-    fn request(&self, q: &Queue, head: u16) -> u32 {
+    /// Wait until there is something new (at most so long): false if the
+    /// guest started the device afresh.
+    pub fn wait(&mut self, most: Option<Duration>) -> bool {
+        let mut s = self.dev.state.lock().unwrap();
+        let until = most.map(|t| Instant::now() + t);
+        while !s.told {
+            s = match until.map(|u| u.saturating_duration_since(Instant::now())) {
+                None => self.dev.bell.wait(s).unwrap(),
+                Some(t) if t.is_zero() => break,
+                Some(t) => self.dev.bell.wait_timeout(s, t).unwrap().0,
+            };
+        }
+        s.told = false;
+        self.queues.clone_from(&s.queues);
+        let same = self.age == s.age;
+        if !same {
+            self.age = s.age;
+            self.next = vec![0; s.queues.len()];
+        }
+        same
+    }
+
+    /// The next request of queue `i`.
+    pub fn take(&mut self, i: usize) -> Option<Request> {
+        let (q, ram) = (self.queues.get(i).filter(|q| q.on && q.size > 0)?, &self.dev.ram);
+        if ram.get::<u16>(q.avail + 2) == self.next[i] {
+            return None;
+        }
+        fence(SeqCst);
+        let head = ram.get::<u16>(q.avail + 4 + (self.next[i] % q.size) as u64 * 2);
+        self.next[i] = self.next[i].wrapping_add(1);
         let mut parts = Vec::with_capacity(8);
         let mut at = head;
         loop {
             let d = q.desc + (at % q.size) as u64 * 16;
-            let (addr, len, flags): (u64, u32, u16) = (self.ram.get(d), self.ram.get(d + 8), self.ram.get(d + 12));
+            let (addr, len, flags): (u64, u32, u16) = (ram.get(d), ram.get(d + 8), ram.get(d + 12));
             parts.push((addr, len as usize, flags & 2 != 0));
             if flags & 1 == 0 || parts.len() > q.size as usize {
                 break;
             }
-            at = self.ram.get(d + 14);
+            at = ram.get(d + 14);
         }
+        Some(Request { head, parts })
+    }
+
+    /// A request is done, with `n` bytes written to it.
+    pub fn done(&self, i: usize, r: &Request, n: u32) {
+        let (q, ram) = (&self.queues[i], &self.dev.ram);
+        let used = ram.get::<u16>(q.used + 2);
+        let e = q.used + 4 + (used % q.size) as u64 * 8;
+        ram.put(e, r.head as u32);
+        ram.put(e + 4, n);
+        fence(SeqCst);
+        ram.put(q.used + 2, used.wrapping_add(1));
+        fence(SeqCst);
+    }
+
+    /// Tell the guest of what is done in queue `i`, if it wants to know.
+    pub fn tell(&self, i: usize) {
+        let mut s = self.dev.state.lock().unwrap();
+        let q = &self.queues[i];
+        if s.age == self.age && self.dev.ram.get::<u16>(q.avail) & 1 == 0 {
+            s.isr |= 1;
+            let v = q.vector as usize * 4;
+            if s.config[MSIX + 3] & 0xc0 == 0x80 && v < s.table.len() && s.table[v + 3] & 1 == 0 {
+                self.dev.irq.message(s.table[v], s.table[v + 2]);
+            }
+        }
+    }
+}
+
+/// A disk: a file.
+struct Disk {
+    file: File,
+    sectors: u64,
+    readonly: bool,
+    slot: u8,
+    ram: Ram,
+}
+
+/// Start a disk, with a thread of its own (it ends with this program:
+/// the guest's memory is given back only then).
+pub fn disk(slot: u8, path: &str, readonly: bool, ram: Ram, irq: Interrupter) -> Result<Arc<Virtio>, String> {
+    let file = File::options().read(true).write(!readonly).open(path).map_err(|e| format!("{path}: {e}"))?;
+    let sectors = file.metadata().map_err(|e| e.to_string())?.len() / 512;
+    let mut c = [0u8; 64];
+    c[..8].copy_from_slice(&sectors.to_le_bytes());
+    c[12..16].copy_from_slice(&(QUEUE as u32 - 2).to_le_bytes());
+    c[20..24].copy_from_slice(&512u32.to_le_bytes());
+    let features = F_BLK_SEG_MAX | F_BLK_FLUSH | if readonly { F_BLK_RO } else { 0 };
+    let dev = Virtio::new(slot, (2, 1), features, c, 1, ram, irq);
+    let (d, mut w) = (Disk { file, sectors, readonly, slot, ram }, Worker::new(dev.clone()));
+    std::thread::spawn(move || loop {
+        w.wait(None);
+        let mut any = false;
+        while let Some(r) = w.take(0) {
+            w.done(0, &r, d.request(&r.parts));
+            any = true;
+        }
+        if any {
+            w.tell(0);
+        }
+    });
+    Ok(dev)
+}
+
+impl Disk {
+    /// One request: bytes written to the guest.
+    fn request(&self, parts: &[(u64, usize, bool)]) -> u32 {
         let Some((&(first, _, _), &(last, last_len, _))) = parts.first().zip(parts.last()).filter(|_| parts.len() > 1) else { return 0 };
         let (kind, sector): (u32, u64) = (self.ram.get(first), self.ram.get(first + 8));
         let mut offset = sector * 512;
@@ -341,13 +430,14 @@ impl Disk {
 
 /// The bus: configuration through ports 0xcf8 and 0xcfc.
 pub struct Bus {
-    pub disks: Vec<Arc<Disk>>,
+    devices: Vec<Arc<Virtio>>,
+    space: Space,
     address: Mutex<u32>,
 }
 
 impl Bus {
-    pub fn new(disks: Vec<Arc<Disk>>) -> Bus {
-        Bus { disks, address: Mutex::new(0) }
+    pub fn new(devices: Vec<Arc<Virtio>>, space: Space) -> Bus {
+        Bus { devices, space, address: Mutex::new(0) }
     }
 
     fn target(&self) -> Option<(u8, usize)> {
@@ -368,7 +458,8 @@ impl Bus {
                 8 => 0x0600_0002,
                 _ => 0,
             },
-            Some((slot, at)) => self.disks.iter().find(|d| d.slot == slot).map_or(u32::MAX, |d| d.config_read(at)),
+            Some((goldfish::SLOT, at)) => self.space.config_read(at),
+            Some((slot, at)) => self.devices.iter().find(|d| d.slot == slot).map_or(u32::MAX, |d| d.config_read(at)),
             None => u32::MAX,
         };
         v >> (8 * (port & 3))
@@ -378,27 +469,37 @@ impl Bus {
         if port == 0xcf8 && size == 4 {
             *self.address.lock().unwrap() = v;
         } else if let (0xcfc.., Some((slot, at))) = (port, self.target()) {
-            if let Some(d) = self.disks.iter().find(|d| d.slot == slot) {
+            if slot == goldfish::SLOT {
+                self.space.config_write(at + (port & 3) as usize, size, v);
+            } else if let Some(d) = self.devices.iter().find(|d| d.slot == slot) {
                 d.config_write(at + (port & 3) as usize, size, v);
             }
         }
     }
 
-    fn at(&self, gpa: u64) -> Option<(&Disk, u64)> {
+    fn at(&self, gpa: u64) -> Option<(&Virtio, u64)> {
         let o = gpa.checked_sub(WINDOWS)?;
-        self.disks.iter().find(|d| d.slot as u64 == o / WINDOW).map(|d| (&**d, o % WINDOW))
+        self.devices.iter().find(|d| d.slot as u64 == o / WINDOW).map(|d| (&**d, o % WINDOW))
     }
 
     pub fn read(&self, gpa: u64, size: usize) -> Option<u64> {
+        if let Some(at) = goldfish::Space::at(gpa) {
+            return Some(self.space.read(at) as u64);
+        }
         self.at(gpa).map(|(d, at)| d.read(at, size))
     }
 
     pub fn write(&self, gpa: u64, size: usize, v: u64) -> bool {
+        if let Some(at) = goldfish::Space::at(gpa) {
+            self.space.write(at, v as u32);
+            return true;
+        }
         self.at(gpa).map(|(d, at)| d.write(at, size, v)).is_some()
     }
 }
 
-/// The bus for ACPI: a host bridge, and what addresses are its.
+/// The bus for ACPI: a host bridge, and what addresses are its; and the
+/// devices that are not on it.
 pub fn acpi() -> Vec<u8> {
     let mut crs = vec![0x88, 0x0d, 0, 2, 0x0c, 0]; // bus numbers
     for v in [0u16, 0, 0xff, 0, 0x100] {
@@ -409,14 +510,30 @@ pub fn acpi() -> Vec<u8> {
     for v in [0u32, WINDOWS as u32, 0xdfff_ffff, 0, 0x2000_0000] {
         crs.extend(v.to_le_bytes());
     }
+    crs.extend([0x8a, 0x2b, 0, 0, 0x0c, 3]); // memory above 4 GB
+    for v in [0u64, AREA, AREA + AREA_SIZE - 1, 0, AREA_SIZE] {
+        crs.extend(v.to_le_bytes());
+    }
     crs.extend([0x79, 0]);
     // (Lengths count themselves; two bytes hold up to 4095.)
     let long = |b: Vec<u8>| {
         let n = b.len() + 2;
         [vec![0x40 | (n & 15) as u8, (n >> 4) as u8], b].concat()
     };
-    let buffer = [vec![0x11], long([vec![0x0a, crs.len() as u8], crs].concat())].concat();
-    let device = [&b"PCI0"[..], &[0x08], b"_HID", &[0x0c, 0x41, 0xd0, 0x0a, 0x03], &[0x08], b"_CRS", &buffer].concat();
-    let device = [vec![0x5b, 0x82], long(device)].concat();
-    [vec![0x10], long([&b"\\_SB_"[..], &device].concat())].concat()
+    let device = |name: &[u8], id: &[u8], crs: Vec<u8>| {
+        let buffer = [vec![0x11], long([vec![0x0a, crs.len() as u8], crs].concat())].concat();
+        let d = [name, &[0x08], b"_HID", id, &[0x08], b"_CRS", &buffer].concat();
+        [vec![0x5b, 0x82], long(d)].concat()
+    };
+    let mut all = device(b"PCI0", &[0x0c, 0x41, 0xd0, 0x0a, 0x03], crs);
+    for (name, id, at, pin) in [(b"GFPI", b"\x0dGFSH0003\0", goldfish::PIPE, goldfish::PIPE_PIN), (b"GFSY", b"\x0dGFSH0006\0", goldfish::SYNC, goldfish::SYNC_PIN)] {
+        let mut crs = vec![0x86, 9, 0, 1];
+        crs.extend((at as u32).to_le_bytes());
+        crs.extend(0x1000u32.to_le_bytes());
+        crs.extend([0x89, 6, 0, 3, 1]); // an interrupt, sent on each rise
+        crs.extend(pin.to_le_bytes());
+        crs.extend([0x79, 0]);
+        all.extend(device(name, id, crs));
+    }
+    [vec![0x10], long([&b"\\_SB_"[..], &all].concat())].concat()
 }

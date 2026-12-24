@@ -289,6 +289,13 @@ fn save_bmp(path: &str, w: u32, hh: u32, rgba: &[u8]) {
     let _ = std::fs::write(path, f);
 }
 
+/// Save the frame that is on show as a BMP image.
+pub fn save(h: &mut Host, path: &str) -> bool {
+    let Some((tex, w, hh)) = h.posted.and_then(|id| h.buffers.get(&id)).map(|b| (b.tex, b.width, b.height)) else { return false };
+    let px = read(h, tex, 0, 0, w, hh, RGBA as u32, UNSIGNED_BYTE as u32, (w * hh * 4) as usize);
+    px.map(|px| save_bmp(path, w, hh, &px)).is_some()
+}
+
 /// rcFBPost: show a color buffer in the window (its first row at the top),
 /// and with `HF_SCREENSHOT=<file.bmp>` save it there.
 pub fn post(h: &mut Host, tex: u32, width: u32, height: u32) {

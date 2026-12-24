@@ -1,19 +1,23 @@
 //! Prototype: a real Linux kernel in the virtual machine (`hf linux`).
 //!
 //! Here HyperFluid is only the computer: processors, memory, a serial port
-//! and an I/O APIC. The guest's kernel does the rest, so system calls, page
+//! and an I/O APIC, disks ([`pci`]) and Android's emulator graphics
+//! ([`goldfish`], [`vsock`]). The guest's kernel does the rest, so system calls, page
 //! faults and switches between programs never leave the virtual machine.
 //!
 //! `hf linux <kernel> [--initrd <file>] [--init <program>] [--cpus n]
 //! [--mb n] [--append <text>] [--seconds n] [--populate]
-//! [--disk <slot>:<file>] [--rodisk <slot>:<file>] [--bootconfig <file>]`
+//! [--disk <slot>:<file>] [--rodisk <slot>:<file>] [--bootconfig <file>]
+//! [--picture <file.bmp>]`
 
 use crate::whp::{reg, HostMem, Value, Vm, MAP_R, MAP_W, MAP_X};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
+mod goldfish;
 mod pci;
+mod vsock;
 
 /// The guest's memory, for devices.
 #[derive(Clone, Copy)]
@@ -72,10 +76,12 @@ struct Args {
     disks: Vec<(u8, String, bool)>,
     /// Android's settings (`androidboot.x=y`), a file of lines.
     bootconfig: Option<String>,
+    /// Save the screen here at the end.
+    picture: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false, disks: Vec::new(), bootconfig: None };
+    let mut a = Args { kernel: String::new(), initrd: None, init: None, append: String::new(), cpus: 1, mb: 1024, seconds: 30, populate: false, disks: Vec::new(), bootconfig: None, picture: None };
     let mut it = args.iter();
     while let Some(k) = it.next() {
         let mut v = || it.next().cloned().ok_or(format!("{k} needs a value"));
@@ -93,6 +99,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.disks.push((num(slot.into())?.clamp(1, 31) as u8, file.into(), k == "--rodisk"));
             }
             "--bootconfig" => a.bootconfig = Some(v()?),
+            "--picture" => a.picture = Some(v()?),
             "--populate" => a.populate = true,
             _ => a.kernel = k.clone(),
         }
@@ -154,7 +161,7 @@ fn acpi_tables(mem: &mut [u8], cpus: u32) {
     let dsdt = put(acpi(b"DSDT", 2, &pci::acpi()));
     let mut fadt = vec![0u8; 276 - 36];
     fadt[112 - 36..116 - 36].copy_from_slice(&(1u32 << 20 | 1 << 10 | 1).to_le_bytes()); // HW_REDUCED_ACPI
-    fadt[109 - 36] = 1 << 2 | 1 << 5; // no VGA, no CMOS clock
+    fadt[109 - 36] = 1 << 2; // no VGA
     fadt[131 - 36] = 5;
     fadt[140 - 36..148 - 36].copy_from_slice(&dsdt.to_le_bytes());
     let fadt = put(acpi(b"FACP", 6, &fadt));
@@ -183,6 +190,35 @@ fn acpi_tables(mem: &mut [u8], cpus: u32) {
     mem[RSDP as usize..RSDP as usize + 36].copy_from_slice(&r);
 }
 
+/// A PC's clock (UTC): what register `k` holds, in decimal digits.
+fn clock(k: u8) -> u8 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, s) = (t / 86400, t % 86400);
+    // The date, in years that start in March.
+    let z = days + 719_468;
+    let e = z % 146_097;
+    let y = (e - e / 1460 + e / 36_524 - e / 146_096) / 365;
+    let day = e - (365 * y + y / 4 - y / 100);
+    let m = (5 * day + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = z / 146_097 * 400 + y + (month <= 2) as u64;
+    let v = match k {
+        0 => s % 60,
+        2 => s / 60 % 60,
+        4 => s / 3600,
+        6 => (days + 4) % 7 + 1,
+        7 => day - (153 * m + 2) / 5 + 1,
+        8 => month,
+        9 => year % 100,
+        0x32 => year / 100,
+        10 => return 0x26,
+        11 => return 2, // 24 hours
+        13 => return 0x80,
+        _ => return 0,
+    };
+    (v / 10 * 16 + v % 10) as u8
+}
+
 /// What the processors share: the serial port and the I/O APIC.
 struct Devices {
     ier: u8,
@@ -191,13 +227,16 @@ struct Devices {
     scr: u8,
     div: [u8; 2],
     line: Vec<u8>,
-    select: u32,
-    ioapic: [u32; 64],
+    /// The clock's register that is selected.
+    clock: u8,
     started: std::time::Instant,
 }
 
 impl Devices {
     fn read(&mut self, port: u16) -> u8 {
+        if port == 0x71 {
+            return clock(self.clock);
+        }
         match port.wrapping_sub(COM1) {
             0 if self.lcr & 0x80 != 0 => self.div[0],
             1 if self.lcr & 0x80 != 0 => self.div[1],
@@ -215,6 +254,9 @@ impl Devices {
     }
 
     fn write(&mut self, port: u16, v: u8) {
+        if port == 0x70 {
+            self.clock = v & 0x7f;
+        }
         match port.wrapping_sub(COM1) {
             0 if self.lcr & 0x80 != 0 => self.div[0] = v,
             1 if self.lcr & 0x80 != 0 => self.div[1] = v,
@@ -235,24 +277,6 @@ impl Devices {
             7 => self.scr = v,
             _ => {}
         }
-    }
-
-    fn mmio(&mut self, gpa: u64, write: Option<u32>) -> u32 {
-        match (gpa.wrapping_sub(IOAPIC), write) {
-            (0, Some(v)) => self.select = v & 0xff,
-            (0, None) => return self.select,
-            (0x10, Some(v)) if (0x10..0x40).contains(&self.select) => self.ioapic[self.select as usize] = v,
-            (0x10, None) => {
-                return match self.select {
-                    1 => 23 << 16 | 0x11,
-                    0x10..0x40 => self.ioapic[self.select as usize],
-                    _ => 0,
-                }
-            }
-            (_, None) => return u32::MAX,
-            _ => {}
-        }
-        0
     }
 }
 
@@ -315,7 +339,7 @@ fn decode(b: &[u8]) -> Option<Mov> {
 }
 
 /// One processor, until the computer is off.
-fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, off: &AtomicBool) -> Result<(), String> {
+fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, gold: &goldfish::Devices, off: &AtomicBool) -> Result<(), String> {
     let mut c = Box::new([0u64; 32]);
     while !off.load(Relaxed) {
         vm.run_raw(&mut c)?;
@@ -353,7 +377,7 @@ fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, off: &AtomicBool) ->
                 } else {
                     let v = match port {
                         0xcf8..0xd00 => bus.port_read(port, size as usize) as u64,
-                        _ if (COM1..COM1 + 8).contains(&port) => dev.lock().unwrap().read(port) as u64,
+                        _ if port == 0x71 || (COM1..COM1 + 8).contains(&port) => dev.lock().unwrap().read(port) as u64,
                         _ => u32::MAX as u64,
                     };
                     let mask = if size == 4 { u32::MAX as u64 } else { (1 << (size * 8)) - 1 };
@@ -376,12 +400,12 @@ fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, off: &AtomicBool) ->
                 if u32_at(68) & 3 == 1 {
                     let v = if m.high { old >> 8 } else { old };
                     let v = if m.size == 8 { v } else { v & ((1 << (8 * m.size)) - 1) };
-                    if !bus.write(gpa, m.size, v) {
-                        dev.lock().unwrap().mmio(gpa, Some(v as u32));
+                    if !gold.write(gpa, v as u32) {
+                        bus.write(gpa, m.size, v);
                     }
                     vm.set(&[next])?;
                 } else {
-                    let v = bus.read(gpa, m.size).unwrap_or_else(|| dev.lock().unwrap().mmio(gpa, None) as u64);
+                    let v = gold.read(gpa).map(|v| v as u64).or_else(|| bus.read(gpa, m.size)).unwrap_or(u64::MAX);
                     let v = match m.into {
                         1 if m.high => old & !0xff00 | (v & 0xff) << 8,
                         1 => old & !0xff | v & 0xff,
@@ -402,6 +426,28 @@ fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, off: &AtomicBool) ->
         }
     }
     Ok(())
+}
+
+/// Print the text around every `a|b|...` in memory: Android's log is there,
+/// and this image gives no other way to it (`HF_FIND`).
+fn find(mem: &[u8], what: &str) {
+    let all: Vec<&[u8]> = what.split('|').map(str::as_bytes).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut k = 0;
+    while k + 64 < mem.len() {
+        let Some(w) = all.iter().find(|w| mem[k] == w[0] && mem[k..].starts_with(w)) else {
+            k += 1;
+            continue;
+        };
+        // (A log entry is a tag, a zero and the message.)
+        let text = |p: &[u8]| (32..127).contains(&p[0]) || matches!(p[0], 9 | 10) || p[0] == 0 && p[1] != 0;
+        let from = k - mem[k.saturating_sub(160)..k].array_windows::<2>().rev().take_while(|p| text(&p[..])).count();
+        let end = k + mem[k..(k + 700).min(mem.len())].array_windows::<2>().take_while(|p| text(&p[..])).count();
+        if seen.insert(&mem[from..end]) {
+            println!("[find] {k:#x}: {}", String::from_utf8_lossy(&mem[from..end]).replace('\n', " / ").replace('\0', " | "));
+        }
+        k += w.len();
+    }
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -513,22 +559,23 @@ pub fn main(args: &[String]) -> Result<(), String> {
         (reg::RSI, Value::u64(PARAMS)),
         (reg::RIP, Value::u64(load + 0x200)),
     ])?;
-    let dev = Mutex::new(Devices { ier: 0, lcr: 0, mcr: 0, scr: 0, div: [0; 2], line: Vec::new(), select: 0, ioapic: [0x1_0000; 64], started });
+    let dev = Mutex::new(Devices { ier: 0, lcr: 0, mcr: 0, scr: 0, div: [0; 2], line: Vec::new(), clock: 0, started });
     let memory = Ram(ram.ptr, size);
-    let disks = a.disks.iter().map(|(slot, path, ro)| pci::Disk::new(*slot, path, *ro, memory, vm.interrupter())).collect::<Result<Vec<_>, _>>()?;
-    for d in &disks {
-        // (They end with this program: `ram` is given back only then.)
-        let d = d.clone();
-        std::thread::spawn(move || d.serve());
-    }
-    let bus = pci::Bus::new(disks);
+    let mut devices = a.disks.iter().map(|(slot, path, ro)| pci::disk(*slot, path, *ro, memory, vm.interrupter())).collect::<Result<Vec<_>, _>>()?;
+    let area = HostMem::new(goldfish::AREA_SIZE as usize).ok_or("not enough memory")?;
+    // SAFETY: it is never given back.
+    unsafe { vm.map(area.ptr, goldfish::AREA, goldfish::AREA_SIZE, MAP_R | MAP_W)? };
+    let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started);
+    std::mem::forget(area);
+    devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));
+    let bus = pci::Bus::new(devices, goldfish::Space::new(memory));
     let off = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         let all: Vec<_> = (0..a.cpus)
             .map(|i| {
-                let (vm, dev, bus, off) = (vm.processor(i), &dev, &bus, &off);
+                let (vm, dev, bus, gold, off) = (vm.processor(i), &dev, &bus, &gold, &off);
                 s.spawn(move || {
-                    let r = processor(&vm, dev, bus, off);
+                    let r = processor(&vm, dev, bus, gold, off);
                     off.store(true, Relaxed);
                     r
                 })
@@ -536,6 +583,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             .collect();
         while !off.load(Relaxed) && started.elapsed().as_secs() < a.seconds {
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if let Some(p) = &a.picture {
+            println!("[hf] picture {}", if gold.picture(p) { "saved" } else { "not saved: nothing was shown" });
         }
         let late = !off.swap(true, Relaxed);
         while !all.iter().all(|t| t.is_finished()) {
@@ -545,8 +595,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
         let r = all.into_iter().map(|t| t.join().unwrap()).collect::<Result<Vec<()>, _>>();
         r.map(|_| late)
     });
+    gold.stop();
     let n = |i: usize| EXITS[i].load(Relaxed);
     println!("[hf] {:.2} s; stops: {} port, {} device memory, {} other, {} recalled", started.elapsed().as_secs_f64(), n(2), n(1), n(0), n(3));
+    if let Some(what) = std::env::var("HF_FIND").ok().filter(|w| !w.is_empty()) {
+        find(memory.bytes(0, size as usize).unwrap(), &what);
+    }
     // Disk threads may still use the memory.
     std::mem::forget(ram);
     if end? {

@@ -159,6 +159,12 @@ mod imp {
         *EVENT.get_or_init(|| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize) as _
     }
 
+    /// End a wait for [`done_event`].
+    pub fn wake() {
+        // SAFETY: an event of this process.
+        unsafe { SetEvent(done_event()) };
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateEventW(security: *const std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> *mut std::ffi::c_void;
@@ -1099,7 +1105,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{clock, complete, done_event, finished, flying, free, park_fp, recall, run, set_clock, show_clock, start, sync, sync_fp, wait};
+pub use imp::{clock, complete, done_event, finished, flying, free, park_fp, recall, run, set_clock, show_clock, start, sync, sync_fp, wait, wake};
 
 /// How many virtual processors programs run on (`HF_CPUS`, 1 to 8).
 pub fn cpus() -> usize {

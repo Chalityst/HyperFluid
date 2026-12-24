@@ -57,6 +57,8 @@ pub struct Host {
     /// The color buffer last posted to the display, and how many posts.
     pub posted: Option<u32>,
     pub frames: u64,
+    /// The guest said that it has started.
+    pub started: bool,
     /// Calls decoded, by name (for `HF_GPU=1` and tests).
     pub calls: HashMap<&'static str, u64>,
     /// Opcodes HyperFluid does not decode yet (logged once each).
@@ -123,6 +125,10 @@ enum Service {
     Gles { flags: bool },
     /// `qemud:sensors`.
     Sensors,
+    /// `qemud:boot-properties`: settings to add at the start (none).
+    Properties,
+    /// `QemuMiscPipe`: the guest tells that it lives, and has started.
+    Misc,
 }
 
 pub type ConnRef = Rc<RefCell<Conn>>;
@@ -143,6 +149,9 @@ impl Conn {
                 Some("refcount") => Service::Refcount,
                 Some("multidisplay") => Service::Silent,
                 Some("qemud:sensors") => Service::Sensors,
+                // (Without a real Linux kernel, programs do without these.)
+                Some("qemud:boot-properties") if self.vm() => Service::Properties,
+                Some("QemuMiscPipe") if self.vm() => Service::Misc,
                 _ => {
                     if std::env::var_os("HF_GPU").is_some() {
                         eprintln!("[gpu] no pipe service {name:?}");
@@ -169,6 +178,11 @@ impl Conn {
         Ok(n)
     }
 
+    /// Is this for [`crate::linuxvm`]?
+    fn vm(&self) -> bool {
+        self.host.borrow().shared.borrow().area.is_some()
+    }
+
     pub fn readable(&self) -> bool {
         !self.output.is_empty()
     }
@@ -191,6 +205,25 @@ impl Conn {
                         self.output.extend(format!("{:04x}", reply.len()).bytes());
                         self.output.extend(reply);
                     }
+                }
+            }
+            Service::Properties => {
+                while let Some(msg) = qemud_message(&mut self.input) {
+                    if msg == b"list" {
+                        self.output.extend(b"0001\0");
+                    }
+                }
+            }
+            Service::Misc => {
+                while let Some(n) = self.input.first_chunk::<4>().map(|n| u32::from_le_bytes(*n) as usize) {
+                    if self.input.len() < 4 + n {
+                        break;
+                    }
+                    let msg: Vec<u8> = self.input.drain(..4 + n).skip(4).collect();
+                    if msg.starts_with(b"bootcomplete") {
+                        self.host.borrow_mut().started = true;
+                    }
+                    self.output.extend(b"\x03\0\0\0OK\0");
                 }
             }
             Service::ProcessPipe => {
@@ -265,6 +298,9 @@ pub struct AddrSpace {
 pub struct Shared {
     blocks: BTreeMap<u64, std::rc::Weak<RefCell<crate::memory::Shm>>>,
     next: u64,
+    /// All of it instead is this memory of the program, by address and
+    /// length (see `linuxvm::goldfish`).
+    pub area: Option<(usize, usize)>,
 }
 
 pub const PHYS_BASE: u64 = 1 << 32;
@@ -279,8 +315,20 @@ impl Shared {
         inside.then_some((b, at))
     }
 
+    /// Where in the area `phys` is, and how many of `len` bytes are in it.
+    fn in_area(&self, phys: u64, len: usize) -> Option<(usize, usize)> {
+        let (base, size) = self.area?;
+        let off = phys.checked_sub(PHYS_BASE)? as usize;
+        (off < size).then(|| (base + off, len.min(size - off)))
+    }
+
     /// Copy `data` to `phys` (what fits in the block).
     fn write(&self, phys: u64, data: &[u8]) {
+        if let Some((p, n)) = self.in_area(phys, data.len()) {
+            // SAFETY: inside the area, which is never given back.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, n) };
+            return;
+        }
         if let Some((b, at)) = self.find(phys) {
             let mut b = b.borrow_mut();
             let n = data.len().min(b.len() - at);
@@ -289,6 +337,12 @@ impl Shared {
     }
 
     fn read(&self, phys: u64, len: usize) -> Vec<u8> {
+        if let Some((p, n)) = self.in_area(phys, len) {
+            let mut v = vec![0; n];
+            // SAFETY: as in `write`.
+            unsafe { std::ptr::copy_nonoverlapping(p as *const u8, v.as_mut_ptr(), n) };
+            return v;
+        }
         let Some((b, at)) = self.find(phys) else { return Vec::new() };
         let b = b.borrow();
         let mut v = vec![0; len.min(b.len() - at)];
