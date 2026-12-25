@@ -308,8 +308,6 @@ work for both. A light phone's kernel log is printed with
 
 ### Known problems
 
-- The first tap or click after the home screen appears is sometimes ignored
-  (seen on light phones).
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
 - On classic phones shared storage is the folder `data/media/0` in the guest's root. Any app that
   uses a file's path can reach every file there (Android's per-app rules only

@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 
 /** Android's home screen: the phone's or the desktop's. */
 public class HomeActivity extends Activity {
@@ -28,6 +29,9 @@ public class HomeActivity extends Activity {
     }
 
     private Screen screen;
+    private final Runnable changed = () -> {
+        if (!isDestroyed()) screen.onConfigurationChanged();
+    };
 
     /** Whether apps open in windows (HF_MODE=desktop). */
     static boolean desktop(Context c) {
@@ -49,7 +53,7 @@ public class HomeActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        screen.onConfigurationChanged();
+        Finger.whenUp(changed);
     }
 
     @Override
@@ -61,6 +65,13 @@ public class HomeActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         return screen.onKey(e) || super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        boolean used = super.dispatchTouchEvent(e);
+        Finger.moved(e);
+        return used;
     }
 
     @Override

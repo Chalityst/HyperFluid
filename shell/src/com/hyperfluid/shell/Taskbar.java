@@ -16,6 +16,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
@@ -33,6 +34,7 @@ final class Taskbar extends LinearLayout {
     private boolean online;
     private int battery = -1;
     private boolean shown;
+    private final Runnable refill = this::refill;
 
     private final BroadcastReceiver power = new BroadcastReceiver() {
         @Override
@@ -226,8 +228,19 @@ final class Taskbar extends LinearLayout {
         apps.setSelected(on);
     }
 
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        boolean used = super.dispatchTouchEvent(e);
+        Finger.moved(e);
+        return used;
+    }
+
     /** The windows and pinned apps anew: a pinned app keeps its place while it runs. */
     void refresh() {
+        Finger.whenUp(refill);
+    }
+
+    private void refill() {
         list.removeAllViews();
         List<Sys.Task> tasks = desk.windows.all();
         List<Apps.App> pins = desk.pinned();

@@ -18,6 +18,7 @@ import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 /** The installed apps, by name, kept up to date. */
 final class Apps extends LauncherApps.Callback {
@@ -42,6 +43,7 @@ final class Apps extends LauncherApps.Callback {
     private static Apps instance;
     private final LauncherApps service;
     private final List<Listener> listeners = new ArrayList<>();
+    private final Runnable tell = this::tell;
     private List<App> all;
 
     static synchronized Apps get(Context c) {
@@ -139,9 +141,30 @@ final class Apps extends LauncherApps.Callback {
         return Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT);
     }
 
+    /** Android says so often, mostly of apps without a place in the list. */
     private void changed() {
+        Finger.whenUp(tell);
+    }
+
+    private void tell() {
+        List<App> old = all;
         all = null;
+        if (old != null && same(old, all())) {
+            all = old;
+            return;
+        }
         for (Listener l : new ArrayList<>(listeners)) l.onAppsChanged();
+    }
+
+    /** (An app that was updated is in another folder.) */
+    private static boolean same(List<App> a, List<App> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            App x = a.get(i), y = b.get(i);
+            if (!x.component.equals(y.component) || !x.label.equals(y.label)
+                || !Objects.equals(x.info.getApplicationInfo().sourceDir, y.info.getApplicationInfo().sourceDir)) return false;
+        }
+        return true;
     }
 
     @Override public void onPackageRemoved(String p, UserHandle u) { changed(); }
