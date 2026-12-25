@@ -489,8 +489,20 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             crate::gles::follow_window(&mut host.borrow_mut());
             looked = Instant::now();
         }
-        if crate::input::pending() && hands.deliver() {
-            g.closed.store(true, SeqCst);
+        let (mut h, now) = (host.borrow_mut(), Instant::now());
+        let n = h.frames;
+        let mut line = h.meter.answered(now, n, false);
+        if crate::input::pending() {
+            line = h.meter.touched(now, n).or(line);
+            drop(h);
+            if hands.deliver() {
+                g.closed.store(true, SeqCst);
+            }
+        } else {
+            drop(h);
+        }
+        if let Some(line) = line {
+            println!("{:7.1} {line}", begun.elapsed().as_secs_f64());
         }
         if let (true, Ok(to)) = (crate::input::take_dump(), std::env::var("HF_SHOTS")) {
             // (Ctrl+F12, or a script: what is on show, as `<HF_SHOTS>1.bmp`...)

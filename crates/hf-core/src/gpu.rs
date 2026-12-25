@@ -85,9 +85,42 @@ pub struct Meter {
     frames: u64,
     last: (u64, Option<std::time::Instant>),
     longest: std::time::Duration,
+    /// The last touch that began: when, the frames before it, and how long
+    /// the first one after it took.
+    touch: Option<(std::time::Instant, u64, Option<std::time::Duration>)>,
+    /// The last input of any kind: a touch begins after a pause.
+    input: Option<std::time::Instant>,
 }
 
 impl Meter {
+    /// The window's input went to the guest. A line for the touch before, if
+    /// it is still being watched.
+    pub fn touched(&mut self, now: std::time::Instant, frames: u64) -> Option<String> {
+        let first = self.input.replace(now).is_none_or(|t| (now - t).as_millis() >= 300);
+        if !self.on || !first {
+            return None;
+        }
+        let line = self.answered(now, frames, true);
+        self.touch = Some((now, frames, None));
+        line
+    }
+
+    /// How a touch was answered, once a second has passed (or at the `end`).
+    pub fn answered(&mut self, now: std::time::Instant, frames: u64, end: bool) -> Option<String> {
+        let (at, before, first) = self.touch.as_mut()?;
+        if frames != *before && first.is_none() {
+            *first = Some(now - *at);
+        }
+        let past = now - *at;
+        if !end && (past.as_millis() < 1000 || first.is_none()) {
+            return None;
+        }
+        let how = first.map_or("not answered".into(), |t| format!("answered after {} ms", t.as_millis()));
+        let line = format!("[stats] touch {how}, {} frames in {} ms", frames - *before, past.as_millis());
+        self.touch = None;
+        Some(line)
+    }
+
     fn add(&mut self, op: u32, t: std::time::Duration) {
         let c = self.calls.entry(op).or_default();
         *c = (c.0 + t, c.1 + 1);
@@ -1006,6 +1039,21 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_a_touch() {
+        let t = std::time::Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        let mut m = Meter { on: true, ..Default::default() };
+        assert_eq!(m.touched(at(0), 5), None);
+        assert_eq!(m.touched(at(16), 5), None); // (the same one)
+        assert_eq!(m.answered(at(40), 6, false), None);
+        assert_eq!(m.answered(at(1000), 25, false).unwrap(), "[stats] touch answered after 40 ms, 20 frames in 1000 ms");
+        // One that nothing came of, until the next.
+        assert_eq!(m.touched(at(2000), 25), None);
+        assert_eq!(m.answered(at(3500), 25, false), None);
+        assert_eq!(m.touched(at(4000), 25).unwrap(), "[stats] touch not answered, 0 frames in 2000 ms");
+    }
 
     fn rc_call(c: &ConnRef, op: u32, args: &[u8]) -> Vec<u8> {
         let mut m = op.to_le_bytes().to_vec();

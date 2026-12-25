@@ -134,6 +134,8 @@ about 1 GB after the first start. Two phones can't use one folder at a time.
 `--light` gives the phone 4 processors (2 on a PC with fewer than 4), 1.5 GB of
 memory and a 720x1560 screen. `--cpus` (4 at most so far tried), `--mb` (3000 at most) and `HF_SCREEN`
 choose others.
+With 2 GB (`--mb 2048`) it is smoother just after the start: about a quarter
+more frames in the first ten seconds, when Google's programs all start.
 
 Measured on an Intel Core i5-8400T (6 cores) with 24 GB:
 
@@ -325,7 +327,7 @@ work for both. A light phone's kernel log is printed with
 | `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process. Ctrl+F12 in the window prints it at any time |
 | `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |
 | `HF_SCHED=top` | Every five seconds, which threads used the time, and the longest turns |
-| `HF_STATS=1` | Light phones: each second, frames drawn, the longest wait for one, and which drawing calls took the time |
+| `HF_STATS=1` | Light phones: each second, frames drawn, the longest wait for one (pauses count too), and which drawing calls took the time; for each touch, how soon the next frame came and how many followed |
 | `HF_SOUND=debug`, `HF_SOUND_FILE=<name>.wav` | How often a sound device ran out of frames; save what Android plays |
 | `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
 | `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0`, `HF_POPULATE=0`, `HF_SHADER_CACHE=0` | Turn one optimization off |
