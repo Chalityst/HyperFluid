@@ -23,6 +23,7 @@ mod net;
 mod pci;
 mod phone;
 mod product;
+mod sound;
 mod vsock;
 
 /// The guest's memory, for devices.
@@ -630,6 +631,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let keyboard = feeds[1].clone();
     devices.extend(hands);
     devices.extend(net::start(memory, vm.interrupter()));
+    devices.push(sound::start(memory, vm.interrupter()));
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));

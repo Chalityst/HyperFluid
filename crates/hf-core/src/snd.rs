@@ -455,13 +455,13 @@ impl Pcm {
 }
 
 /// Where a device's frames go.
-struct Out {
+pub struct Out {
     rate: u32,
     queue: Option<Arc<Mutex<Queue>>>,
 }
 
 impl Out {
-    fn new(rate: u32) -> Out {
+    pub fn new(rate: u32) -> Out {
         let set = |k: &str| std::env::var(k).ok();
         let on = match set("HF_SOUND").as_deref() {
             Some("0") => false,
@@ -471,7 +471,7 @@ impl Out {
         Out { rate, queue: on.then(|| player::add(rate)) }
     }
 
-    fn push(&mut self, frames: &[[i16; 2]]) {
+    pub fn push(&mut self, frames: &[[i16; 2]]) {
         if let Some(q) = &self.queue {
             q.lock().unwrap().push(frames);
             player::wake();

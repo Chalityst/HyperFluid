@@ -14,7 +14,7 @@ A high-performance Android emulator written from scratch in Rust.
 >
 > **You can use it with the mouse and keyboard**, as a phone or as a desktop
 > with apps in windows, both with HyperFluid's own look, and it is on the
-> internet. Classic phones play sound; light ones don't yet. **HyperFluid Manager** makes and starts as many
+> internet and plays sound. **HyperFluid Manager** makes and starts as many
 > separate phones as you like. ARM64 programs run too, through HyperFluid's own
 > CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
 
@@ -27,7 +27,7 @@ A high-performance Android emulator written from scratch in Rust.
 | Several separate phones, made and started with HyperFluid Manager; four light ones at once on a 6-core PC | |
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
-| Sound, through the PC's speakers (classic) | Sound on light phones; microphone (apps record silence) |
+| Sound, through the PC's speakers | Microphone (apps record silence) |
 | Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera, sensors |
 | Bluetooth turns on (classic; a virtual controller, no radio) | Real Bluetooth devices |
 | ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
@@ -67,7 +67,7 @@ crates/
              Android     binder.rs props.rs logd.rs device.rs (the phone's identity and screen)
              devices     gpu.rs gles.rs hostgl.rs (graphics), bt.rs (Bluetooth), inet.rs netlink.rs (network), snd.rs (sound)
              light phones  linuxvm.rs and linuxvm/: the computer a real Linux kernel sees
-                         (disks, screen, touch, network), a phone's disks, HyperFluid's files
+                         (disks, screen, touch, network, sound), a phone's disks, HyperFluid's files
              images      gpt, dynamic partitions, sparse, ext4 and APEX readers
   hf-cli/    `hf` binary: run programs, look inside Android images, benchmark
   hf-manager/  HyperFluid Manager: makes, sets up and starts instances
@@ -247,7 +247,7 @@ own, so an app that looks closely can tell.
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
 | `HF_NET=0` | No internet |
-| `HF_SOUND=0` | No sound (`1`: also without a window); classic phones |
+| `HF_SOUND=0` | No sound (`1`: also without a window) |
 | `HF_SHELL=<file>` | HyperFluid's home screen (default: `HyperFluidShell.apk` beside the program; `0`: Android's own) |
 | `HF_THEME=<folder>` | HyperFluid's look for Android itself, built by `shell/build_overlays.py` (default: `HyperFluidTheme` beside the program; `0`: Android's own look) |
 
@@ -255,7 +255,7 @@ own, so an app that looks closely can tell.
 
 - The Linux kernel does what kernels do: system calls, page faults and
   switches between programs never leave the virtual machine. HyperFluid is
-  only the computer around it: virtio disks, input, network and sockets on a
+  only the computer around it: virtio disks, input, network, sound and sockets on a
   PCI bus, and the emulator's own graphics pipe, whose OpenGL ES calls go to
   the same renderer that classic phones use.
 - HyperFluid's home screen, look and settings come in a `/product` partition
@@ -308,6 +308,8 @@ work for both. A light phone's kernel log is printed with
 
 ### Known problems
 
+- On light phones Settings stops when *Sound & vibration* is opened: that page
+  of Google's expects Bluetooth, which these phones don't have.
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
 - On classic phones shared storage is the folder `data/media/0` in the guest's root. Any app that
   uses a file's path can reach every file there (Android's per-app rules only
