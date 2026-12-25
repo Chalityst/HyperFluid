@@ -856,7 +856,7 @@ impl App {
         c.text(&format!("This PC has {}", self.threads), rect(p.x + p.w - 220.0, p.y + 14.0, 200.0, 22.0), 12.0, false, DIM, Align::Right);
         let stops = i.all_cores().iter().map(|&n| (n.to_string(), (n <= self.threads).then(|| with(&|i| i.cores = n)))).collect();
         self.scale(c, rect(p.x + 30.0, p.y + 50.0, p.w - 60.0, 50.0), stops, i.all_cores().iter().position(|n| *n == i.cores).unwrap());
-        let (note, color) = if i.light { ("2 cores are enough for most apps, and leave more for other instances.", DIM) } else { ("Android runs on 1 core in this version. A higher choice is kept for when more work.", AMBER) };
+        let (note, color) = if i.light { ("With 4 a phone starts sooner; one that is idle hardly uses any.", DIM) } else { ("Android runs on 1 core in this version. A higher choice is kept for when more work.", AMBER) };
         c.text(note, rect(p.x + 20.0, p.y + 112.0, p.w - 40.0, 20.0), 12.0, false, color, Align::Left);
         let p = rect(a.x, a.y + 158.0, a.w, 146.0);
         c.fill(p, 8.0, PANEL);

@@ -17,6 +17,11 @@ pub const CORES: [u32; 4] = [1, 2, 4, 8];
 pub const RAM_MB: [u32; 5] = [2048, 4096, 6144, 8192, 12288];
 /// For light ones (the kernel's devices leave room for 3 GB).
 pub const LIGHT_CORES: [u32; 3] = [1, 2, 4];
+
+/// What `hf linux --light` takes too: four start a phone soonest.
+fn light_cores() -> u32 {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 4 { 2 } else { 4 }
+}
 pub const LIGHT_RAM_MB: [u32; 3] = [1536, 2048, 3000];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +55,7 @@ impl Default for Instance {
 impl Instance {
     /// With what suits its kind.
     pub fn of_kind(self, light: bool, ram_mb: u32) -> Instance {
-        let (cores, ram_mb) = if light { (2, 1536) } else { (1, ram_mb) };
+        let (cores, ram_mb) = if light { (light_cores(), 1536) } else { (1, ram_mb) };
         Instance { light, cores, ram_mb, ..self }
     }
 
@@ -323,7 +328,7 @@ mod tests {
         }
         s.image = Some(root);
         let (args, _) = command(&i, &h.0, &s, Some(1)).unwrap();
-        assert_eq!((&args[0], &args[5..]), (&"linux".into(), &["--cpus", "2", "--mb", "1536"].map(OsString::from)[..]));
+        assert_eq!((&args[0], &args[5..]), (&"linux".into(), &["--cpus", &light_cores().to_string(), "--mb", "1536"].map(OsString::from)[..]));
         std::fs::remove_dir_all(&h.0).unwrap();
     }
 }

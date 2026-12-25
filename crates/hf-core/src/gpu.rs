@@ -65,11 +65,64 @@ pub struct Host {
     unknown: HashMap<u32, u64>,
     /// What the guest's physical addresses mean (see [`Shared`]).
     pub shared: Rc<RefCell<Shared>>,
+    pub meter: Meter,
     /// The host GPU's state (see [`crate::gles`]).
     pub(crate) gles: crate::gles::State,
 }
 
 pub type HostRef = Rc<RefCell<Host>>;
+
+/// Where the renderer's time goes (`HF_STATS=1`): a line a second in which
+/// something was drawn.
+#[derive(Default)]
+pub struct Meter {
+    pub on: bool,
+    /// Time and number of calls, by opcode.
+    calls: HashMap<u32, (std::time::Duration, u32)>,
+    since: Option<std::time::Instant>,
+    /// Frames when the line began; the last frame, and the longest wait
+    /// for one after another.
+    frames: u64,
+    last: (u64, Option<std::time::Instant>),
+    longest: std::time::Duration,
+}
+
+impl Meter {
+    fn add(&mut self, op: u32, t: std::time::Duration) {
+        let c = self.calls.entry(op).or_default();
+        *c = (c.0 + t, c.1 + 1);
+    }
+
+    /// Look at the number of frames; perhaps a line is due.
+    pub fn tick(&mut self, frames: u64) -> Option<String> {
+        if !self.on {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if frames != self.last.0 {
+            if let Some(t) = self.last.1 {
+                self.longest = self.longest.max(now - t);
+            }
+            self.last = (frames, Some(now));
+        }
+        let since = *self.since.get_or_insert(now);
+        if (now - since).as_millis() < 1000 {
+            return None;
+        }
+        let ms = |t: std::time::Duration| t.as_secs_f64() * 1000.0;
+        let mut all: Vec<_> = self.calls.drain().collect();
+        all.sort_by_key(|c| std::cmp::Reverse(c.1.0));
+        let (busy, n) = all.iter().fold((0.0, 0), |s, c| (s.0 + ms(c.1.0), s.1 + c.1.1));
+        let mut line = format!("[stats] {} frames, longest wait {:.0} ms, drawing {busy:.0} of {:.0} ms in {n} calls:", frames - self.frames, ms(self.longest), ms(now - since));
+        for (op, (t, n)) in all.iter().take(8) {
+            let name = gles_entry(*op).map_or(op.to_string(), |e| e.1.trim_start_matches("gl").to_string());
+            line += &format!(" {name} {:.1}/{n}", ms(*t));
+        }
+        let drawn = frames != self.frames;
+        (self.since, self.frames, self.longest) = (Some(now), frames, Default::default());
+        drawn.then_some(line)
+    }
+}
 
 /// A color buffer: an image the guest renders to, composes and posts.
 pub struct ColorBuffer {
@@ -268,7 +321,13 @@ impl Conn {
                     }
                     let body = self.input[at + 8..at + size].to_vec();
                     at += size;
-                    let reply = call(&mut self.host.borrow_mut(), &mut self.cur, op, &body);
+                    let mut h = self.host.borrow_mut();
+                    let begun = h.meter.on.then(std::time::Instant::now);
+                    let reply = call(&mut h, &mut self.cur, op, &body);
+                    if let Some(t) = begun {
+                        h.meter.add(op, t.elapsed());
+                    }
+                    drop(h);
                     self.output.extend(reply);
                 }
                 self.input.drain(..at);

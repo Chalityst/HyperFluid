@@ -101,10 +101,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match k.as_str() {
             "--initrd" => a.initrd = Some(v()?),
             "--init" => a.init = Some(v()?),
-            // For many phones at once: less memory, two processors and
-            // (unless told otherwise) a smaller screen of the same shape.
+            // For many phones at once: less memory, four processors at most
+            // (they start sooner than with two, and idle ones cost
+            // nothing) and (unless told otherwise) a smaller screen of the same shape.
             "--light" => {
-                (a.cpus, a.mb) = (2, 1536);
+                (a.cpus, a.mb) = (light_processors(), 1536);
                 if std::env::var_os("HF_SCREEN").is_none() && !crate::input::desktop() {
                     // SAFETY: no other thread runs yet.
                     unsafe { std::env::set_var("HF_SCREEN", "720x1560@280") };
@@ -385,6 +386,11 @@ fn decode(b: &[u8]) -> Option<Mov> {
     Some(Mov { reg: Some(if high { r - 4 } else { r }), high, constant: 0, size, into, len: k as u64 })
 }
 
+/// How many processors a light phone gets on this PC.
+fn light_processors() -> u32 {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 4 { 2 } else { 4 }
+}
+
 /// One processor, until the computer is off.
 fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, gold: &goldfish::Devices, off: &AtomicBool) -> Result<(), String> {
     let mut c = Box::new([0u64; 32]);
@@ -632,6 +638,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     devices.extend(hands);
     devices.extend(net::start(memory, vm.interrupter()));
     devices.push(sound::start(memory, vm.interrupter()));
+    // (Compiled shaders are kept beside the phone's own disk.)
+    if let Some(dir) = a.disks.iter().find(|d| d.0 == 5).and_then(|d| std::path::Path::new(&d.1).parent()) {
+        crate::shaders::start(dir);
+    }
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));

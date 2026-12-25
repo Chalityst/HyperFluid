@@ -131,8 +131,8 @@ hf linux --image C:/path/to/x86_64 --phone C:/phones/first --light
 They can grow to 16 GB and take only the room that Android has written to:
 about 1 GB after the first start. Two phones can't use one folder at a time.
 
-`--light` gives the phone 2 processors, 1.5 GB of memory and a 720x1560
-screen. `--cpus` (4 at most so far tried), `--mb` (3000 at most) and `HF_SCREEN`
+`--light` gives the phone 4 processors (2 on a PC with fewer than 4), 1.5 GB of
+memory and a 720x1560 screen. `--cpus` (4 at most so far tried), `--mb` (3000 at most) and `HF_SCREEN`
 choose others.
 
 Measured on an Intel Core i5-8400T (6 cores) with 24 GB:
@@ -140,7 +140,7 @@ Measured on an Intel Core i5-8400T (6 cores) with 24 GB:
 | | Light phone |
 |---|---|
 | First start | 50-60 s |
-| Later starts | 19-24 s; the last of four started together, 45-50 s |
+| Later starts | 17-18 s; two started together, 25 s; the last of four together, 45-50 s (measured with 2 processors each) |
 | Memory taken from the PC | 1.8 GB |
 | Processor, when nothing happens | about 0.1 of a core, once Android has settled (a minute or two after a start, longer on a new phone) |
 
@@ -304,6 +304,7 @@ work for both. A light phone's kernel log is printed with
 | `HF_STALL_DUMP=1` | What every thread waits for, when Android's watchdog kills a process. Ctrl+F12 in the window prints it at any time |
 | `HF_SCHED=check` | Check every thread switch against a full scan, and report a missed wakeup |
 | `HF_SCHED=top` | Every five seconds, which threads used the time, and the longest turns |
+| `HF_STATS=1` | Light phones: each second, frames drawn, the longest wait for one, and which drawing calls took the time |
 | `HF_SOUND=debug`, `HF_SOUND_FILE=<name>.wav` | How often a sound device ran out of frames; save what Android plays |
 | `HF_STRACE=<text>`, `HF_BINDER_DEBUG=1`, `HF_BT=1` | Trace system calls of matching programs, Binder, Bluetooth commands |
 | `HF_PACK=0`, `HF_VDSO=0`, `HF_FXSWAP=0`, `HF_FAULT_AROUND=1`, `HF_JIT=0`, `HF_POPULATE=0`, `HF_SHADER_CACHE=0` | Turn one optimization off |

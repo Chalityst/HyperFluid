@@ -451,6 +451,7 @@ impl Devices {
 /// The renderer's thread.
 fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let host: crate::gpu::HostRef = Default::default();
+    host.borrow_mut().meter.on = std::env::var_os("HF_STATS").is_some();
     host.borrow().shared.borrow_mut().area = Some((area, AREA_SIZE as usize));
     let mut conns: HashMap<u32, crate::gpu::ConnRef> = HashMap::new();
     let mut idle = Instant::now();
@@ -554,6 +555,13 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
         if !started && host.borrow().started {
             started = true;
             println!("[hf] Android has started: {:.1} s, {} frames", begun.elapsed().as_secs_f64(), host.borrow().frames);
+        }
+        {
+            let mut h = host.borrow_mut();
+            let n = h.frames;
+            if let Some(line) = h.meter.tick(n) {
+                println!("{:.1} {line}; stops {:?}", begun.elapsed().as_secs_f64(), super::EXITS.each_ref().map(|e| e.load(SeqCst)));
+            }
         }
         idle = Instant::now();
     }
