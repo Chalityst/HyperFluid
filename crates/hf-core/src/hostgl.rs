@@ -14,7 +14,7 @@
 //! renderer answers without drawing.
 
 #[cfg(windows)]
-pub use win::{call, pump, wait, Gl};
+pub use win::{call, pump, screen_message, wait, Gl};
 
 #[cfg(not(windows))]
 pub struct Gl;
@@ -41,20 +41,6 @@ mod win {
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
-
-    #[repr(C)]
-    struct WndClass {
-        style: u32,
-        proc_: unsafe extern "system" fn(Handle, u32, usize, isize) -> isize,
-        cls_extra: i32,
-        wnd_extra: i32,
-        instance: Handle,
-        icon: Handle,
-        cursor: Handle,
-        background: Handle,
-        menu: *const u16,
-        name: *const u16,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -87,23 +73,17 @@ mod win {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> Handle;
         fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
         fn GetProcAddress(m: Handle, name: *const u8) -> *const c_void;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn RegisterClassW(c: *const WndClass) -> u16;
-        fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, inst: Handle, param: *mut c_void) -> Handle;
         fn DefWindowProcW(h: Handle, m: u32, w: usize, l: isize) -> isize;
-        fn ShowWindow(h: Handle, cmd: i32) -> i32;
         fn PeekMessageW(m: *mut Msg, h: Handle, a: u32, b: u32, remove: u32) -> i32;
         fn TranslateMessage(m: *const Msg) -> i32;
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
-        fn GetWindowRect(h: Handle, r: *mut Rect) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
-        fn LoadCursorW(inst: Handle, name: usize) -> Handle;
         fn SetCapture(h: Handle) -> Handle;
         fn GetKeyState(key: i32) -> i16;
         fn ReleaseCapture() -> i32;
@@ -111,7 +91,11 @@ mod win {
         fn TrackMouseEvent(t: *mut TrackMouse) -> i32;
         fn ScreenToClient(h: Handle, p: *mut [i32; 2]) -> i32;
         fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const Handle, ms: u32, wake: u32, flags: u32) -> u32;
-        fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn PatBlt(dc: Handle, x: i32, y: i32, w: i32, h: i32, op: u32) -> i32;
     }
 
     #[link(name = "winmm")]
@@ -163,30 +147,8 @@ mod win {
         let mut r = Rect::default();
         unsafe { GetClientRect(h, &mut r) };
         let d = crate::device::current();
-        crate::device::fit(d.width, d.height, (r.r - r.l, r.b - r.t))
-    }
-
-    /// WM_SIZING: the window keeps the screen's shape. `edge` is dragged.
-    fn sizing(h: Handle, edge: usize, r: &mut Rect) {
-        let (mut all, mut inner) = (Rect::default(), Rect::default());
-        unsafe {
-            GetWindowRect(h, &mut all);
-            GetClientRect(h, &mut inner);
-        }
-        let frame = (all.r - all.l - inner.r, all.b - all.t - inner.b);
-        let tallest = unsafe { GetSystemMetrics(79) }; // SM_CYVIRTUALSCREEN
-        let (w, hh) = crate::device::shaped(crate::device::current(), r.r - r.l, r.b - r.t, frame, matches!(edge, 3 | 6), tallest);
-        // The opposite edges stay.
-        if matches!(edge, 1 | 4 | 7) {
-            r.l = r.r - w;
-        } else {
-            r.r = r.l + w;
-        }
-        if matches!(edge, 3..=5) {
-            r.t = r.b - hh;
-        } else {
-            r.b = r.t + hh;
-        }
+        let shape = if input::turned() == 0 { (d.width, d.height) } else { (d.height, d.width) };
+        crate::device::fit(shape.0, shape.1, (r.r - r.l, r.b - r.t))
     }
 
     /// The mouse's messages in desktop mode, where Android has a mouse of
@@ -263,7 +225,28 @@ mod win {
         Some((m >= 0x020b) as isize)
     }
 
+    /// What the window around it gets for the screen.
+    ///
+    /// # Safety
+    /// As a window procedure's.
+    pub unsafe fn screen_message(h: Handle, m: u32, w: usize, l: isize) -> isize {
+        unsafe { wndproc(h, m, w, l) }
+    }
+
     unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
+        if matches!(m, 0x20 | 0x200..=0x209) && crate::frame::mouse(m, w, l) {
+            return 1;
+        }
+        if m == 0x20a && crate::frame::wheel(w, l) {
+            return 0;
+        }
+        if matches!(m, 0x100 | 0x101 | 0x104 | 0x105) {
+            if let Some(k) = input::key_code((l >> 16) as u8, l >> 24 & 1 != 0) {
+                if crate::frame::key(k, m & 1 == 0) {
+                    return 0;
+                }
+            }
+        }
         if input::desktop() {
             if let Some(r) = mouse(h, m, w, l) {
                 return r;
@@ -323,11 +306,16 @@ mod win {
                     unsafe { ReleaseCapture() };
                 }
             }
-            0x0214 => {
-                sizing(h, w, unsafe { &mut *(l as *mut Rect) });
+            0x0014 => {
+                // WM_ERASEBKGND: black until the next picture
+                let mut r = Rect::default();
+                unsafe {
+                    GetClientRect(h, &mut r);
+                    PatBlt(w as Handle, 0, 0, r.r, r.b, 0x42);
+                }
                 return 1;
             }
-            0x0010 => input::post(Host::Close),   // WM_CLOSE: the run ends
+            0x0010 => input::post(Host::Close), // WM_CLOSE: the run ends
             _ => return unsafe { DefWindowProcW(h, m, w, l) },
         }
         0
@@ -337,7 +325,6 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const EGL_NONE: i32 = 0x3038;
 
     type GetPlatformDisplay = unsafe extern "system" fn(u32, Handle, *const i32) -> Handle;
@@ -501,16 +488,10 @@ mod win {
                 }
                 // The display window (shown on the first posted frame), in
                 // the display's shape, which it keeps when resized.
-                let inst = GetModuleHandleW(std::ptr::null());
-                let cls = wide("HyperFluidDisplay");
-                let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: LoadCursorW(std::ptr::null_mut(), 32512), // the arrow
-                    background: std::ptr::null_mut(), menu: std::ptr::null(), name: cls.as_ptr() };
-                RegisterClassW(&wc);
-                let (w, h) = crate::device::current().window_size(GetSystemMetrics(0).max(640) as u32, GetSystemMetrics(1).max(640) as u32); // SM_CXSCREEN, SM_CYSCREEN
-                let mut r = Rect { l: 0, t: 0, r: w as i32, b: h as i32 };
-                AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, 0);
-                let title = wide(&std::env::var("HF_TITLE").unwrap_or_else(|_| "HyperFluid".into()));
-                let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
+                let (ew, eh) = crate::frame::EXTRA;
+                let (w, h) = crate::device::current().window_size((GetSystemMetrics(0) - ew).max(640) as u32, (GetSystemMetrics(1) - eh).max(640) as u32); // SM_CXSCREEN, SM_CYSCREEN
+                let title = std::env::var("HF_TITLE").unwrap_or_else(|_| "HyperFluid".into());
+                let (_, hwnd) = crate::frame::create(&title, (w, h), wndproc);
                 let window = if hwnd.is_null() { std::ptr::null_mut() } else { (egl.create_window_surface)(dpy, config, hwnd, [EGL_NONE].as_ptr()) };
                 Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false, drawn: (0, 0) })
             }
@@ -594,7 +575,7 @@ mod win {
         pub fn present(&mut self) {
             unsafe {
                 if !self.shown && std::env::var("HF_DISPLAY").map_or(true, |v| v != "0") {
-                    ShowWindow(self.hwnd, 5);
+                    crate::frame::show();
                     self.shown = true;
                 }
                 input::window(self.shown);

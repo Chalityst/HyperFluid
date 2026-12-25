@@ -1021,6 +1021,8 @@ impl Process {
             p.vfs.logd = None;
             if let Some(r) = p.vfs.own_root() {
                 crate::shaders::start(r);
+                #[cfg(windows)]
+                let _ = crate::frame::MAP_FILE.set(r.join("keymap.txt"));
                 crate::desktop::booting(r, crate::device::current().desktop, crate::desktop::theme());
             }
         }

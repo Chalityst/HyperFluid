@@ -20,7 +20,7 @@ A high-performance Android emulator written from scratch in Rust.
 
 | Works | Not yet |
 |---|---|
-| Android 17 (light and classic) and 14 (classic), x86-64, with mouse and keyboard | Multi-touch gestures, game controllers |
+| Android 17 (light and classic) and 14 (classic), x86-64, with mouse and keyboard, and keys that act as fingers | Game controllers |
 | HyperFluid's own home screen, app drawer and look; a desktop mode with a taskbar and apps in windows | |
 | Google's own apps, from its Google Play image: Clock, Files, Photos, Chrome and Play Store open | Installing from the store is untested |
 | Internet over IPv4, through the PC's connection | IPv6, connections from outside to the phone, per-app network limits |
@@ -28,7 +28,7 @@ A high-performance Android emulator written from scratch in Rust.
 | Shared storage: Files and Gallery | SD cards, USB drives |
 | OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
 | Sound, through the PC's speakers | Microphone (apps record silence) |
-| Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera, sensors |
+| Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera; sensors other than motion (light phones only) |
 | Bluetooth turns on (classic; a virtual controller, no radio) | Real Bluetooth devices |
 | ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
 | Up to 4 processor cores (light) | Several cores on classic phones |
@@ -209,6 +209,27 @@ the image's.
 | Esc | Back | Back |
 | Other keys | Typed, by Android's keyboard layout | The same |
 
+The buttons beside the screen: Back, Home and Recent apps; for light phones
+also Send files, Shake and Rotate; and, in phone mode, Keys as touch. The
+menu (...) has the rest.
+
+- **Files to the phone**: the Send button, or drop them on the window's
+  frame. They go to the phone's Downloads; for an app (`.apk`) Android then
+  asks whether to install it.
+- **Files from the phone**: Share, then "Send to PC". They go to
+  `Downloads\HyperFluid` on the PC, marked as downloads, and are never opened
+  by themselves.
+- **Screenshot**: saved in `Pictures\HyperFluid`.
+- **Rotate** turns the phone on its side; apps that can, follow.
+- **Keys as touch** is for games: *Edit keys as touch* in the menu puts keys on
+  the picture. A *key* holds a finger down where it is, a *stick* is pushed by
+  four keys, and *look* lets the mouse look around until its key is pressed
+  again. They are kept in `keymap.txt` beside the phone's disks; the button
+  switches them on and off. (The left mouse button can be a key too: write
+  `tap 272 <x> <y>` in that file.)
+- **Desktop mode** and **Phone mode** restart a light phone in the other mode,
+  for this run: Manager's own setting stays.
+
 Closing the window ends the run. While the window is open, a classic phone's clock
 keeps time with the PC's.
 
@@ -326,7 +347,9 @@ work for both. A light phone's kernel log is printed with
   page change may then show a black screen for some seconds.
 - There is no modem and no NFC chip, and Android is told so: Google's Phone and
   Messages apps can't call or text.
-- The desktop's "Phone mode" and "Power" don't do anything yet.
+- The desktop's own "Phone mode" and "Power" don't do anything yet; the
+  window's menu does both for light phones.
+- While the window is dragged, its picture stands still.
 - A wallpaper that Android has saved from an earlier run stays.
 - On Android 14 `devicelockcontroller` crashes twice per boot (it expects a
   service this image doesn't start). On both, the fingerprint service crashes

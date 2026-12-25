@@ -44,7 +44,21 @@ public class HomeActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         bluetoothOff();
+        followTurns();
+        Pc.start(this);
         screen = desktop(this) ? new DesktopHome(this) : new PhoneHome(this);
+    }
+
+    /** Once: turn the picture when the phone is turned. (Whoever switches that off later keeps it so.) */
+    private void followTurns() {
+        var kept = getSharedPreferences("once", MODE_PRIVATE);
+        if (!Pc.there() || kept.getBoolean("turns", false)) return;
+        try {
+            Settings.System.putInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 1);
+            kept.edit().putBoolean("turns", true).apply();
+        } catch (SecurityException e) {
+            Log.w("HyperFluid", "can't let the screen turn", e);
+        }
     }
 
     /**

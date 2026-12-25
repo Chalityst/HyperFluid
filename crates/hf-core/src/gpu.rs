@@ -176,8 +176,8 @@ enum Service {
     Silent,
     /// `opengles`: has the client-flags word arrived?
     Gles { flags: bool },
-    /// `qemud:sensors`.
-    Sensors,
+    /// `qemud:sensors`: is the motion sensor on, and what it said last.
+    Sensors { on: bool, last: Option<[f32; 3]> },
     /// `qemud:boot-properties`: settings to add at the start.
     Properties,
     /// `QemuMiscPipe`: the guest tells that it lives, and has started.
@@ -201,7 +201,7 @@ impl Conn {
                 Some("GLProcessPipe") => Service::ProcessPipe,
                 Some("refcount") => Service::Refcount,
                 Some("multidisplay") => Service::Silent,
-                Some("qemud:sensors") => Service::Sensors,
+                Some("qemud:sensors") => Service::Sensors { on: false, last: None },
                 // (Without a real Linux kernel, programs do without these.)
                 Some("qemud:boot-properties") if self.vm() => Service::Properties,
                 Some("QemuMiscPipe") if self.vm() => Service::Misc,
@@ -235,6 +235,23 @@ impl Conn {
         Ok(n)
     }
 
+    pub fn senses(&self) -> bool {
+        matches!(self.service, Service::Sensors { .. })
+    }
+
+    /// Tell what the motion sensor feels, if that is news. (Android takes
+    /// it as the same until then.)
+    pub fn feel(&mut self) {
+        if let Service::Sensors { on: true, last } = &mut self.service {
+            let now = crate::input::acceleration();
+            if *last != Some(now) {
+                *last = Some(now);
+                let s = format!("acceleration:{:.3}:{:.3}:{:.3}", now[0], now[1], now[2]);
+                self.output.extend(format!("{:04x}{s}", s.len()).bytes());
+            }
+        }
+    }
+
     /// Is this for [`crate::linuxvm`]?
     fn vm(&self) -> bool {
         self.host.borrow().shared.borrow().area.is_some()
@@ -253,14 +270,17 @@ impl Conn {
         match self.service {
             Service::Unconnected => {}
             Service::Refcount | Service::Silent => self.input.clear(),
-            Service::Sensors => {
+            Service::Sensors { ref mut on, ref mut last } => {
+                let vm = self.host.borrow().shared.borrow().area.is_some();
                 while let Some(msg) = qemud_message(&mut self.input) {
                     // list-sensors: the mask of sensors present. Commands
                     // (set-delay, set:<sensor>:<on>, time:<ns>) need no answer.
                     if msg == b"list-sensors" {
-                        let reply = b"0";
+                        let reply = if vm { b"1" } else { b"0" }; // (1: acceleration)
                         self.output.extend(format!("{:04x}", reply.len()).bytes());
                         self.output.extend(reply);
+                    } else if let Some(to) = msg.strip_prefix(b"set:acceleration:") {
+                        (*on, *last) = (to == b"1", None);
                     }
                 }
             }

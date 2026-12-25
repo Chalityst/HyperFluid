@@ -77,6 +77,10 @@ pub fn disk(system: &Path) -> std::io::Result<(Store, u64)> {
         put(&mut nodes, path, text.as_bytes());
     }
     properties(&mut nodes, device, ours, system)?;
+    if let Some(secret) = super::share::start() {
+        put(&mut nodes, super::share::SECRET.0, secret.as_bytes());
+        nodes.last_mut().unwrap().label = super::share::SECRET.1.to_vec();
+    }
     let (pieces, size) = image(nodes);
     Ok((Store::Pieces(std::fs::File::open(system)?, pieces), size))
 }

@@ -23,6 +23,7 @@ mod net;
 mod pci;
 mod phone;
 mod product;
+pub mod share;
 mod sound;
 mod vsock;
 
@@ -504,6 +505,7 @@ fn find(mem: &[u8], what: &str) {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
+    after();
     let a = parse(args)?;
     let file = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
     let kernel = file(&a.kernel)?;
@@ -641,6 +643,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     // (Compiled shaders are kept beside the phone's own disk.)
     if let Some(dir) = a.disks.iter().find(|d| d.0 == 5).and_then(|d| std::path::Path::new(&d.1).parent()) {
         crate::shaders::start(dir);
+        crate::frame::LIGHT.store(true, Relaxed);
+        let _ = crate::frame::MAP_FILE.set(dir.join("keymap.txt"));
     }
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
     std::mem::forget(area);
@@ -694,5 +698,79 @@ pub fn main(args: &[String]) -> Result<(), String> {
     if end? {
         println!("[hf] stopped after {} s", a.seconds);
     }
+    if a.phone && crate::frame::AGAIN.load(Relaxed) {
+        let dir = a.disks.iter().find(|d| d.0 == 5).and_then(|d| std::path::Path::new(&d.1).parent());
+        other_mode(dir).map_err(|e| format!("it could not start again: {e}"))?;
+    }
     Ok(())
+}
+
+/// Start this phone again as a desktop, or a desktop as a phone.
+fn other_mode(dir: Option<&std::path::Path>) -> std::io::Result<()> {
+    let desktop = !crate::input::desktop();
+    // The screen it had in the other mode, else one like it.
+    let (own, other) = if desktop { ("HF_SCREEN_PHONE", "HF_SCREEN_DESKTOP") } else { ("HF_SCREEN_DESKTOP", "HF_SCREEN_PHONE") };
+    let now = std::env::var("HF_SCREEN").ok();
+    let small = now.as_deref().is_some_and(|s| s.starts_with("720x") || s.starts_with("1440x810"));
+    let screen = std::env::var(other).unwrap_or_else(|_| match (desktop, small) {
+        (true, true) => "1440x810@120",
+        (true, false) => "1920x1080@160",
+        (false, true) => "720x1560@280",
+        (false, false) => "1080x2340@420",
+    }.into());
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.args(std::env::args_os().skip(1)).env("HF_MODE", if desktop { "desktop" } else { "phone" }).env("HF_SCREEN", screen).env("HF_AFTER", std::process::id().to_string());
+    if let Some(s) = now {
+        c.env(own, s);
+    }
+    #[cfg(windows)]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        // (Without a console of its own, if this has none.)
+        if unsafe { GetConsoleWindow() }.is_null() {
+            c.creation_flags(0x0800_0000);
+        }
+        c.spawn()?
+    };
+    // The manager knows its phones by this file.
+    if let Some(f) = dir.and_then(|d| d.parent()).map(|d| d.join("running")) {
+        let ours = format!("{} ", std::process::id());
+        let known = std::fs::read_to_string(&f).is_ok_and(|t| t.starts_with(&ours));
+        if let Some(made) = made(&child).filter(|_| known) {
+            std::fs::write(f, format!("{} {made}", child.id()))?;
+        }
+    }
+    Ok(())
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+    fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+    fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    fn GetProcessTimes(p: *mut std::ffi::c_void, made: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+
+/// Started by one that ends now ([`other_mode`]): its disks are free then.
+fn after() {
+    let Some(pid) = std::env::var("HF_AFTER").ok().and_then(|p| p.parse().ok()) else { return };
+    // SAFETY: no other thread runs yet; the handle is ours to close.
+    unsafe {
+        std::env::remove_var("HF_AFTER");
+        let h = OpenProcess(0x10_0000, 0, pid); // SYNCHRONIZE
+        if !h.is_null() {
+            WaitForSingleObject(h, 20_000);
+            CloseHandle(h);
+        }
+    }
+}
+
+/// When a process was made.
+fn made(p: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    let mut t = [0u64; 4];
+    let [a, b, c, d] = &mut t;
+    // SAFETY: the handle is the child's, and open.
+    (unsafe { GetProcessTimes(p.as_raw_handle().cast(), a, b, c, d) } != 0).then_some(t[0])
 }

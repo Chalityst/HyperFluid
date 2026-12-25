@@ -52,12 +52,14 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_PRESSURE: u16 = 0x3a;
-const KEY_BACK: u16 = 158;
-const KEY_HOMEPAGE: u16 = 172;
+pub const KEY_BACK: u16 = 158;
+pub const KEY_HOMEPAGE: u16 = 172;
+/// The apps used last (Android's APP_SWITCH).
+pub const KEY_APPSELECT: u16 = 580;
 const INPUT_PROP_POINTER: u16 = 0;
 const INPUT_PROP_DIRECT: u16 = 1;
 /// Keys the keyboard has besides 1..=88 (the main block).
-const MORE_KEYS: &[u16] = &[96, 97, 98, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 117, 119, 125, 126, 127, KEY_BACK, KEY_HOMEPAGE];
+const MORE_KEYS: &[u16] = &[96, 97, 98, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 117, 119, 125, 126, 127, KEY_BACK, KEY_HOMEPAGE, KEY_APPSELECT];
 
 /// A descriptor's queue holds this many events; then the reader has fallen
 /// behind and gets SYN_DROPPED.
@@ -76,6 +78,8 @@ pub enum Host {
     Down(f32, f32),
     Move(f32, f32),
     Up,
+    /// Finger 1 to 9 (a key's: see [`crate::keymap`]) is here, or lifts.
+    Touch(u8, Option<(f32, f32)>),
     /// Wheel notches (up is positive), at a position.
     Wheel(f32, f32, f32),
     /// Desktop mode: the mouse is here,
@@ -117,9 +121,13 @@ pub struct Client {
 #[derive(Default)]
 struct State {
     keys: BTreeSet<u16>,
-    /// The finger, while it touches: its position.
-    finger: Option<(i32, i32)>,
+    /// The fingers that touch: position and number. The first is the mouse's.
+    fingers: [Option<((i32, i32), i32)>; 10],
     tracking: i32,
+    /// Whose events come now.
+    slot: usize,
+    /// What the keys' fingers have yet to do, and from when on they may.
+    todo: [(VecDeque<Option<(f32, f32)>>, u64); 10],
     /// A wheel's drag: how far it has yet to go (pixels), and when it last
     /// moved (host ns).
     wheel: Option<(f32, u64)>,
@@ -165,6 +173,8 @@ struct Mouse {
     wheel: [i32; 2],
 }
 
+/// How long a key's finger rests where it came down: two frames.
+const REST: u64 = 33_000_000;
 /// Longer than the 40 ms after which Android takes a pointer as stopped.
 const HOLD: u64 = 41_000_000;
 /// The same with room for some delay on the way.
@@ -237,6 +247,45 @@ pub fn active() -> bool {
     ACTIVE.with(Cell::get)
 }
 
+/// How the phone is held: upright, or on its left side (1).
+static TURNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SHAKEN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub fn turned() -> u8 {
+    TURNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn turn() {
+    TURNED.fetch_xor(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Shake the phone for a moment.
+pub fn shake() {
+    *SHAKEN.lock().unwrap() = Some(std::time::Instant::now());
+}
+
+pub fn shaking() -> bool {
+    SHAKEN.lock().unwrap().is_some()
+}
+
+/// What the phone's motion sensor feels, in m/s2 (to the right, up along
+/// the screen, and out of it): the ground's push, and shaking.
+pub fn acceleration() -> [f32; 3] {
+    let mut a = if turned() == 0 { [0.0, 9.77, 0.81] } else { [9.77, 0.0, 0.81] };
+    let mut s = SHAKEN.lock().unwrap();
+    match s.map(|t| t.elapsed().as_secs_f32()) {
+        Some(t) if t < 1.0 => {
+            // Four times a second there and back.
+            let k = (t * 4.0 * std::f32::consts::TAU).sin();
+            a[0] += 28.0 * k;
+            a[1] += 12.0 * k;
+        }
+        Some(_) => *s = None,
+        None => {}
+    }
+    a
+}
+
 /// Ask for a list of what every thread waits for (Ctrl+F12 in the window).
 pub fn ask_dump() {
     let _ = DUMP.try_with(|d| d.set(true));
@@ -252,7 +301,7 @@ pub fn post(e: Host) {
 
 /// Anything to deliver, or something that waited to go on with?
 pub fn pending() -> bool {
-    POSTED.with(|p| !p.borrow().is_empty()) || STATE.with(|s| s.borrow().wheel.is_some() || !s.borrow().mouse.later.is_empty())
+    POSTED.with(|p| !p.borrow().is_empty()) || STATE.with(|s| s.borrow().wheel.is_some() || !s.borrow().mouse.later.is_empty() || s.borrow().todo.iter().any(|t| !t.0.is_empty()))
 }
 
 pub fn open(kind: Kind) -> Ref {
@@ -466,37 +515,81 @@ impl Mouse {
 impl State {
     fn at(x: f32, y: f32) -> (i32, i32) {
         let d = crate::device::current();
+        // (Android wants places on the upright display.)
+        let (x, y) = if turned() == 0 { (x, y) } else { (1.0 - y, x) };
         let f = |v: f32, n: u32| ((v * n as f32) as i32).clamp(0, n as i32 - 1);
         (f(x, d.width), f(y, d.height))
     }
 
-    fn press(&mut self, at: (i32, i32), now: Now) {
-        if self.finger.is_some() {
-            self.lift(now);
+    /// Events of finger `i`, after a word that they are its.
+    fn finger(&mut self, i: usize, now: Now, events: &[(u16, u16, i32)]) {
+        let mut all = Vec::with_capacity(8);
+        if self.slot != i {
+            self.slot = i;
+            all.push((EV_ABS, ABS_MT_SLOT, i as i32));
         }
-        self.finger = Some(at);
+        all.extend_from_slice(events);
+        emit(Kind::Touch, now, &all);
+    }
+
+    fn press(&mut self, i: usize, at: (i32, i32), now: Now) {
+        if self.fingers[i].is_some() {
+            self.lift(i, now);
+        }
+        let first = self.fingers.iter().all(Option::is_none);
         self.tracking = (self.tracking + 1) & 0xffff;
-        emit(Kind::Touch, now, &[
-            (EV_ABS, ABS_MT_SLOT, 0),
+        self.fingers[i] = Some((at, self.tracking));
+        self.slot = i;
+        let mut events = vec![
+            (EV_ABS, ABS_MT_SLOT, i as i32),
             (EV_ABS, ABS_MT_TRACKING_ID, self.tracking),
             (EV_ABS, ABS_MT_POSITION_X, at.0),
             (EV_ABS, ABS_MT_POSITION_Y, at.1),
             (EV_ABS, ABS_MT_PRESSURE, 128),
-            (EV_KEY, BTN_TOUCH, 1),
-        ]);
+        ];
+        if first {
+            events.push((EV_KEY, BTN_TOUCH, 1));
+        }
+        emit(Kind::Touch, now, &events);
     }
 
-    fn drag(&mut self, at: (i32, i32), now: Now) {
-        if self.finger.is_some_and(|f| f != at) {
-            self.finger = Some(at);
-            emit(Kind::Touch, now, &[(EV_ABS, ABS_MT_POSITION_X, at.0), (EV_ABS, ABS_MT_POSITION_Y, at.1)]);
+    /// Let a key's finger do what it can now. It rests for a moment where it
+    /// came down, as one of flesh does: apps take what happens at once for
+    /// one thing.
+    fn go_on(&mut self, i: usize, now: Now) {
+        while now.host >= self.todo[i].1 {
+            let Some(next) = self.todo[i].0.pop_front() else { return };
+            match next {
+                None => {
+                    self.lift(i, now);
+                    self.todo[i].1 = now.host + REST / 2;
+                }
+                Some((x, y)) if self.fingers[i].is_some() => self.drag(i, State::at(x, y), now),
+                Some((x, y)) => {
+                    self.press(i, State::at(x, y), now);
+                    self.todo[i].1 = now.host + REST;
+                }
+            }
         }
     }
 
-    fn lift(&mut self, now: Now) {
-        self.wheel = None;
-        if self.finger.take().is_some() {
-            emit(Kind::Touch, now, &[(EV_ABS, ABS_MT_PRESSURE, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_KEY, BTN_TOUCH, 0)]);
+    fn drag(&mut self, i: usize, at: (i32, i32), now: Now) {
+        if let Some(f) = self.fingers[i].as_mut().filter(|f| f.0 != at) {
+            f.0 = at;
+            self.finger(i, now, &[(EV_ABS, ABS_MT_POSITION_X, at.0), (EV_ABS, ABS_MT_POSITION_Y, at.1)]);
+        }
+    }
+
+    fn lift(&mut self, i: usize, now: Now) {
+        if i == 0 {
+            self.wheel = None;
+        }
+        if self.fingers[i].take().is_some() {
+            let mut events = vec![(EV_ABS, ABS_MT_PRESSURE, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1)];
+            if self.fingers.iter().all(Option::is_none) {
+                events.push((EV_KEY, BTN_TOUCH, 0));
+            }
+            self.finger(i, now, &events);
         }
     }
 
@@ -510,19 +603,26 @@ impl State {
     /// Go on with a wheel's drag: a part of the way every few ms, and the
     /// finger lifts a moment after it arrived (at rest, so nothing flings).
     fn roll(&mut self, now: Now) {
-        let (Some((left, last)), Some((x, y))) = (self.wheel, self.finger) else { return };
+        let (Some((left, last)), Some(((x, y), _))) = (self.wheel, self.fingers[0]) else { return };
         let since = now.host.saturating_sub(last);
         if left.abs() < 1.0 {
             if since > 60_000_000 {
-                self.lift(now);
+                self.lift(0, now);
             }
         } else if since > 8_000_000 {
-            let h = crate::device::current().height as i32;
+            let d = crate::device::current();
             let step = if left.abs() < 12.0 { left } else { left / 3.0 };
-            let to = (y + step as i32).clamp(0, h - 1);
-            self.drag((x, to), now);
+            // (On its side, down in the window is to the display's left.)
+            let (to, edge) = if turned() == 0 {
+                let to = (y + step as i32).clamp(0, d.height as i32 - 1);
+                ((x, to), to == 0 || to == d.height as i32 - 1)
+            } else {
+                let to = (x - step as i32).clamp(0, d.width as i32 - 1);
+                ((to, y), to == 0 || to == d.width as i32 - 1)
+            };
+            self.drag(0, to, now);
             // (At the edge the rest is dropped.)
-            self.wheel = Some((if to == 0 || to == h - 1 { 0.0 } else { left - step }, now.host));
+            self.wheel = Some((if edge { 0.0 } else { left - step }, now.host));
         }
     }
 }
@@ -537,20 +637,33 @@ pub fn deliver(now: Now) -> bool {
         for e in events {
             match e {
                 Host::Down(x, y) => {
-                    s.lift(now);
-                    s.press(State::at(x, y), now);
+                    s.lift(0, now);
+                    s.press(0, State::at(x, y), now);
                 }
-                Host::Move(x, y) if s.wheel.is_none() => s.drag(State::at(x, y), now),
+                Host::Move(x, y) if s.wheel.is_none() => s.drag(0, State::at(x, y), now),
                 Host::Move(..) => {}
-                Host::Up if s.wheel.is_none() => s.lift(now),
+                Host::Up if s.wheel.is_none() => s.lift(0, now),
                 Host::Up => {}
+                Host::Touch(i, at) => {
+                    let i = (i as usize).clamp(1, 9);
+                    let down = s.fingers[i].is_some();
+                    let q = &mut s.todo[i].0;
+                    // (Of several moves in a row the last counts.)
+                    let moves = q.back().is_some_and(Option::is_some) && if q.len() > 1 { q[q.len() - 2].is_some() } else { down };
+                    if moves && at.is_some() {
+                        q.pop_back();
+                    }
+                    q.push_back(at);
+                    s.go_on(i, now);
+                }
                 Host::Wheel(n, x, y) => {
                     // (Not while the button holds the finger down.)
-                    let step = n * crate::device::current().height as f32 / 9.0;
+                    let d = crate::device::current();
+                    let step = n * if turned() == 0 { d.height as f32 / 9.0 } else { d.width as f32 / 5.0 };
                     match s.wheel {
                         Some((left, last)) => s.wheel = Some((left + step, last)),
-                        None if s.finger.is_none() => {
-                            s.press(State::at(x, y), now);
+                        None if s.fingers[0].is_none() => {
+                            s.press(0, State::at(x, y), now);
                             s.wheel = Some((step, now.host));
                         }
                         None => {}
@@ -567,7 +680,10 @@ pub fn deliver(now: Now) -> bool {
                 }
                 Host::Key(code, down) => s.key(code, down, now),
                 Host::Release => {
-                    s.lift(now);
+                    for i in 0..10 {
+                        s.todo[i].0.clear();
+                        s.lift(i, now);
+                    }
                     s.mouse.later.push_back(Host::MouseLost);
                     s.mouse.catch_up(now);
                     for k in std::mem::take(&mut s.keys) {
@@ -578,6 +694,7 @@ pub fn deliver(now: Now) -> bool {
             }
         }
         s.mouse.catch_up(now);
+        (1..10).for_each(|i| s.go_on(i, now));
         s.roll(now);
     });
     close
@@ -706,25 +823,21 @@ impl Client {
                 // EVIOCGMTSLOTS: a code, and gets its value in each slot
                 let code = u32::from_le_bytes(arg(4)?.try_into().unwrap()) as u16;
                 let v = state(&|s| {
-                    let v = match (code, s.finger) {
+                    s.fingers.iter().flat_map(|f| match (code, f) {
                         (ABS_MT_TRACKING_ID, None) => -1,
-                        (ABS_MT_TRACKING_ID, Some(_)) => s.tracking,
-                        (ABS_MT_POSITION_X, Some(f)) => f.0,
-                        (ABS_MT_POSITION_Y, Some(f)) => f.1,
+                        (ABS_MT_TRACKING_ID, Some(f)) => f.1,
+                        (ABS_MT_POSITION_X, Some(f)) => f.0.0,
+                        (ABS_MT_POSITION_Y, Some(f)) => f.0.1,
                         (ABS_MT_PRESSURE, Some(_)) => 128,
-                        _ => 0,
-                    };
-                    v.to_le_bytes().to_vec()
+                        _ => 0i32,
+                    }.to_le_bytes()).collect()
                 });
                 let mut b = (code as u32).to_le_bytes().to_vec();
                 b.extend(v);
-                for _ in 1..10 {
-                    b.extend(if code == ABS_MT_TRACKING_ID { -1i32 } else { 0 }.to_le_bytes());
-                }
                 b
             }
             0x18 => state(&|s| match self.kind {
-                Kind::Touch => bits(s.finger.map(|_| BTN_TOUCH), 0x2ff),
+                Kind::Touch => bits(s.fingers.iter().any(Option::is_some).then_some(BTN_TOUCH), 0x2ff),
                 Kind::Keyboard => bits(s.keys.iter().copied(), 0x2ff),
                 Kind::Mouse => bits(s.mouse.buttons.iter().copied(), 0x2ff),
             }),
@@ -779,6 +892,35 @@ mod tests {
     }
 
     const NOW: Now = Now { mono: 5_000_001_000, real: 9_000_002_000, host: 0 };
+
+    #[test]
+    fn keys_have_fingers_of_their_own() {
+        let t = open(Kind::Touch);
+        let d = crate::device::current();
+        let at = |x: f32, y: f32| ((x * d.width as f32) as i32, (y * d.height as f32) as i32);
+        let ms = |n: u64| Now { host: 1_000_000_000 + n * 1_000_000, ..NOW };
+        // The mouse's finger and a key's, together.
+        post(Host::Down(0.5, 0.5));
+        [Some((0.25, 0.5)), Some((0.25, 0.25)), Some((0.25, 0.125)), None].into_iter().for_each(|p| post(Host::Touch(2, p)));
+        deliver(ms(0));
+        let e = events(&t);
+        assert_eq!(e.iter().filter(|e| e.1 == ABS_MT_TRACKING_ID).count(), 2);
+        assert_eq!(e.iter().filter(|e| (e.0, e.1) == (EV_KEY, BTN_TOUCH)).count(), 1);
+        assert!(e.contains(&(EV_ABS, ABS_MT_SLOT, 2)) && pending());
+        // It rests, moves to the last place, and lifts.
+        deliver(ms(10));
+        assert_eq!(events(&t), []);
+        deliver(ms(40));
+        let e = events(&t);
+        assert_eq!(e[0], (EV_ABS, ABS_MT_POSITION_X, at(0.25, 0.0).0));
+        assert_eq!(e[1], (EV_ABS, ABS_MT_POSITION_Y, at(0.0, 0.125).1));
+        assert_eq!(e[4], (EV_ABS, ABS_MT_TRACKING_ID, -1));
+        assert!(!e.contains(&(EV_KEY, BTN_TOUCH, 0)), "the mouse's still touches");
+        post(Host::Up);
+        deliver(ms(50));
+        let e = events(&t);
+        assert_eq!((e[0], e[3]), ((EV_ABS, ABS_MT_SLOT, 0), (EV_KEY, BTN_TOUCH, 0)));
+    }
 
     #[test]
     fn a_click_is_a_finger() {

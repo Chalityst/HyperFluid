@@ -73,6 +73,8 @@ pub struct State {
     kept: Vec<u32>,
     post_fbo: u32,
     compose_prog: u32,
+    #[cfg(windows)]
+    show_prog: (u32, u32),
     compose_fbo: u32,
     /// Window surface -> the texture it is drawn in (texture, width, height).
     /// GL draws bottom row first, and color buffers hold the top row
@@ -296,6 +298,26 @@ pub fn save(h: &mut Host, path: &str) -> bool {
     px.map(|px| save_bmp(path, w, hh, &px)).is_some()
 }
 
+/// Save the frame that is on show as a PNG image, as one sees it.
+pub fn picture(h: &mut Host, path: &std::path::Path) -> bool {
+    let Some((tex, w, hh)) = h.posted.and_then(|id| h.buffers.get(&id)).map(|b| (b.tex, b.width, b.height)) else { return false };
+    let Some(px) = read(h, tex, 0, 0, w, hh, RGBA as u32, UNSIGNED_BYTE as u32, (w * hh * 4) as usize) else { return false };
+    let (w, hh) = (w as usize, hh as usize);
+    let (size, at): (_, Box<dyn Fn(usize, usize) -> usize>) = if crate::input::turned() == 0 {
+        ((w, hh), Box::new(|x, y| y * w + x))
+    } else {
+        ((hh, w), Box::new(|x, y| x * w + w - 1 - y))
+    };
+    let mut rgb = Vec::with_capacity(w * hh * 3);
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let i = at(x, y) * 4;
+            rgb.extend_from_slice(&px[i..i + 3]);
+        }
+    }
+    std::fs::write(path, crate::png::write(size.0, size.1, &rgb)).is_ok()
+}
+
 /// Show the frame that is on show once more.
 pub fn post_again(h: &mut Host) {
     if let Some((tex, w, hh)) = h.posted.and_then(|id| h.buffers.get(&id)).map(|b| (b.tex, b.width, b.height)) {
@@ -325,34 +347,63 @@ pub fn post(h: &mut Host, tex: u32, width: u32, height: u32) {
             save_bmp(&path.to_string_lossy(), width, height, &px);
         }
     }
-    let Some(g) = read_fbo(&mut h.gles, tex) else { return };
     #[cfg(windows)]
     {
+        let Some(prog) = show_program(&mut h.gles) else { return };
+        let Some(g) = h.gles.root() else { return };
         let size = g.window_size();
         // (After a resize ANGLE's surface has the new size only from the
         // next swap on: draw once more.)
         let times = if g.drawn == size { 1 } else { 2 };
         for _ in 0..times {
-            let Some(g) = read_fbo(&mut h.gles, tex) else { return };
+            let Some(g) = h.gles.root() else { return };
             if !g.begin_present() {
                 return;
             }
-            let [x, y, w, hh] = crate::device::fit(width, height, size);
-            gl(g, "glBindFramebuffer", &[DRAW_FRAMEBUFFER, 0]);
-            gl(g, "glViewport", &[0, 0, size.0 as u64, size.1 as u64]);
-            if (w, hh) != size {
-                gl(g, "glClear", &[0x4000]);
-            }
-            // (GL's rows go up: the texture's first one is the picture's top.)
-            let top = size.1 - y;
-            gl(g, "glBlitFramebuffer", &[0, 0, width as u64, height as u64, x as u64, top as u64, (x + w) as u64, (top - hh) as u64, 0x4000, 0x2601]);
-            gl(g, "glBindFramebuffer", &[READ_FRAMEBUFFER, 0]);
+            draw_shown(g, prog, 0, tex, (width, height), size);
             g.drawn = size;
             g.present();
         }
     }
     #[cfg(not(windows))]
-    let _ = (g, width, height);
+    let _ = (width, height);
+}
+
+/// Draw a picture as the window has it, on framebuffer `to` of this size.
+#[cfg(windows)]
+fn draw_shown(g: &mut Gl, prog: (u32, u32), to: u32, tex: u32, (width, height): (u32, u32), size: (i32, i32)) {
+    let on_side = crate::input::turned() != 0;
+    let shape = if on_side { (height, width) } else { (width, height) };
+    let [x, y, w, hh] = crate::device::fit(shape.0, shape.1, size);
+    let rim = [16, 8, 0].map(|k| (crate::frame::RIM_COLOR >> k & 255) as f32 / 255.0);
+    gl(g, "glBindFramebuffer", &[FRAMEBUFFER, to as u64]);
+    gl(g, "glViewport", &[0, 0, size.0 as u64, size.1 as u64]);
+    for what in [0x0C11, 0x0BE2, 0x0B71, 0x0B44, 0x0B90] {
+        gl(g, "glDisable", &[what]); // scissor, blending, depth, culling, stencil
+    }
+    if (w, hh) != size {
+        call_f(g, "glClearColor", &[rim[0].to_bits() as u64, rim[1].to_bits() as u64, rim[2].to_bits() as u64, 1f32.to_bits() as u64], 0b1111);
+        gl(g, "glClear", &[0x4000]);
+    }
+    gl(g, "glViewport", &[x as u64, (size.1 - y - hh) as u64, w as u64, hh as u64]);
+    gl(g, "glUseProgram", &[prog.0 as u64]);
+    let f = |g: &mut Gl, name: &std::ffi::CStr, v: &[f32]| {
+        let at = gl(g, "glGetUniformLocation", &[prog.0 as u64, name.as_ptr() as u64]);
+        let call = ["glUniform1fv", "glUniform2fv", "", "glUniform4fv"][v.len() - 1];
+        gl(g, call, &[at, 1, v.as_ptr() as u64]);
+    };
+    f(g, c"turned", &[on_side as u8 as f32]);
+    f(g, c"rim", &[rim[0], rim[1], rim[2], 1.0]);
+    f(g, c"size", &[w as f32, hh as f32]);
+    f(g, c"radius", &[14.0]);
+    gl(g, "glActiveTexture", &[0x84C0]);
+    gl(g, "glBindTexture", &[TEXTURE_2D, tex as u64]);
+    gl(g, "glBindSampler", &[0, prog.1 as u64]);
+    gl(g, "glDisableVertexAttribArray", &[0]);
+    gl(g, "glDisableVertexAttribArray", &[1]);
+    gl(g, "glDrawArrays", &[5, 0, 4]);
+    gl(g, "glBindSampler", &[0, 0]);
+    gl(g, "glBindTexture", &[TEXTURE_2D, 0]);
 }
 
 pub fn create_context(h: &mut Host, id: u32) {
@@ -803,11 +854,52 @@ void main() { color = mix(texture(tex, v_uv) * tint.a, tint, solid); }
 ";
 
 /// The root context's composition program (made on first use).
-fn compose_program(s: &mut State) -> Option<u32> {
-    if s.compose_prog != 0 {
-        return Some(s.compose_prog);
+/// The window's picture: a texture (its first row at the top), perhaps
+/// turned on its side, with round corners in the color of the rim.
+#[cfg(windows)]
+const SHOW_VS: &str = "#version 300 es
+uniform float turned;
+out highp vec2 at;
+out highp vec2 uv;
+void main() {
+    at = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    uv = turned > 0.5 ? vec2(1.0 - at.y, at.x) : at;
+    gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
+}
+";
+#[cfg(windows)]
+const SHOW_FS: &str = "#version 300 es
+precision highp float;
+uniform sampler2D tex;
+uniform vec4 rim;
+uniform vec2 size;
+uniform float radius;
+in highp vec2 at;
+in highp vec2 uv;
+out vec4 color;
+void main() {
+    vec2 d = abs(at - 0.5) * size - size * 0.5 + radius;
+    float far = length(max(d, 0.0)) - radius;
+    color = mix(vec4(texture(tex, uv).rgb, 1.0), rim, clamp(far + 0.5, 0.0, 1.0));
+}
+";
+
+/// The program, and the sampler, that show the picture.
+#[cfg(windows)]
+fn show_program(s: &mut State) -> Option<(u32, u32)> {
+    if s.show_prog.0 == 0 {
+        let g = s.root()?;
+        let prog = program(g, SHOW_VS, SHOW_FS);
+        let sampler = gen1(g, "glGenSamplers");
+        for (what, v) in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812f), (0x2803, 0x812f)] {
+            gl(g, "glSamplerParameteri", &[sampler as u64, what, v]); // linear, to the edge
+        }
+        s.show_prog = (prog, sampler);
     }
-    let g = s.root()?;
+    Some(s.show_prog)
+}
+
+fn program(g: &mut Gl, vs: &str, fs: &str) -> u32 {
     let shader = |g: &mut Gl, kind: u64, src: &str| {
         let sh = gl(g, "glCreateShader", &[kind]) as u32;
         let p = src.as_ptr();
@@ -816,13 +908,34 @@ fn compose_program(s: &mut State) -> Option<u32> {
         gl(g, "glCompileShader", &[sh as u64]);
         sh
     };
-    let (vs, fs) = (shader(g, 0x8B31, COMPOSE_VS), shader(g, 0x8B30, COMPOSE_FS));
+    let (vs, fs) = (shader(g, 0x8B31, vs), shader(g, 0x8B30, fs));
     let prog = gl(g, "glCreateProgram", &[]) as u32;
     gl(g, "glAttachShader", &[prog as u64, vs as u64]);
     gl(g, "glAttachShader", &[prog as u64, fs as u64]);
     gl(g, "glBindAttribLocation", &[prog as u64, 0, c"pos".as_ptr() as u64]);
     gl(g, "glBindAttribLocation", &[prog as u64, 1, c"uv".as_ptr() as u64]);
     gl(g, "glLinkProgram", &[prog as u64]);
+    let mut ok = 0i32;
+    gl(g, "glGetProgramiv", &[prog as u64, 0x8B82, &mut ok as *mut i32 as u64]);
+    if ok == 0 {
+        let mut text = [0u8; 1024];
+        gl(g, "glGetProgramInfoLog", &[prog as u64, 1024, 0, text.as_mut_ptr() as u64]);
+        eprintln!("[gpu] a program of ours: {}", String::from_utf8_lossy(&text).trim_end_matches('\0'));
+        for sh in [vs, fs] {
+            text = [0; 1024];
+            gl(g, "glGetShaderInfoLog", &[sh as u64, 1024, 0, text.as_mut_ptr() as u64]);
+            eprintln!("[gpu] {}", String::from_utf8_lossy(&text).trim_end_matches('\0'));
+        }
+    }
+    prog
+}
+
+fn compose_program(s: &mut State) -> Option<u32> {
+    if s.compose_prog != 0 {
+        return Some(s.compose_prog);
+    }
+    let g = s.root()?;
+    let prog = program(g, COMPOSE_VS, COMPOSE_FS);
     let fbo = gen1(g, "glGenFramebuffers");
     s.compose_prog = prog;
     s.compose_fbo = fbo;
@@ -999,5 +1112,34 @@ mod tests {
         crate::shaders::with(|c| *c = Default::default());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(size > 0, "nothing was kept");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_window_shows_the_picture() {
+        let _one = crate::gles::TEST_GL.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("HF_ANGLE_DIR").is_none() {
+            return;
+        }
+        let mut h = Host::default();
+        let (from, to) = (create_texture(&mut h, 80, 160), create_texture(&mut h, 80, 160));
+        // The upper half red, the lower one blue.
+        let px: Vec<u8> = (0..160).flat_map(|y| [if y < 80 { [255u8, 0, 0, 0] } else { [0, 0, 255, 0] }; 80]).flatten().collect();
+        let prog = show_program(&mut h.gles).unwrap();
+        let g = h.gles.root().unwrap();
+        gl(g, "glBindTexture", &[TEXTURE_2D, from as u64]);
+        gl(g, "glTexSubImage2D", &[TEXTURE_2D, 0, 0, 0, 80, 160, RGBA, UNSIGNED_BYTE, px.as_ptr() as u64]);
+        let fbo = gen1(g, "glGenFramebuffers");
+        gl(g, "glBindFramebuffer", &[FRAMEBUFFER, fbo as u64]);
+        gl(g, "glFramebufferTexture2D", &[FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, to as u64, 0]);
+        draw_shown(g, prog, fbo, from, (80, 160), (80, 160));
+        let e = gl(g, "glGetError", &[]);
+        let mut out = vec![0u8; 80 * 160 * 4];
+        gl(g, "glReadPixels", &[0, 0, 80, 160, RGBA, UNSIGNED_BYTE, out.as_mut_ptr() as u64]);
+        // (GL's rows go up.)
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&out[((159 - y) * 80 + x) * 4..][..4]).unwrap();
+        assert_eq!((at(40, 20), at(40, 140), e), ([255, 0, 0, 255], [0, 0, 255, 255], 0));
+        let rim = crate::frame::RIM_COLOR.to_be_bytes();
+        assert_eq!(at(0, 0), [rim[1], rim[2], rim[3], 255], "a round corner");
     }
 }

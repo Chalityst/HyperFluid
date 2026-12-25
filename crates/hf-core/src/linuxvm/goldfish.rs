@@ -459,7 +459,30 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let mut hands = input::Hands::new(feeds, begun);
     let (mut looked, mut shots) = (Instant::now(), 0);
     let mut shown = (Instant::now(), 0);
+    // The motion sensor's pipe, and when it last told something.
+    let mut senses: Option<(u32, crate::gpu::ConnRef, Arc<Pipe>)> = None;
+    let mut felt = Instant::now();
     loop {
+        if let Some((id, c, pipe)) = senses.as_ref().filter(|_| felt.elapsed() > Duration::from_millis(10)) {
+            felt = Instant::now();
+            let mut c = c.borrow_mut();
+            c.feel();
+            if c.readable() {
+                let mut news = vec![0; c.replied() as usize];
+                let _ = c.read(&mut news);
+                let mut s = pipe.state.lock().unwrap();
+                s.out.extend(news);
+                if s.wake {
+                    s.wake = false;
+                    g.signal(*id, WAKE_READ);
+                }
+                pipe.news.notify_all();
+                drop(s);
+                if let Some(d) = &pipe.tell {
+                    d.poke();
+                }
+            }
+        }
         // The window's messages, also while there is always more to draw.
         if looked.elapsed() > Duration::from_millis(4) {
             crate::hostgl::pump();
@@ -473,6 +496,10 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             // (Ctrl+F12, or a script: what is on show, as `<HF_SHOTS>1.bmp`...)
             shots += 1;
             crate::gles::save(&mut host.borrow_mut(), &format!("{to}{shots}.bmp"));
+        }
+        if let Some(to) = crate::frame::shot() {
+            let ok = crate::gles::picture(&mut host.borrow_mut(), &to);
+            crate::frame::say(if ok { "Saved in Pictures, HyperFluid" } else { "The screenshot could not be saved" });
         }
         let job = g.jobs.lock().unwrap().pop_front();
         let Some(job) = job else {
@@ -492,7 +519,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             g.asleep.store(true, SeqCst);
             if g.jobs.lock().unwrap().is_empty() {
                 // (Or until the window has a message.)
-                crate::hostgl::wait(if crate::input::pending() { 4_000_000 } else { 100_000_000 });
+                crate::hostgl::wait(if crate::input::pending() || crate::input::shaking() { 4_000_000 } else { 100_000_000 });
                 crate::hostgl::pump();
                 crate::gles::follow_window(&mut host.borrow_mut());
                 looked = Instant::now();
@@ -503,8 +530,12 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
         match job {
             Job::Write(id, pipe, data) => {
                 let c = conns.entry(id).or_insert_with(|| crate::gpu::Conn::new(host.clone()));
+                let conn = c.clone();
                 let mut c = c.borrow_mut();
                 let ok = c.write(&data).is_ok();
+                if c.senses() && senses.as_ref().is_none_or(|s| s.0 != id) {
+                    senses = Some((id, conn, pipe.clone()));
+                }
                 let mut answer = Vec::new();
                 if c.readable() {
                     answer = vec![0; c.replied() as usize];
@@ -531,6 +562,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             }
             Job::Close(id) => {
                 conns.remove(&id);
+                senses = senses.filter(|s| s.0 != id);
             }
             Job::Picture(path, done) => {
                 let _ = done.send(crate::gles::save(&mut host.borrow_mut(), &path));

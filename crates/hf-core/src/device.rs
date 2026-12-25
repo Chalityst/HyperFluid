@@ -82,8 +82,8 @@ pub fn fit(w: u32, h: u32, window: (i32, i32)) -> [i32; 4] {
 
 /// The window's outer size `w`x`h` (its frame takes `frame`) in the screen's
 /// shape: dragged by the top or bottom, the height counts, else the width.
-pub fn shaped(d: &Device, w: i32, h: i32, frame: (i32, i32), by_height: bool, tallest: i32) -> (i32, i32) {
-    let (dw, dh) = (d.width as i64, d.height as i64);
+pub fn shaped(shape: (u32, u32), w: i32, h: i32, frame: (i32, i32), by_height: bool, tallest: i32) -> (i32, i32) {
+    let (dw, dh) = (shape.0 as i64, shape.1 as i64);
     let high = if by_height { (h - frame.1) as i64 } else { (w - frame.0) as i64 * dh / dw };
     let high = high.min((tallest - frame.1) as i64).max(240);
     (((high * dw + dh / 2) / dh) as i32 + frame.0, high as i32 + frame.1)
@@ -137,11 +137,10 @@ mod tests {
         assert_eq!(fit(720, 1560, (1920, 1040)), [720, 0, 480, 1040]);
         assert_eq!(fit(720, 1560, (360, 1000)), [0, 110, 360, 780]);
         assert_eq!(fit(720, 1560, (0, 0)), [0, 0, 1, 1]);
-        let mut d = choose(None, None, None).unwrap();
-        (d.width, d.height) = (720, 1560);
-        assert_eq!(shaped(&d, 496, 100, (16, 40), false, 2000), (496, 1080));
-        assert_eq!(shaped(&d, 100, 1080, (16, 40), true, 2000), (496, 1080));
-        assert_eq!(shaped(&d, 3000, 100, (16, 40), false, 1080), (496, 1080));
+        let d = (720, 1560);
+        assert_eq!(shaped(d, 496, 100, (16, 40), false, 2000), (496, 1080));
+        assert_eq!(shaped(d, 100, 1080, (16, 40), true, 2000), (496, 1080));
+        assert_eq!(shaped(d, 3000, 100, (16, 40), false, 1080), (496, 1080));
     }
 
     #[test]

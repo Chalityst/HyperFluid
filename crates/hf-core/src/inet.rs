@@ -121,6 +121,11 @@ pub(crate) fn outside(to: SocketAddrV4) -> Result<SocketAddrV4, i64> {
         });
         return server.map(|s| SocketAddrV4::new(s, 53)).ok_or(ENETUNREACH);
     }
+    // The way for files between the PC and HyperFluid's home app.
+    #[cfg(windows)]
+    if a == GATEWAY && to.port() == crate::linuxvm::share::PORT {
+        return crate::linuxvm::share::address().ok_or(ECONNREFUSED);
+    }
     // (The rest of the guest's own little network: there is nobody. Nor is
     // there a way to services only the host itself is meant to reach.)
     if a.octets()[..3] == GUEST.octets()[..3] || a.is_loopback() || a.is_unspecified() {
