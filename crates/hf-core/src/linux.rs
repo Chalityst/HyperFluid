@@ -4681,6 +4681,9 @@ impl Process {
         }
         self.input_due = host + 4_000_000;
         crate::hostgl::pump();
+        if let Ok(mut h) = self.vfs.gpu.try_borrow_mut() {
+            crate::gles::follow_window(&mut h);
+        }
         if crate::input::take_dump() {
             self.stall_dump();
         }

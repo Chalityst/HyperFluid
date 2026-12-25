@@ -101,6 +101,7 @@ mod win {
         fn TranslateMessage(m: *const Msg) -> i32;
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
+        fn GetWindowRect(h: Handle, r: *mut Rect) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn LoadCursorW(inst: Handle, name: usize) -> Handle;
         fn SetCapture(h: Handle) -> Handle;
@@ -157,6 +158,37 @@ mod win {
         }
     }
 
+    /// Where Android's screen is in the window: left, top, width, height.
+    fn screen(h: Handle) -> [i32; 4] {
+        let mut r = Rect::default();
+        unsafe { GetClientRect(h, &mut r) };
+        let d = crate::device::current();
+        crate::device::fit(d.width, d.height, (r.r - r.l, r.b - r.t))
+    }
+
+    /// WM_SIZING: the window keeps the screen's shape. `edge` is dragged.
+    fn sizing(h: Handle, edge: usize, r: &mut Rect) {
+        let (mut all, mut inner) = (Rect::default(), Rect::default());
+        unsafe {
+            GetWindowRect(h, &mut all);
+            GetClientRect(h, &mut inner);
+        }
+        let frame = (all.r - all.l - inner.r, all.b - all.t - inner.b);
+        let tallest = unsafe { GetSystemMetrics(79) }; // SM_CYVIRTUALSCREEN
+        let (w, hh) = crate::device::shaped(crate::device::current(), r.r - r.l, r.b - r.t, frame, matches!(edge, 3 | 6), tallest);
+        // The opposite edges stay.
+        if matches!(edge, 1 | 4 | 7) {
+            r.l = r.r - w;
+        } else {
+            r.r = r.l + w;
+        }
+        if matches!(edge, 3..=5) {
+            r.t = r.b - hh;
+        } else {
+            r.b = r.t + hh;
+        }
+    }
+
     /// The mouse's messages in desktop mode, where Android has a mouse of
     /// its own. `None`: not one of them.
     fn mouse(h: Handle, m: u32, w: usize, l: isize) -> Option<isize> {
@@ -169,9 +201,8 @@ mod win {
             TRACKED.set(unsafe { TrackMouseEvent(&mut t) } != 0);
         };
         let spot = |at: [i32; 2]| {
-            let mut r = Rect::default();
-            unsafe { GetClientRect(h, &mut r) };
-            input::Spot { at, of: [r.r - r.l, r.b - r.t] }
+            let [x, y, w, h] = screen(h);
+            input::Spot { at: [at[0] - x, at[1] - y], of: [w, h] }
         };
         let point = [l as i16 as i32, (l >> 16) as i16 as i32];
         let side = if w >> 16 & 1 != 0 { input::BTN_SIDE } else { input::BTN_EXTRA };
@@ -240,17 +271,19 @@ mod win {
         }
         // A point in the window as fractions of the display.
         let place = |p: [i32; 2]| {
-            let mut r = Rect::default();
-            unsafe { GetClientRect(h, &mut r) };
-            (p[0] as f32 / (r.r - r.l).max(1) as f32, p[1] as f32 / (r.b - r.t).max(1) as f32)
+            let [x, y, w, h] = screen(h);
+            ((p[0] - x) as f32 / w as f32, (p[1] - y) as f32 / h as f32)
         };
         let point = [l as i16 as i32, (l >> 16) as i16 as i32];
         match m {
             0x0201 | 0x0203 => {
                 // WM_LBUTTONDOWN, and the second click of a double one
-                unsafe { SetCapture(h) };
                 let (x, y) = place(point);
-                input::post(Host::Down(x, y));
+                // (Not on the black beside the screen.)
+                if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
+                    unsafe { SetCapture(h) };
+                    input::post(Host::Down(x, y));
+                }
             }
             0x0200 if w & 1 != 0 => {
                 // WM_MOUSEMOVE with the left button down
@@ -289,6 +322,10 @@ mod win {
                 if input::desktop() {
                     unsafe { ReleaseCapture() };
                 }
+            }
+            0x0214 => {
+                sizing(h, w, unsafe { &mut *(l as *mut Rect) });
+                return 1;
             }
             0x0010 => input::post(Host::Close),   // WM_CLOSE: the run ends
             _ => return unsafe { DefWindowProcW(h, m, w, l) },
@@ -375,6 +412,8 @@ mod win {
         current: Handle,
         procs: HashMap<String, usize>,
         shown: bool,
+        /// The window's size when it was last drawn.
+        pub drawn: (i32, i32),
     }
 
     /// ANGLE's folder: `HF_ANGLE_DIR`, else beside the running program.
@@ -461,7 +500,7 @@ mod win {
                     return None;
                 }
                 // The display window (shown on the first posted frame), in
-                // the display's shape; it scales when resized.
+                // the display's shape, which it keeps when resized.
                 let inst = GetModuleHandleW(std::ptr::null());
                 let cls = wide("HyperFluidDisplay");
                 let wc = WndClass { style: 0x20, proc_: wndproc, cls_extra: 0, wnd_extra: 0, instance: inst, icon: std::ptr::null_mut(), cursor: LoadCursorW(std::ptr::null_mut(), 32512), // the arrow
@@ -473,7 +512,7 @@ mod win {
                 let title = wide(&std::env::var("HF_TITLE").unwrap_or_else(|_| "HyperFluid".into()));
                 let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, 100, 50, r.r - r.l, r.b - r.t, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
                 let window = if hwnd.is_null() { std::ptr::null_mut() } else { (egl.create_window_surface)(dpy, config, hwnd, [EGL_NONE].as_ptr()) };
-                Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false })
+                Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false, drawn: (0, 0) })
             }
         }
 
@@ -563,6 +602,12 @@ mod win {
             }
             self.make_current(self.root);
             pump();
+        }
+
+        /// Has the window another size than what was drawn last?
+        pub fn resized(&self) -> bool {
+            let now = self.window_size();
+            self.shown && now != self.drawn && now.0 > 0 && now.1 > 0
         }
 
         /// The window's drawable size.

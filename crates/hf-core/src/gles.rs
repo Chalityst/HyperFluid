@@ -303,6 +303,16 @@ pub fn post_again(h: &mut Host) {
     }
 }
 
+/// After the window's size has changed: show the picture in the new one.
+pub fn follow_window(h: &mut Host) {
+    #[cfg(windows)]
+    if h.gles.gl.as_ref().is_some_and(|g| g.resized()) {
+        post_again(h);
+    }
+    #[cfg(not(windows))]
+    let _ = h;
+}
+
 /// rcFBPost: show a color buffer in the window (its first row at the top),
 /// and with `HF_SCREENSHOT=<file.bmp>` save it there.
 pub fn post(h: &mut Host, tex: u32, width: u32, height: u32) {
@@ -318,15 +328,28 @@ pub fn post(h: &mut Host, tex: u32, width: u32, height: u32) {
     let Some(g) = read_fbo(&mut h.gles, tex) else { return };
     #[cfg(windows)]
     {
-        if !g.begin_present() {
-            return;
+        let size = g.window_size();
+        // (After a resize ANGLE's surface has the new size only from the
+        // next swap on: draw once more.)
+        let times = if g.drawn == size { 1 } else { 2 };
+        for _ in 0..times {
+            let Some(g) = read_fbo(&mut h.gles, tex) else { return };
+            if !g.begin_present() {
+                return;
+            }
+            let [x, y, w, hh] = crate::device::fit(width, height, size);
+            gl(g, "glBindFramebuffer", &[DRAW_FRAMEBUFFER, 0]);
+            gl(g, "glViewport", &[0, 0, size.0 as u64, size.1 as u64]);
+            if (w, hh) != size {
+                gl(g, "glClear", &[0x4000]);
+            }
+            // (GL's rows go up: the texture's first one is the picture's top.)
+            let top = size.1 - y;
+            gl(g, "glBlitFramebuffer", &[0, 0, width as u64, height as u64, x as u64, top as u64, (x + w) as u64, (top - hh) as u64, 0x4000, 0x2601]);
+            gl(g, "glBindFramebuffer", &[READ_FRAMEBUFFER, 0]);
+            g.drawn = size;
+            g.present();
         }
-        let (ww, wh) = g.window_size();
-        gl(g, "glBindFramebuffer", &[DRAW_FRAMEBUFFER, 0]);
-        gl(g, "glViewport", &[0, 0, ww as u64, wh as u64]);
-        gl(g, "glBlitFramebuffer", &[0, 0, width as u64, height as u64, 0, wh as u64, ww as u64, 0, 0x4000, 0x2601]);
-        gl(g, "glBindFramebuffer", &[READ_FRAMEBUFFER, 0]);
-        g.present();
     }
     #[cfg(not(windows))]
     let _ = (g, width, height);

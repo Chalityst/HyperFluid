@@ -462,6 +462,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
         // The window's messages, also while there is always more to draw.
         if looked.elapsed() > Duration::from_millis(4) {
             crate::hostgl::pump();
+            crate::gles::follow_window(&mut host.borrow_mut());
             looked = Instant::now();
         }
         if crate::input::pending() && hands.deliver() {
@@ -492,6 +493,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
                 // (Or until the window has a message.)
                 crate::hostgl::wait(if crate::input::pending() { 4_000_000 } else { 100_000_000 });
                 crate::hostgl::pump();
+                crate::gles::follow_window(&mut host.borrow_mut());
                 looked = Instant::now();
             }
             g.asleep.store(false, SeqCst);

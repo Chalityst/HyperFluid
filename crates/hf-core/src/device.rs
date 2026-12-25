@@ -67,6 +67,28 @@ fn choose(name: Option<&str>, screen: Option<&str>, mode: Option<&str>) -> Resul
     Ok(d)
 }
 
+/// Where a picture of `w`x`h` goes in a window: as large as it fits, in its
+/// own shape, in the middle. (left, top, width, height)
+pub fn fit(w: u32, h: u32, window: (i32, i32)) -> [i32; 4] {
+    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
+    let (ww, wh) = (window.0.max(1) as i64, window.1.max(1) as i64);
+    let (mut fw, mut fh) = if ww * h > wh * w { ((wh * w + h / 2) / h, wh) } else { (ww, (ww * h + w / 2) / w) };
+    // (A pixel or so is no border: the window's shape is only that near.)
+    if ww - fw <= 2 && wh - fh <= 2 {
+        (fw, fh) = (ww, wh);
+    }
+    [(ww - fw) / 2, (wh - fh) / 2, fw.max(1), fh.max(1)].map(|x| x as i32)
+}
+
+/// The window's outer size `w`x`h` (its frame takes `frame`) in the screen's
+/// shape: dragged by the top or bottom, the height counts, else the width.
+pub fn shaped(d: &Device, w: i32, h: i32, frame: (i32, i32), by_height: bool, tallest: i32) -> (i32, i32) {
+    let (dw, dh) = (d.width as i64, d.height as i64);
+    let high = if by_height { (h - frame.1) as i64 } else { (w - frame.0) as i64 * dh / dw };
+    let high = high.min((tallest - frame.1) as i64).max(240);
+    (((high * dw + dh / 2) / dh) as i32 + frame.0, high as i32 + frame.1)
+}
+
 impl Device {
     /// The host window's inner size at first, on a `w`x`h` desktop: the
     /// screen's shape. A phone is at most three quarters as high as the
@@ -107,6 +129,20 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_keeps_its_shape() {
+        assert_eq!(fit(720, 1560, (360, 780)), [0, 0, 360, 780]);
+        assert_eq!(fit(720, 1560, (361, 780)), [0, 0, 361, 780]);
+        assert_eq!(fit(720, 1560, (1920, 1040)), [720, 0, 480, 1040]);
+        assert_eq!(fit(720, 1560, (360, 1000)), [0, 110, 360, 780]);
+        assert_eq!(fit(720, 1560, (0, 0)), [0, 0, 1, 1]);
+        let mut d = choose(None, None, None).unwrap();
+        (d.width, d.height) = (720, 1560);
+        assert_eq!(shaped(&d, 496, 100, (16, 40), false, 2000), (496, 1080));
+        assert_eq!(shaped(&d, 100, 1080, (16, 40), true, 2000), (496, 1080));
+        assert_eq!(shaped(&d, 3000, 100, (16, 40), false, 1080), (496, 1080));
+    }
 
     #[test]
     fn profiles_and_screens() {
