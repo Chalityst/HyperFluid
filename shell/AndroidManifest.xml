@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+    <!-- (To switch Bluetooth off where there is no chip.) -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <!-- For the desktop. Android gives these to the app that is its recents app: shell/role. -->
     <uses-permission android:name="android.permission.MANAGE_ACTIVITY_TASKS" />
     <uses-permission android:name="android.permission.REMOVE_TASKS" />

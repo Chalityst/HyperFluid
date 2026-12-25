@@ -262,7 +262,9 @@ own, so an app that looks closely can tell.
   made in memory. It lists the image's files and ours; the contents of the
   image's own are read from the image, which is never changed.
 - Services that wait for chips this computer hasn't got (Bluetooth) are
-  stopped, or they would keep a processor busy.
+  stopped, or they would keep a processor busy. A new phone still asks for the
+  chip once a second in its first start; then the home screen has switched
+  Bluetooth off.
 - The network is a small router whose other side is ordinary Windows sockets,
   so nothing about the PC's network has to change.
 
@@ -308,8 +310,9 @@ work for both. A light phone's kernel log is printed with
 
 ### Known problems
 
-- On light phones Settings stops when *Sound & vibration* is opened: that page
-  of Google's expects Bluetooth, which these phones don't have.
+- Light phones have no Bluetooth: it is switched off at each start, and
+  switching it on in Settings does nothing useful. (It isn't hidden, because
+  Google's sound page needs it to exist.)
 - In desktop mode Android's own mouse pointer isn't drawn; the PC's is shown.
 - On classic phones shared storage is the folder `data/media/0` in the guest's root. Any app that
   uses a file's path can reach every file there (Android's per-app rules only

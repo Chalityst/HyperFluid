@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
+import android.provider.Settings;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -41,7 +43,22 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        bluetoothOff();
         screen = desktop(this) ? new DesktopHome(this) : new PhoneHome(this);
+    }
+
+    /**
+     * On a phone with a real Linux kernel there is no Bluetooth chip, and
+     * Android would look for one every second. From the next start on it
+     * finds Bluetooth switched off, and leaves it alone.
+     */
+    private void bluetoothOff() {
+        if (!getPackageManager().hasSystemFeature("com.hyperfluid.bluetooth_off")) return;
+        try {
+            if (Settings.Global.getInt(getContentResolver(), "bluetooth_on", 0) != 0) Settings.Global.putInt(getContentResolver(), "bluetooth_on", 0);
+        } catch (SecurityException e) {
+            Log.w("HyperFluid", "can't switch Bluetooth off", e);
+        }
     }
 
     @Override

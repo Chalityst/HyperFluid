@@ -36,9 +36,12 @@ on property:init.svc.vendor.bluetooth-default=running
 on property:init.svc.vendor.bluetooth.ranging-default=running
     stop vendor.bluetooth.ranging-default
 ");
+/// What the device hasn't got. Bluetooth is not among it, though there is
+/// none: Settings' page for sound stops without. The feature of ours has
+/// HyperFluid's home screen switch it off (`shell/`, HomeActivity).
 const RADIOS: (&str, &str) = ("etc/sysconfig/hyperfluid-radios.xml", r#"<?xml version="1.0" encoding="utf-8"?>
 <config>
-    <unavailable-feature name="android.hardware.bluetooth" />
+    <feature name="com.hyperfluid.bluetooth_off" />
     <unavailable-feature name="android.hardware.bluetooth_le" />
     <unavailable-feature name="android.hardware.bluetooth_le.channel_sounding" />
     <unavailable-feature name="android.hardware.uwb" />
