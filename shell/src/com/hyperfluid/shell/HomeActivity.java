@@ -51,8 +51,23 @@ public class HomeActivity extends Activity {
         callItself();
         followTurns();
         ownWallpaper();
+        if (desktop(this)) evenPointer();
         Pc.start(this);
         screen = desktop(this) ? new DesktopHome(this) : new PhoneHome(this);
+    }
+
+    /**
+     * The PC's mouse is a real one's steps to Android, which makes more of
+     * fast ones: then its pointer isn't where the PC's is. HyperFluid counts
+     * on this being off (set_gain in input.rs).
+     */
+    private void evenPointer() {
+        if (Build.VERSION.SDK_INT < 37) return;
+        try {
+            Settings.System.putInt(getContentResolver(), "mouse_pointer_acceleration_enabled", 0);
+        } catch (RuntimeException e) {
+            Log.w("HyperFluid", "the pointer stays uneven", e);
+        }
     }
 
     /** The phone's name, in Settings and for other devices, is at first only its model's number. */

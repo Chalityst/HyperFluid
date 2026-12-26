@@ -7,6 +7,7 @@ use crate::win::{self, Align, Canvas, Handle, RectF};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,6 +110,11 @@ struct App {
     scroll: f32,
     over: f32,
     problem: String,
+    /// The PC's memory that is free, in bytes; how busy its processors are,
+    /// of 1; and what that was counted from.
+    free: u64,
+    busy: f32,
+    times: (u64, u64),
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -149,6 +155,9 @@ pub fn main() {
         scroll: 0.0,
         over: 0.0,
         problem: String::new(),
+        free: win::free_ram(),
+        busy: 0.0,
+        times: win::pc_times(),
     };
     a.refresh();
     if a.list.is_empty() {
@@ -491,6 +500,12 @@ impl App {
 
     /// Note what each running instance uses.
     fn measure(&mut self) {
+        let now = win::pc_times();
+        let all = now.1.saturating_sub(self.times.1);
+        if all > 0 {
+            self.busy = 1.0 - now.0.saturating_sub(self.times.0) as f32 / all as f32;
+        }
+        (self.free, self.times) = (win::free_ram(), now);
         for s in &self.list {
             let Some((pid, _)) = s.running else {
                 self.using.remove(&s.dir);
@@ -550,7 +565,9 @@ impl App {
             _ => None,
         };
         let (args, env) = config::command(i, dir, &self.settings, card)?;
-        let log = fs::File::create(dir.join("log.txt")).map_err(|e| format!("Its log could not be written: {e}"))?;
+        // (Why a start was slow is often the PC, not the phone.)
+        let mut log = fs::File::create(dir.join("log.txt")).map_err(|e| format!("Its log could not be written: {e}"))?;
+        let _ = writeln!(log, "[manager] the PC: {} free, processors {:.0}% busy", bytes(win::free_ram()), self.busy * 100.0);
         let err = log.try_clone().map_err(|e| e.to_string())?;
         // CREATE_NO_WINDOW: its console, not the phone's window.
         let child = Command::new(hf).args(args).envs(env).current_dir(dir).stdin(std::process::Stdio::null()).stdout(log).stderr(err).creation_flags(0x0800_0000).spawn();
@@ -774,6 +791,11 @@ impl App {
             // Nothing to show yet: say what will be.
             let y = p.y + p.h / 2.0;
             c.icon(if run.is_some() { '\u{e916}' } else { '\u{e7e8}' }, rect(g.x, y - 42.0, g.w, 40.0), 28.0, 0xff4a_5f85);
+            // Then Windows makes room for it by moving other programs' memory to the disk.
+            if run.is_none() && self.free < (i.most_mb() as u64 + 1024) << 20 {
+                c.text(&format!("Only {} of the PC's memory is free: it may start slowly.", bytes(self.free)), rect(g.x, y + 32.0, g.w, 20.0), 12.5, false, AMBER, Align::Center);
+                c.text("Closing other programs helps.", rect(g.x, y + 50.0, g.w, 20.0), 12.5, false, AMBER, Align::Center);
+            }
             c.text(if run.is_some() { "Measuring…" } else { "Start it to see what it uses, second by second" }, rect(g.x, y + 6.0, g.w, 22.0), 13.5, false, SOFT, Align::Center);
         }
 

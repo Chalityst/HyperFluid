@@ -100,7 +100,8 @@ struct MemoryStatus {
     length: u32,
     load: u32,
     total: u64,
-    rest: [u64; 6],
+    free: u64,
+    rest: [u64; 5],
 }
 
 #[link(name = "user32")]
@@ -154,6 +155,7 @@ unsafe extern "system" {
     fn TerminateProcess(h: Handle, code: u32) -> i32;
     fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
     fn GlobalMemoryStatusEx(m: *mut MemoryStatus) -> i32;
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -556,6 +558,21 @@ pub fn ram_gb() -> u32 {
     let mut m = MemoryStatus { length: 64, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut m) };
     m.total.div_ceil(1 << 30) as u32
+}
+
+/// The PC's memory that programs can still have, in bytes.
+pub fn free_ram() -> u64 {
+    let mut m = MemoryStatus { length: 64, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    m.free
+}
+
+/// How long its processors were idle, and all the time there was.
+pub fn pc_times() -> (u64, u64) {
+    let (mut idle, mut kernel, mut user) = (0, 0, 0);
+    // (The kernel's time has the idle time in it.)
+    unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    (idle, kernel + user)
 }
 
 /// The graphics cards: name, and the number Windows gave it this time.

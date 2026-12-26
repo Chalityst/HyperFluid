@@ -59,7 +59,9 @@ final class Popup {
         root.addView(panel, place);
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(-1, windows.getMaximumWindowMetrics().getBounds().height() - theme.dp(Taskbar.HEIGHT),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED, PixelFormat.TRANSLUCENT);
+            // (Without the first it would get the clicks on the taskbar too.)
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.LEFT;
         p.setFitInsetsTypes(0);
         p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;

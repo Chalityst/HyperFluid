@@ -153,12 +153,15 @@ struct State {
 /// - No drift. The pointer stops at the display's edges, so a push far past
 ///   a corner puts it in a known place. That happens whenever its place is
 ///   not known (`at` is `None`), as on entering the window, and motion that
-///   ends at an edge is a push past that edge.
+///   ends at an edge is a push past that edge. (Not at the top: Android 17
+///   opens its notifications for that, which takes the next click.)
 ///
 /// A real Linux kernel gives events its own times (see [`paced`]). There,
 /// motion really waits until Android takes the pointer as stopped, and what
 /// comes after it waits too; of several motions in a row the last counts.
-/// (The host's cursor, which is the one to be seen, doesn't wait.)
+/// (The host's cursor, which is the one to be seen, doesn't wait.) Where
+/// Android moves its pointer evenly, none of this is needed: see
+/// [`set_gain`].
 #[derive(Default)]
 struct Mouse {
     /// What waits, and when Android last got motion (host ns).
@@ -179,6 +182,8 @@ const REST: u64 = 33_000_000;
 const HOLD: u64 = 41_000_000;
 /// The same with room for some delay on the way.
 const PACE: u64 = 45_000_000;
+/// Often enough for any screen, where nothing has to stop first.
+const EVEN_PACE: u64 = 4_000_000;
 
 thread_local! {
     static POSTED: RefCell<VecDeque<Host>> = const { RefCell::new(VecDeque::new()) };
@@ -187,6 +192,8 @@ thread_local! {
     static DUMP: Cell<bool> = const { Cell::new(false) };
     static GAIN: Cell<f64> = const { Cell::new(1.0) };
     static PACED: Cell<bool> = const { Cell::new(false) };
+    /// Android's pointer goes equally far for every step.
+    static EVEN: Cell<bool> = const { Cell::new(false) };
     /// The window is on show (or `HF_INPUT=1`).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Android has read the mouse's events, so it draws a pointer.
@@ -207,9 +214,20 @@ pub fn hides_cursor() -> bool {
 /// How far Android `sdk` moves its pointer for one step of the mouse,
 /// standing still before, with the pointer speed setting in the middle.
 /// (After 14: the first segment of its acceleration curve, by the setting,
-/// and by the display's density.)
+/// and by the display's density. From 17 on the acceleration can be switched
+/// off, which HyperFluid's home screen does: then every step is that of
+/// libinput's `createFlatAccelerationCurve`, however fast.)
 pub fn set_gain(sdk: Option<u32>) {
-    GAIN.with(|g| g.set(if sdk.is_some_and(|v| v > 34) { 3.19 * 0.64 * crate::device::current().dpi as f64 / 320.0 } else { 1.0 }));
+    let dpi = crate::device::current().dpi as f64 / 320.0;
+    let sdk = sdk.unwrap_or(0);
+    EVEN.with(|e| e.set(sdk >= 37));
+    GAIN.with(|g| {
+        g.set(match sdk {
+            37.. => 2.25 * dpi,
+            35.. => 3.19 * 0.64 * dpi,
+            _ => 1.0,
+        })
+    });
 }
 
 /// Events' times will be the guest's own.
@@ -410,7 +428,8 @@ impl Mouse {
 
     /// May Android get motion now?
     fn may_move(&mut self, now: Now) -> bool {
-        if PACED.with(Cell::get) && self.moved.is_some_and(|t| now.host < t + PACE) {
+        let pace = if EVEN.with(Cell::get) { EVEN_PACE } else { PACE };
+        if PACED.with(Cell::get) && self.moved.is_some_and(|t| now.host < t + pace) {
             return false;
         }
         self.moved = Some(now.host);
@@ -430,15 +449,19 @@ impl Mouse {
                 if !self.may_move(now) {
                     return false;
                 }
-                self.at = Some((0.0, 0.0));
-                self.emit(now, &[(EV_REL, REL_X, -2 * over(w)), (EV_REL, REL_Y, -2 * over(h))]);
-                (0.0, 0.0)
+                // (Not the top: Android opens its notifications for that.)
+                let corner = (0.0, h as f64 - 1.0);
+                self.at = Some(corner);
+                self.emit(now, &[(EV_REL, REL_X, -2 * over(w)), (EV_REL, REL_Y, 2 * over(h))]);
+                corner
             }
         };
         let known = self.at.is_some();
+        let even = EVEN.with(Cell::get);
         // The steps to take, and where they end.
         let by = |from: f64, to: i32, n: i32| match to {
             _ if from == to as f64 => (0, from),
+            0 if n == h && even => (-((from / gain).ceil() as i32), 0.0),
             0 => (-over(n), 0.0),
             to if to == n - 1 => (over(n), to as f64),
             to => {
@@ -503,10 +526,16 @@ impl Mouse {
     fn leave(&mut self, now: Now) -> bool {
         self.wheel = [0; 2];
         if let (Some((_, y)), true) = (self.at, self.buttons.is_empty()) {
-            if !self.go((crate::device::current().width as i32 - 1, y.round() as i32), now) {
+            // (Not onto the bars at the top and bottom, which do things.)
+            let d = crate::device::current();
+            let bar = (d.dpi * 56 / 160) as i32;
+            let y = (y.round() as i32).min(d.height as i32 - bar).max(bar);
+            if !self.go((d.width as i32 - 1, y), now) {
                 return false;
             }
-            self.at = None;
+            if !EVEN.with(Cell::get) {
+                self.at = None;
+            }
         }
         true
     }
@@ -1108,6 +1137,40 @@ mod tests {
         set_gain(None);
     }
 
+    /// With an even pointer motion follows closely, whatever the times.
+    #[test]
+    fn an_even_pointer_keeps_up() {
+        let m = open(Kind::Mouse);
+        set_gain(Some(37));
+        paced();
+        let gain = GAIN.with(Cell::get);
+        let d = crate::device::current();
+        let mut at = [0.0f64; 2];
+        let mut moves = 0;
+        for ms in 0..1000u64 {
+            let to = (100 + ms as i32 % 500, 200 + ms as i32 % 300);
+            post(Host::MouseMove(spot(to.0, to.1)));
+            deliver(at_ms(ms));
+            if ms % 100 == 50 {
+                post(Host::MouseLeave);
+            }
+            let mut b = [0u8; 24];
+            let before = at;
+            while m.borrow_mut().read(&mut b).is_ok() {
+                let (ty, axis, v) = (b[16], b[18] as usize, i32::from_le_bytes(b[20..].try_into().unwrap()));
+                if ty as u16 == EV_REL {
+                    let to = at[axis] + v as f64 * gain;
+                    assert!(axis == 0 || to > 0.0, "a push at the top opens the notifications");
+                    at[axis] = to.clamp(0.0, [d.width, d.height][axis] as f64 - 1.0);
+                }
+            }
+            moves += (at != before) as u32;
+        }
+        PACED.with(|p| p.set(false));
+        set_gain(None);
+        assert!(moves > 150, "{moves}");
+    }
+
     /// Where the guest's kernel gives events their times, motion waits.
     #[test]
     fn a_paced_pointer_gets_there_before_the_click() {
@@ -1208,14 +1271,15 @@ mod tests {
             vec![(EV_REL, REL_WHEEL_HI_RES, 30)],
             vec![(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)],
         ]);
-        let w = crate::device::current().width as i32;
+        let d = crate::device::current();
+        let (w, h, bar) = (d.width as i32, d.height as i32, (d.dpi * 56 / 160) as i32);
         post(Host::MouseLeave);
         post(Host::MouseLeave);
         deliver(at_ms(100));
-        assert_eq!(c.read(&m), [(w - 1, 20, vec![])]);
+        assert_eq!(c.read(&m), [(w - 1, bar, vec![])], "out of the way, and not on a bar");
         post(Host::MouseMove(spot(11, 12)));
         deliver(at_ms(120));
-        assert_eq!(c.read(&m), [(0, 0, vec![]), (11, 12, vec![])], "entering");
+        assert_eq!(c.read(&m), [(0, h - 1, vec![]), (11, 12, vec![])], "entering");
     }
 
     #[test]
@@ -1228,6 +1292,7 @@ mod tests {
             }
             post(Host::MouseMove(spot(7, 8)));
             deliver(at_ms(0));
+            let bottom = crate::device::current().height as i32 - 1;
             // Like Android, take nothing between a loss and the next report.
             let (mut at, mut by, mut skip) = ((900, 900), (0, 0), false);
             loop {
@@ -1240,7 +1305,7 @@ mod tests {
                         (EV_SYN, SYN_DROPPED, _) => (skip, by) = (true, (0, 0)),
                         (EV_SYN, _, _) => {
                             if !std::mem::take(&mut skip) {
-                                at = ((at.0 + by.0).max(0), (at.1 + by.1).max(0));
+                                at = ((at.0 + by.0).max(0), (at.1 + by.1).clamp(0, bottom));
                             }
                             by = (0, 0);
                         }
@@ -1259,7 +1324,7 @@ mod tests {
                     (EV_REL, REL_X, v) => by.0 = v,
                     (EV_REL, REL_Y, v) => by.1 = v,
                     _ => {
-                        at = ((at.0 + by.0).max(0), (at.1 + by.1).max(0));
+                        at = ((at.0 + by.0).max(0), (at.1 + by.1).clamp(0, bottom));
                         by = (0, 0);
                     }
                 }
