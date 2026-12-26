@@ -128,7 +128,11 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
     private AppCell desktop() {
         AppCell c = new AppCell(a, t, AppCell.Kind.GRID, home.iconSize(), t.onDeep);
         c.show(Icons.sized(a, R.drawable.app_desktop, home.iconSize()), "Desktop");
-        c.setOnClickListener(v -> explainDesktop());
+        c.setOnClickListener(v -> {
+            Rect at = new Rect();
+            c.getGlobalVisibleRect(at);
+            desktopMode(at);
+        });
         c.setOnLongClickListener(v -> show(new Menu(a, t, "Desktop").add(R.drawable.ic_close, "Remove from home", () -> remove(DESKTOP)), c));
         return c;
     }
@@ -139,9 +143,10 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
         place(l);
     }
 
-    /** (Android learns its mode at boot, so this can't switch yet.) */
-    private void explainDesktop() {
-        say("Desktop mode: close HyperFluid and start it with HF_MODE=desktop");
+    /** Android learns its mode when it starts, so this restarts it. */
+    private void desktopMode(Rect at) {
+        if (!Pc.there()) say("Desktop mode: close HyperFluid and start it with HF_MODE=desktop");
+        else show(new Menu(a, t, "Desktop mode").add(R.drawable.ic_desktop, "Restart as a desktop", () -> Pc.otherMode(a)).add(R.drawable.ic_close, "Cancel", () -> {}), at);
     }
 
     private void say(String s) {
@@ -235,12 +240,13 @@ final class PhoneHome implements HomeActivity.Screen, HomeSurface.Host, Drawer.H
 
     @Override
     public void surfaceMenu(float x, float y) {
+        Rect at = new Rect((int) x, (int) y, (int) x, (int) y);
         Menu m = new Menu(a, t, "Home screen").add(R.drawable.ic_grid, "All apps", this::openDrawer)
             // (Only an app signed with Android's key may switch the theme itself.)
             .add(R.drawable.ic_moon, "Display and theme", () -> a.startActivity(new Intent(Settings.ACTION_DISPLAY_SETTINGS)))
             .add(R.drawable.ic_sliders, "Settings", () -> a.startActivity(new Intent(Settings.ACTION_SETTINGS)))
-            .add(R.drawable.ic_desktop, "Desktop mode", this::explainDesktop);
-        show(m, new Rect((int) x, (int) y, (int) x, (int) y));
+            .add(R.drawable.ic_desktop, "Desktop mode", () -> desktopMode(at));
+        show(m, at);
     }
 
     /** Android's own, until HyperFluid has one. */

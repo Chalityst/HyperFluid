@@ -70,10 +70,14 @@ final class StartPanel extends LinearLayout {
 
         LinearLayout foot = new LinearLayout(c);
         foot.setPadding(theme.dp(16), theme.dp(8), theme.dp(16), theme.dp(16));
-        // The mode is chosen when HyperFluid starts, and Android shows its power menu to its own apps only.
-        Tile phone = footer(R.drawable.ic_phone_mode, "Phone mode", null), power = footer(R.drawable.ic_power, "Power", null);
-        phone.setTooltipText("Not available yet: start HyperFluid without desktop mode");
-        power.setTooltipText("Not available yet: close HyperFluid's window");
+        // (HyperFluid does both. A classic phone has no line to it.)
+        boolean can = Pc.there();
+        Tile phone = footer(R.drawable.ic_phone_mode, "Phone mode", can ? () -> desk.sure(R.drawable.ic_phone_mode, "Restart as a phone", () -> Pc.otherMode(c)) : null);
+        Tile power = footer(R.drawable.ic_power, "Power", can ? () -> desk.sure(R.drawable.ic_power, "Turn off now", () -> Pc.powerOff(c)) : null);
+        if (!can) {
+            phone.setTooltipText("Not available here: start HyperFluid without desktop mode");
+            power.setTooltipText("Not available here: close HyperFluid's window");
+        }
         foot.addView(phone, new LayoutParams(-2, theme.dp(40)));
         foot.addView(new View(c), new LayoutParams(0, 1, 1));
         foot.addView(footer(R.drawable.ic_sliders, "Settings", desk::settings), new LayoutParams(-2, theme.dp(40)));

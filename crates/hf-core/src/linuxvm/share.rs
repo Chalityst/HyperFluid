@@ -13,6 +13,8 @@
 //!   its length (4), and 0 at the end. The answer is 1 or 0. It goes to
 //!   Downloads, HyperFluid, and is marked as one from outside; nothing here
 //!   opens it.
+//! - `M`: to start again in the other mode (desktop or phone); `P`: to be
+//!   turned off. The answer is 1, or 0 if there is no window to do it.
 
 use crate::frame::{folder, say, DOWNLOADS};
 use std::collections::VecDeque;
@@ -110,6 +112,10 @@ fn serve(mut c: TcpStream, secret: &str) -> std::io::Result<()> {
             c.set_read_timeout(Some(Duration::from_secs(60)))?;
             let dir = folder(&DOWNLOADS).ok_or(ErrorKind::NotFound)?.join("HyperFluid");
             take(c, &dir)
+        }
+        b'M' | b'P' => {
+            let done = crate::frame::end(hello[32] == b'M');
+            c.write_all(&[done as u8])
         }
         _ => Err(Error::other("an unknown wish")),
     }

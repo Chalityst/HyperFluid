@@ -31,6 +31,22 @@ def place(src, dst):
         shutil.copy2(src, dst)
 
 
+def program(src, dst):
+    """One that is running can't be replaced, but it can be renamed."""
+    old = dst.with_name(dst.name + ".old")
+    try:
+        old.unlink(missing_ok=True)
+        if dst.exists():
+            dst.rename(old)
+    except PermissionError:
+        raise SystemExit(f"{dst.name} is running from before the last update: close it first")
+    shutil.copy2(src, dst)
+    try:
+        old.unlink(missing_ok=True)
+    except PermissionError:
+        print(f"{dst.name} is running: the new one is there when it is opened again")
+
+
 for d in ("home", "image", "angle"):
     (a.to / d).mkdir(parents=True, exist_ok=True)
 for f in a.image.iterdir():
@@ -38,9 +54,10 @@ for f in a.image.iterdir():
         place(f, a.to / "image" / f.name)
 for f in ("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll"):
     if f != "d3dcompiler_47.dll" or (a.angle / f).exists():
-        shutil.copy2(a.angle / f, a.to / "angle" / f)
-shutil.copy2(a.built / "hf-manager.exe", a.to / "HyperFluid.exe")
-for f in ("hf.exe", "HyperFluidShell.apk", "HyperFluidDesktop.apk"):
+        place(a.angle / f, a.to / "angle" / f)
+program(a.built / "hf-manager.exe", a.to / "HyperFluid.exe")
+program(a.built / "hf.exe", a.to / "hf.exe")
+for f in ("HyperFluidShell.apk", "HyperFluidDesktop.apk"):
     shutil.copy2(a.built / f, a.to / f)
 shutil.copytree(a.built / "HyperFluidTheme", a.to / "HyperFluidTheme", dirs_exist_ok=True)
 print("Ready:", a.to / "HyperFluid.exe")

@@ -187,6 +187,7 @@ starts them, without a command line:
   or desktop mode, and a fast or a sharp screen. A phone stays light or
   classic for good, because the two keep their files differently. Classic
   ones run on one core in this version, so a higher number is only remembered.
+- **Start phone** or **Start desktop** turns one on in that mode.
 - The dashboard shows how much memory and processor each one uses.
 - Light ones share Google's image, classic ones its unpacked files. Both are
   chosen once in Settings, as is ANGLE's folder; folders named `image`,
@@ -217,7 +218,7 @@ the image's.
 | Other keys | Typed, by Android's keyboard layout | The same |
 
 The buttons beside the screen: Back, Home and Recent apps; for light phones
-also Send files, Shake and Rotate; and, in phone mode, Keys as touch. The
+also Send files, Shake, Rotate and Desktop or Phone mode; and, in phone mode, Keys as touch. The
 menu (...) has the rest.
 
 - **Files to the phone**: the Send button, or drop them on the window's
@@ -234,7 +235,8 @@ menu (...) has the rest.
   again. They are kept in `keymap.txt` beside the phone's disks; the button
   switches them on and off. (The left mouse button can be a key too: write
   `tap 272 <x> <y>` in that file.)
-- **Desktop mode** and **Phone mode** restart a light phone in the other mode,
+- **Desktop mode** and **Phone mode** (a button beside the screen, "Desktop" on
+  the phone's home screen, "Phone mode" in the desktop's apps panel) restart a light phone in the other mode,
   for this run: Manager's own setting stays.
 
 Closing the window ends the run. While the window is open, a classic phone's clock
@@ -265,7 +267,8 @@ Android image: HyperFluid shows these files to Android as part of the system.
 
 By default Android reports a **Samsung Galaxy S26 Ultra** (`SM-S948B`) with
 a 1080x2340 screen: the phone's shape with 56% of its panel's 1440x3120
-pixels. Only the name and the screen are the phone's. The software stays
+pixels. It calls itself "Galaxy S26 Ultra" until you name it otherwise.
+Only the name and the screen are the phone's. The software stays
 Google's Android, not One UI, and the build fingerprint stays the image's
 own, so an app that looks closely can tell.
 
@@ -354,8 +357,8 @@ work for both. A light phone's kernel log is printed with
   page change may then show a black screen for some seconds.
 - There is no modem and no NFC chip, and Android is told so: Google's Phone and
   Messages apps can't call or text.
-- The desktop's own "Phone mode" and "Power" don't do anything yet; the
-  window's menu does both for light phones.
+- On classic phones the desktop's own "Phone mode" and "Power" don't do
+  anything.
 - While the window is dragged, its picture stands still.
 - A wallpaper that Android has saved from an earlier run stays.
 - On Android 14 `devicelockcontroller` crashes twice per boot (it expects a

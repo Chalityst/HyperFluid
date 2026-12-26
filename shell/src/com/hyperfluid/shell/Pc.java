@@ -144,6 +144,28 @@ final class Pc {
         });
     }
 
+    /** Start again as a desktop, or a desktop as a phone. */
+    static void otherMode(Context c) {
+        ask(c, 'M');
+    }
+
+    static void powerOff(Context c) {
+        ask(c, 'P');
+    }
+
+    /** HyperFluid does it, as if asked in its window: Android's files are safe. */
+    private static void ask(Context c, char what) {
+        Context app = c.getApplicationContext();
+        new Thread(() -> {
+            try (Socket s = call(what)) {
+                if (s.getInputStream().read() == 1) return;
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "the PC doesn't answer", e);
+            }
+            new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(app, "That didn't work. Use the menu of HyperFluid's window.", Toast.LENGTH_LONG).show());
+        }, "ask").start();
+    }
+
     /** Give the PC a file. */
     static void give(String name, InputStream from) throws IOException {
         try (from; Socket s = call('S')) {

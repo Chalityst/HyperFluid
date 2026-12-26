@@ -51,7 +51,8 @@ enum Page {
 enum Act {
     Choose(PathBuf),
     Go(Page),
-    Start,
+    /// Turn it on, as a desktop or as a phone.
+    Start(bool),
     Show,
     Stop,
     Delete,
@@ -288,8 +289,8 @@ fn perform(h: Handle, act: Act) {
                 }
             }
         }
-        Act::Start => {
-            if let Err(e) = a.start() {
+        Act::Start(desktop) => {
+            if let Err(e) = a.start(desktop) {
                 a.problem = e;
             }
         }
@@ -534,12 +535,15 @@ impl App {
         r.is_ok()
     }
 
-    fn start(&mut self) -> Result<(), String> {
+    fn start(&mut self, desktop: bool) -> Result<(), String> {
         self.cards = win::cards();
         let Some(Shown { dir, i, .. }) = self.current() else { return Ok(()) };
         if running(dir).is_some() {
             return Ok(());
         }
+        let i = &Instance { desktop, ..i.clone() };
+        // (Remembered as its mode. If it can't be, it starts all the same.)
+        let _ = config::save(dir, i);
         let hf = beside("hf.exe").filter(|p| p.is_file()).ok_or("hf.exe must be in the same folder as the manager.")?;
         let card = match &i.gpu {
             Gpu::Card(c) => self.cards.iter().find(|x| x.0 == *c).map(|x| x.1),
@@ -704,7 +708,11 @@ impl App {
                 let (label, act) = if i.light { ("Choose Android's image", Act::PickImage) } else { ("Choose Android's files", Act::PickAndroid) };
                 self.button(c, rect(right - 180.0, a.y + 2.0, 180.0, 32.0), label, BLUE, true, act)
             }
-            None => self.button(c, rect(right - 120.0, a.y + 2.0, 120.0, 32.0), "Start", BLUE, true, Act::Start),
+            // The mode it had last is the filled one.
+            None => {
+                self.button(c, rect(right - 272.0, a.y + 2.0, 130.0, 32.0), "Start phone", BLUE, !i.desktop, Act::Start(false));
+                self.button(c, rect(right - 130.0, a.y + 2.0, 130.0, 32.0), "Start desktop", BLUE, i.desktop, Act::Start(true));
+            }
             Some((_, open)) => {
                 self.button(c, rect(right - 100.0, a.y + 2.0, 100.0, 32.0), "Stop", RED, false, Act::Stop);
                 if open {

@@ -182,6 +182,11 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
         bar.startOpen(startOpen);
     }
 
+    /** Ask before what ends every app. */
+    void sure(int icon, String label, Runnable r) {
+        new ContextMenu(activity).add(icon, label, r).add(R.drawable.ic_close, "Cancel", () -> {}).show(theme.dp(8), Integer.MAX_VALUE / 2);
+    }
+
     /** The open windows by name. */
     void windowMenu() {
         ContextMenu m = new ContextMenu(activity);

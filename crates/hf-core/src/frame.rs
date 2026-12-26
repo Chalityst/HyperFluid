@@ -34,6 +34,20 @@ pub fn say(text: impl Into<String>) {
     }
 }
 
+/// Turn the phone off, from any thread; `again`: and start it in the other
+/// mode. False if there is no window.
+pub fn end(again: bool) -> bool {
+    let h = TOP.load(Relaxed) as Handle;
+    if h.is_null() {
+        return false;
+    }
+    AGAIN.store(again, Relaxed);
+    if again {
+        say("Restarting");
+    }
+    unsafe { PostMessageW(h, 0x10, 0, 0) != 0 } // WM_CLOSE
+}
+
 /// Where to save a picture of the screen, if one was asked for.
 pub fn shot() -> Option<PathBuf> {
     if !SHOT.swap(false, Relaxed) {
@@ -64,6 +78,7 @@ enum Btn {
     Shake,
     Turn,
     Keys,
+    Mode,
     Menu,
     Minimize,
     Maximize,
@@ -80,6 +95,8 @@ impl Btn {
             Btn::Shake => Icon::Shake,
             Btn::Turn => Icon::Turn,
             Btn::Keys => Icon::Keys,
+            Btn::Mode if input::desktop() => Icon::Phone,
+            Btn::Mode => Icon::Desktop,
             Btn::Menu => Icon::More,
             Btn::Minimize => Icon::Minimize,
             Btn::Maximize if zoomed => Icon::Restore,
@@ -97,6 +114,8 @@ impl Btn {
             Btn::Shake => "Shake",
             Btn::Turn => "Rotate",
             Btn::Keys => "Keys as touch: on or off",
+            Btn::Mode if input::desktop() => "Phone mode",
+            Btn::Mode => "Desktop mode",
             Btn::Menu => "More",
             _ => "",
         }
@@ -124,6 +143,9 @@ fn groups(light: bool, desktop: bool) -> [Vec<Btn>; 3] {
     }
     if !desktop {
         tools.push(Btn::Keys);
+    }
+    if light {
+        tools.push(Btn::Mode);
     }
     [vec![Btn::Back, Btn::Home, Btn::Recent], tools, vec![Btn::Menu]]
 }
@@ -865,6 +887,11 @@ fn press(b: Btn) {
                 say(if KEYS.with_borrow(|k| k.on) { "Keys as touch: on" } else { "Keys as touch: off" });
             }
         }
+        // The menu asks whether to restart.
+        Btn::Mode => {
+            open_menu();
+            choose(Item::Mode);
+        }
         Btn::Menu => open_menu(),
         Btn::Minimize => _ = unsafe { ShowWindow(n.top, 6) },
         Btn::Maximize => _ = unsafe { ShowWindow(n.top, if IsZoomed(n.top) != 0 { 9 } else { 3 }) },
@@ -1499,6 +1526,7 @@ mod tests {
                 assert!(l.buttons[..i].iter().all(|o| !o.1.has(cx, cy)) && !l.screen.has(cx, cy), "{b:?} is covered");
             }
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Shake), light);
+            assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Mode), light);
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Turn), light && !desktop);
         }
     }

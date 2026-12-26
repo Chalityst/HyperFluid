@@ -1,14 +1,18 @@
 package com.hyperfluid.shell;
 
 import android.app.Activity;
+import android.app.WallpaperManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import java.io.IOException;
 
 /** Android's home screen: the phone's or the desktop's. */
 public class HomeActivity extends Activity {
@@ -44,9 +48,37 @@ public class HomeActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         bluetoothOff();
+        callItself();
         followTurns();
+        ownWallpaper();
         Pc.start(this);
         screen = desktop(this) ? new DesktopHome(this) : new PhoneHome(this);
+    }
+
+    /** The phone's name, in Settings and for other devices, is at first only its model's number. */
+    private void callItself() {
+        try {
+            var all = getContentResolver();
+            String now = Settings.Global.getString(all, Settings.Global.DEVICE_NAME);
+            // (A name that the user gave stays.)
+            if (Build.MODEL.equals("SM-S948B") && (now == null || now.equals(Build.MODEL))) Settings.Global.putString(all, Settings.Global.DEVICE_NAME, "Galaxy S26 Ultra");
+        } catch (SecurityException e) {
+            Log.w("HyperFluid", "can't name the phone", e);
+        }
+    }
+
+    /** Once: our wallpaper instead of Google's, which can be there first. One that the user chose stays. */
+    private void ownWallpaper() {
+        var kept = getSharedPreferences("once", MODE_PRIVATE);
+        if (kept.getBoolean("wallpaper", false)) return;
+        var all = getSystemService(WallpaperManager.class);
+        try (var chosen = all.getWallpaperFile(WallpaperManager.FLAG_SYSTEM)) {
+            if (chosen == null && all.getWallpaperInfo() == null)
+                WallpaperManager.class.getMethod("setWallpaperComponent", ComponentName.class).invoke(all, new ComponentName(this, SystemWallpaper.class));
+            kept.edit().putBoolean("wallpaper", true).apply();
+        } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+            Log.w("HyperFluid", "can't set the wallpaper", e);
+        }
     }
 
     /** Once: turn the picture when the phone is turned. (Whoever switches that off later keeps it so.) */
