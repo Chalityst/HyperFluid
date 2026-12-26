@@ -40,6 +40,7 @@ enum Page {
     Dashboard,
     Processor,
     Graphics,
+    Model,
     General,
     Storage,
     Pc,
@@ -58,7 +59,9 @@ enum Act {
     Stop,
     Delete,
     Set(Instance),
-    Rename,
+    /// Keep what was changed, or not.
+    Save,
+    Undo,
     Create,
     OpenFolder(PathBuf),
     OpenLog,
@@ -74,6 +77,8 @@ struct Shown {
     running: Option<(u32, bool)>,
     /// Its window has closed, and it writes down what it has.
     stopping: bool,
+    /// Its window is closed, and it is paused.
+    kept: bool,
 }
 
 /// How much of the PC an instance used: each second's share of the whole
@@ -97,6 +102,8 @@ struct App {
     page: Page,
     /// The instance being made.
     draft: Instance,
+    /// The chosen one with changes that aren't saved yet.
+    edit: Option<Instance>,
     /// The name being typed.
     name: String,
     using: HashMap<PathBuf, Use>,
@@ -146,6 +153,7 @@ pub fn main() {
         threads,
         page: Page::Dashboard,
         draft: Instance::default(),
+        edit: None,
         name: String::new(),
         using: HashMap::new(),
         opened: HashSet::new(),
@@ -189,6 +197,15 @@ unsafe extern "system" fn window(h: Handle, m: u32, w: usize, l: isize) -> isize
         0x14 => return 1, // WM_ERASEBKGND: drawn whole
         0x05 => win::redraw(h),
         0x02 => unsafe { win::PostQuitMessage(0) },
+        0x10 => {
+            // WM_CLOSE
+            let Some(mut a) = APP.take() else { return 0 };
+            let go = a.settle(h);
+            APP.set(Some(a));
+            if go {
+                return unsafe { win::DefWindowProcW(h, m, w, l) };
+            }
+        }
         0x24 => {
             // WM_GETMINMAXINFO: the smallest size, its fourth point
             let k = win::scale(h);
@@ -242,7 +259,7 @@ unsafe extern "system" fn window(h: Handle, m: u32, w: usize, l: isize) -> isize
                 let typing = matches!(a.page, Page::New | Page::General);
                 match c {
                     '\r' if a.page == Page::New => act = Some(Act::Create),
-                    '\r' if typing => act = Some(Act::Rename),
+                    '\r' if typing => act = Some(Act::Save),
                     '\x1b' if a.chosen.is_some() => act = Some(Act::Go(Page::Dashboard)),
                     '\x08' if typing => _ = a.name.pop(),
                     c if typing && !c.is_control() && a.name.chars().count() < 40 => a.name.push(c),
@@ -265,32 +282,31 @@ fn perform(h: Handle, act: Act) {
     a.problem.clear();
     match act {
         Act::Choose(dir) => {
-            a.chosen = Some(dir);
+            if a.chosen.as_ref() != Some(&dir) {
+                if !a.settle(h) {
+                    APP.set(Some(a));
+                    return;
+                }
+                a.chosen = Some(dir);
+                a.forget();
+            }
             // (A page about the PC or a new instance isn't this one's.)
             let page = if matches!(a.page, Page::New | Page::Pc | Page::Settings) { Page::Dashboard } else { a.page };
             a.go(page);
         }
+        Act::Go(Page::New) if !a.settle(h) => {}
         Act::Go(p) => a.go(p),
         Act::Set(i) if a.page == Page::New => a.draft = i,
-        Act::Set(i) => {
-            if let Some(dir) = a.chosen.clone() {
-                a.keep(&dir, &i);
-            }
-        }
-        Act::Rename => {
-            if let Some((dir, mut i)) = a.current().map(|s| (s.dir.clone(), s.i.clone())) {
-                i.name = a.name.trim().into();
-                if a.name_fits(Some(&dir)) {
-                    a.keep(&dir, &i);
-                }
-            }
-        }
+        Act::Set(i) => a.edit = Some(i),
+        Act::Save => _ = a.save(),
+        Act::Undo => a.forget(),
         Act::Create => {
             if a.name_fits(None) {
                 a.draft.name = a.name.trim().into();
                 match a.home.create(&a.draft) {
                     Ok(dir) => {
                         a.chosen = Some(dir);
+                        a.forget();
                         a.refresh();
                         a.go(Page::Dashboard);
                     }
@@ -298,19 +314,25 @@ fn perform(h: Handle, act: Act) {
                 }
             }
         }
+        // (Not without what was just changed.)
+        Act::Start(_) if !a.settle(h) => {}
         Act::Start(desktop) => {
             if let Err(e) = a.start(desktop) {
                 a.problem = e;
             }
         }
         Act::Show => {
-            if let Some(w) = a.current().and_then(|s| s.running).and_then(|r| win::phone_window(r.0)) {
-                win::show_window(w);
+            if let Some((pid, _)) = a.current().and_then(|s| s.running) {
+                match (win::kept_window(pid), win::phone_window(pid)) {
+                    (Some(w), _) => win::wake_window(w, pid),
+                    (_, Some(w)) => win::show_window(w),
+                    _ => {}
+                }
             }
         }
         Act::Stop => {
             if let Some((dir, pid)) = a.current().and_then(|s| Some((s.dir.clone(), s.running?.0))) {
-                match win::phone_window(pid) {
+                match win::phone_window(pid).or(win::kept_window(pid)) {
                     Some(w) => win::close_window(w),
                     None if win::ask(h, "This instance is still starting. Stop it anyway?") => {
                         // (It may have ended, or opened, while being asked.)
@@ -448,17 +470,59 @@ impl App {
     }
 
     fn go(&mut self, p: Page) {
-        self.page = p;
+        let was = std::mem::replace(&mut self.page, p);
         if p == Page::New {
             let names: Vec<_> = self.list.iter().map(|s| s.i.name.clone()).collect();
             self.name = (1..).map(|n| if n == 1 { "Phone".to_string() } else { format!("Phone {n}") }).find(|n| config::check_name(n, &names).is_ok()).unwrap();
             self.draft = Instance::default().of_kind(self.settings.image.is_some() || self.settings.android.is_none(), self.classic_ram());
-        } else {
-            self.name = self.current().map(|s| s.i.name.clone()).unwrap_or_default();
+        } else if was == Page::New {
+            self.forget();
         }
         if let (Page::Dashboard | Page::Storage, Some(dir)) = (p, self.chosen.clone()) {
             self.count(dir);
         }
+    }
+
+    /// The chosen instance as it was last saved.
+    fn forget(&mut self) {
+        self.edit = None;
+        self.name = self.current().map(|s| s.i.name.clone()).unwrap_or_default();
+    }
+
+    /// The chosen instance with what was changed, if anything was.
+    fn changed(&self) -> Option<Instance> {
+        if self.page == Page::New {
+            return None;
+        }
+        let s = &self.current()?.i;
+        let i = Instance { name: self.name.trim().into(), ..self.edit.as_ref().unwrap_or(s).clone() };
+        (i != *s).then_some(i)
+    }
+
+    /// Save what was changed. False if that can't be.
+    fn save(&mut self) -> bool {
+        let (Some(i), Some(dir)) = (self.changed(), self.chosen.clone()) else { return true };
+        if !self.name_fits(Some(&dir)) {
+            return false;
+        }
+        if let Err(e) = config::save(&dir, &i) {
+            self.problem = format!("It could not be saved: {e}");
+            return false;
+        }
+        self.refresh();
+        self.forget();
+        true
+    }
+
+    /// Before leaving: ask about what isn't saved. False: stay.
+    fn settle(&mut self, h: Handle) -> bool {
+        if let Some(name) = self.changed().and(self.current()).map(|s| s.i.name.clone()) {
+            if win::ask(h, &format!("Save the changes to \"{name}\"?")) {
+                return self.save();
+            }
+            self.forget();
+        }
+        true
     }
 
     /// Count its files aside: there can be thousands.
@@ -485,11 +549,17 @@ impl App {
         let list = self.home.instances();
         let ran: Vec<_> = self.list.iter().filter(|s| s.running.is_some()).map(|s| s.dir.clone()).collect();
         let list = list.into_iter().map(|(dir, i)| (running(&dir).map(|p| (p, win::phone_window(p).is_some())), dir, i));
-        self.list = list.map(|(running, dir, i)| Shown { running, stopping: running.is_some_and(|r| !r.1 && self.opened.contains(&r.0)), dir, i }).collect();
+        self.list = list.map(|(running, dir, i)| {
+            let kept = running.is_some_and(|r| win::kept_window(r.0).is_some());
+            Shown { running, stopping: running.is_some_and(|r| !r.1 && !kept && self.opened.contains(&r.0)), kept, dir, i }
+        }).collect();
         self.list.iter().filter(|s| s.running.is_none() && ran.contains(&s.dir)).for_each(|s| self.count(s.dir.clone()));
-        self.opened = self.list.iter().filter_map(|s| s.running.filter(|r| r.1 || s.stopping)).map(|r| r.0).collect();
+        self.opened = self.list.iter().filter_map(|s| s.running.filter(|r| r.1 || s.stopping || s.kept)).map(|r| r.0).collect();
         if self.current().is_none() {
             self.chosen = self.list.first().map(|s| s.dir.clone());
+            if self.page != Page::New {
+                self.forget();
+            }
             match (&self.chosen, self.page) {
                 (_, Page::New | Page::Pc | Page::Settings) => {}
                 (Some(_), p) => self.go(p),
@@ -525,12 +595,6 @@ impl App {
                 }
             }
             u.memory = memory;
-        }
-    }
-
-    fn keep(&mut self, dir: &Path, i: &Instance) {
-        if let Err(e) = config::save(dir, i) {
-            self.problem = format!("It could not be saved: {e}");
         }
     }
 
@@ -610,8 +674,9 @@ impl App {
             Page::Settings => self.draw_settings(c, area),
             page => {
                 let Some(s) = self.current() else { return };
-                let (dir, i, run) = (s.dir.clone(), s.i.clone(), s.running);
-                let body = self.draw_head(c, area, &i, run);
+                let (dir, saved, run) = (s.dir.clone(), s.i.clone(), s.running);
+                let body = self.draw_head(c, area, &saved, run);
+                let i = self.edit.clone().unwrap_or(saved);
                 match page {
                     Page::Dashboard => self.draw_dashboard(c, body, &dir, &i, run),
                     Page::Processor => {
@@ -622,14 +687,16 @@ impl App {
                         let y = self.graphics(c, body, &i);
                         self.later(c, body.x, y, run.is_some());
                     }
+                    Page::Model => self.draw_models(c, body, &i, run),
                     Page::General => self.draw_general(c, body, &i, run),
                     _ => self.draw_storage(c, body, &dir, run),
                 }
             }
         }
         self.draw_foot(c);
+        self.draw_save(c);
         if !self.problem.is_empty() {
-            let r = rect(MENU + 28.0, c.h - FOOT - 56.0, c.w - MENU - 56.0, 42.0);
+            let r = rect(MENU + 28.0, c.h - FOOT - if self.changed().is_some() { 104.0 } else { 56.0 }, c.w - MENU - 56.0, 42.0);
             c.fill(r, 3.0, 0xff3d_1f2c);
             c.fill(rect(r.x, r.y, 3.0, r.h), 0.0, RED);
             c.text(&self.problem, rect(r.x + 18.0, r.y, r.w - 36.0, r.h), 13.0, false, TEXT, Align::Left);
@@ -645,6 +712,7 @@ impl App {
             let state = match s.running {
                 None => ("Off", DIM),
                 _ if s.stopping => ("Stopping", AMBER),
+                _ if s.kept => ("Paused", TEAL),
                 Some((_, false)) => ("Starting", AMBER),
                 Some((_, true)) => ("On", GREEN),
             };
@@ -673,7 +741,7 @@ impl App {
     fn draw_menu(&mut self, c: &Canvas) {
         c.fill(rect(0.0, TABS, MENU, c.h - TABS), 0.0, SIDE);
         let mut y = TABS + 26.0;
-        let instance = [('\u{e9d9}', "Dashboard", Page::Dashboard), ('\u{e950}', "Processor and memory", Page::Processor), ('\u{e7f4}', "Graphics and screen", Page::Graphics), ('\u{e70f}', "Name and mode", Page::General), ('\u{eda2}', "Storage", Page::Storage)];
+        let instance = [('\u{e9d9}', "Dashboard", Page::Dashboard), ('\u{e950}', "Processor and memory", Page::Processor), ('\u{e7f4}', "Graphics and screen", Page::Graphics), ('\u{e8ea}', "Phone model", Page::Model), ('\u{e70f}', "Name and mode", Page::General), ('\u{eda2}', "Storage", Page::Storage)];
         let program = [('\u{e977}', "This PC", Page::Pc), ('\u{e713}', "Settings", Page::Settings)];
         for (title, items) in [("INSTANCE", &instance[..]), ("PROGRAM", &program[..])] {
             if title == "INSTANCE" && self.list.is_empty() {
@@ -732,7 +800,9 @@ impl App {
             }
             Some((_, open)) => {
                 self.button(c, rect(right - 100.0, a.y + 2.0, 100.0, 32.0), "Stop", RED, false, Act::Stop);
-                if open {
+                if self.current().is_some_and(|s| s.kept) {
+                    self.button(c, rect(right - 230.0, a.y + 2.0, 120.0, 32.0), "Open", BLUE, true, Act::Show);
+                } else if open {
                     self.button(c, rect(right - 230.0, a.y + 2.0, 120.0, 32.0), "Show window", BLUE, true, Act::Show);
                 }
             }
@@ -759,7 +829,7 @@ impl App {
         }
         let (top, big, low) = match run {
             None => ("Turned off", gb(i.most_mb()), "when it starts".to_string()),
-            Some((_, open)) => (if open { "In use" } else if self.current().is_some_and(|s| s.stopping) { "Stopping" } else { "Starting" }, bytes(used), format!("of {}", gb(i.most_mb()))),
+            Some((_, open)) => (if self.current().is_some_and(|s| s.kept) { "Paused" } else if open { "In use" } else if self.current().is_some_and(|s| s.stopping) { "Stopping" } else { "Starting" }, bytes(used), format!("of {}", gb(i.most_mb()))),
         };
         c.text(top, rect(x - 70.0, y - 40.0, 140.0, 20.0), 12.5, false, SOFT, Align::Center);
         c.text(&big, rect(x - 70.0, y - 20.0, 140.0, 38.0), 26.0, true, if run.is_some() { TEXT } else { SOFT }, Align::Center);
@@ -965,11 +1035,60 @@ impl App {
 
     fn draw_general(&mut self, c: &Canvas, a: RectF, i: &Instance, run: Option<(u32, bool)>) {
         self.name_field(c, a.x, a.y, 380.0);
-        if self.name.trim() != i.name {
-            self.button(c, rect(a.x + 396.0, a.y + 34.0, 100.0, 32.0), "Rename", BLUE, true, Act::Rename);
+        let mut y = self.mode(c, rect(a.x, a.y + 94.0, a.w, 0.0), i);
+        if i.light {
+            c.text("When its window is closed", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
+            y += 30.0;
+            for (label, note, keep) in [("Pause it", "Opens again at once, with your apps as they were. It keeps its memory.", true), ("Turn it off", "Gives its memory back to the PC", false)] {
+                self.option(c, rect(a.x, y, a.w, 40.0), label, note, i.keep == keep, Instance { keep, ..i.clone() });
+                y += 48.0;
+            }
+            y += 8.0;
         }
-        let y = self.mode(c, rect(a.x, a.y + 94.0, a.w, 0.0), i);
         self.later(c, a.x, y, run.is_some());
+    }
+
+    fn draw_models(&mut self, c: &Canvas, a: RectF, i: &Instance, run: Option<(u32, bool)>) {
+        c.text("Which phone apps see: its name, and in phone mode its screen", rect(a.x, a.y - 4.0, a.w, 22.0), 13.0, false, SOFT, Align::Left);
+        let w = (a.w - 20.0) / 3.0;
+        for (k, m) in config::MODELS.iter().enumerate() {
+            let r = rect(a.x + (k % 3) as f32 * (w + 10.0), a.y + 30.0 + (k / 3) as f32 * 118.0, w, 108.0);
+            let to = Instance { model: m.id, ..i.clone() };
+            let on = i.model == m.id;
+            c.fill(r, 8.0, if on { mix(PANEL, BLUE, 0.35) } else if self.hot(r) { mix(PANEL, BLUE, 0.18) } else { PANEL });
+            if on {
+                c.outline(r, 8.0, TEAL, 1.4);
+            }
+            // The phone, in its shape.
+            let shape = Instance { desktop: false, ..to.clone() };
+            let (pw, ph) = shape.screen().split_once('@').and_then(|s| s.0.split_once('x')).and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))).unwrap_or((720.0, 1560.0));
+            let p = rect(r.x + 16.0, r.y + 20.0, 68.0 * pw / ph, 68.0);
+            c.blend(p, 5.0, mix(BLUE, PANEL, 0.2), mix(TEAL, PANEL, 0.3));
+            c.outline(p, 5.0, if on { TEXT } else { DIM }, 1.4);
+            let x = r.x + 74.0;
+            c.text(m.maker, rect(x, r.y + 17.0, w - 86.0, 20.0), 12.0, false, if on { TEAL } else { DIM }, Align::Left);
+            c.text(m.name, rect(x, r.y + 36.0, w - 82.0, 22.0), 14.0, true, TEXT, Align::Left);
+            c.text(m.model, rect(x, r.y + 60.0, w - 86.0, 20.0), 12.0, false, SOFT, Align::Left);
+            self.spots.push((r, Act::Set(to)));
+        }
+        self.later(c, a.x, a.y + 30.0 + 3.0 * 118.0 + 2.0, run.is_some());
+    }
+
+    /// The strip at the bottom while something isn't saved.
+    fn draw_save(&mut self, c: &Canvas) {
+        if self.changed().is_none() {
+            return;
+        }
+        let r = rect(MENU, c.h - FOOT - 52.0, c.w - MENU, 52.0);
+        // (What it covers can't be clicked.)
+        self.spots.retain(|s| s.0.y < r.y || s.0.x < MENU);
+        c.fill(r, 0.0, mix(SIDE, BLUE, 0.3));
+        c.fill(rect(r.x, r.y, r.w, 1.0), 0.0, BLUE);
+        c.fill(rect(r.x + 28.0, r.y + 22.0, 8.0, 8.0), 4.0, AMBER);
+        c.text("Changes are not saved yet", rect(r.x + 46.0, r.y, 300.0, r.h), 13.5, true, TEXT, Align::Left);
+        let right = r.x + r.w - 28.0;
+        self.button(c, rect(right - 110.0, r.y + 10.0, 110.0, 32.0), "Save", BLUE, true, Act::Save);
+        self.button(c, rect(right - 230.0, r.y + 10.0, 110.0, 32.0), "Undo", SOFT, false, Act::Undo);
     }
 
     fn draw_storage(&mut self, c: &Canvas, a: RectF, dir: &Path, run: Option<(u32, bool)>) {

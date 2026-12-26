@@ -117,6 +117,8 @@ struct Shared {
     signals: Mutex<Vec<(u32, u32)>>,
     /// The window was closed.
     closed: AtomicBool,
+    /// Android has started.
+    started: AtomicBool,
     /// Fence timelines to advance, and by how much.
     fences: Mutex<VecDeque<(u64, u32)>>,
 }
@@ -205,6 +207,7 @@ impl Devices {
             asleep: AtomicBool::new(false),
             signals: Default::default(),
             closed: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             fences: Default::default(),
         });
         let s = shared.clone();
@@ -215,6 +218,15 @@ impl Devices {
 
     pub fn closed(&self) -> bool {
         self.shared.closed.load(SeqCst)
+    }
+
+    /// The window is there again.
+    pub fn reopen(&self) {
+        self.shared.closed.store(false, SeqCst);
+    }
+
+    pub fn started(&self) -> bool {
+        self.shared.started.load(SeqCst)
     }
 
     /// End the renderer: the program must not end while it draws.
@@ -463,7 +475,9 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let mut senses: Option<(u32, crate::gpu::ConnRef, Arc<Pipe>)> = None;
     let mut felt = Instant::now();
     loop {
-        if let Some((id, c, pipe)) = senses.as_ref().filter(|_| felt.elapsed() > Duration::from_millis(10)) {
+        // (A kept phone takes nothing, and nobody sees it.)
+        let kept = crate::frame::KEPT.load(SeqCst);
+        if let Some((id, c, pipe)) = senses.as_ref().filter(|_| !kept && felt.elapsed() > Duration::from_millis(10)) {
             felt = Instant::now();
             let mut c = c.borrow_mut();
             c.feel();
@@ -521,7 +535,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             }
             // Windows drops what is drawn while the monitor sleeps, and a
             // quiet phone draws nothing new for long: show it once more.
-            if shown.0.elapsed() > Duration::from_secs(1) {
+            if !kept && shown.0.elapsed() > Duration::from_secs(1) {
                 let mut h = host.borrow_mut();
                 if h.frames == shown.1 {
                     crate::gles::post_again(&mut h);
@@ -598,6 +612,7 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
         }
         if !started && host.borrow().started {
             started = true;
+            g.started.store(true, SeqCst);
             println!("[hf] Android has started: {:.1} s, {} frames", begun.elapsed().as_secs_f64(), host.borrow().frames);
         }
         {

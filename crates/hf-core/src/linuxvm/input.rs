@@ -100,8 +100,8 @@ fn settings(kind: Kind, sysrq: bool) -> HashMap<[u8; 2], Vec<u8>> {
 
 pub fn start(ram: Ram, irq: Interrupter, sysrq: bool) -> Vec<(Arc<Virtio>, Feed)> {
     let kinds = [Kind::Touch, Kind::Keyboard, Kind::Mouse];
-    let n = if input::desktop() { 3 } else { 2 };
-    kinds[..n].iter().zip(SLOT..).map(|(&kind, slot)| device(kind, slot, ram, irq, sysrq || asked().is_some())).collect()
+    // (A phone has the mouse too, for apps made for one.)
+    kinds.iter().zip(SLOT..).map(|(&kind, slot)| device(kind, slot, ram, irq, sysrq || asked().is_some())).collect()
 }
 
 fn device(kind: Kind, slot: u8, ram: Ram, irq: Interrupter, sysrq: bool) -> (Arc<Virtio>, Feed) {

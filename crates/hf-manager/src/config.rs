@@ -13,6 +13,34 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The phones it can be: the word for `HF_DEVICE`, the maker, the name and
+/// model (as hf-core's `device.rs` has them), and its screen: fast, sharp.
+pub struct Model {
+    pub id: &'static str,
+    pub maker: &'static str,
+    pub name: &'static str,
+    pub model: &'static str,
+    screens: [&'static str; 2],
+}
+
+const fn model(id: &'static str, maker: &'static str, name: &'static str, model: &'static str, screens: [&'static str; 2]) -> Model {
+    Model { id, maker, name, model, screens }
+}
+
+const GALAXY: [&str; 2] = ["720x1560@280", "1080x2340@420"];
+
+pub const MODELS: [Model; 9] = [
+    model("s26ultra", "Samsung", "Galaxy S26 Ultra", "SM-S948B", GALAXY),
+    model("s25", "Samsung", "Galaxy S25", "SM-S931B", GALAXY),
+    model("s24ultra", "Samsung", "Galaxy S24 Ultra", "SM-S928B", GALAXY),
+    model("a55", "Samsung", "Galaxy A55", "SM-A556B", GALAXY),
+    model("tabs9", "Samsung", "Galaxy Tab S9", "SM-X710", ["800x1280@160", "1200x1920@240"]),
+    model("pixel9pro", "Google", "Pixel 9 Pro", "Pixel 9 Pro", ["720x1608@280", "1080x2408@420"]),
+    model("xiaomi14", "Xiaomi", "Xiaomi 14", "23127PN0CG", ["720x1600@280", "1080x2400@420"]),
+    model("oneplus12", "OnePlus", "OnePlus 12", "CPH2581", ["720x1584@280", "1080x2376@420"]),
+    model("generic", "Android", "Android's own", "as the image says", GALAXY),
+];
+
 pub const CORES: [u32; 4] = [1, 2, 4, 8];
 pub const RAM_MB: [u32; 5] = [2048, 4096, 6144, 8192, 12288];
 /// For light ones (the kernel's devices leave room for 3 GB).
@@ -37,6 +65,8 @@ pub enum Gpu {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instance {
     pub name: String,
+    /// Which phone it is: one of [`MODELS`].
+    pub model: &'static str,
     pub light: bool,
     pub cores: u32,
     pub ram_mb: u32,
@@ -44,11 +74,14 @@ pub struct Instance {
     pub desktop: bool,
     /// The full number of pixels, rather than fewer and faster.
     pub sharp: bool,
+    /// Closing its window only pauses it, so that it is there at once (light
+    /// ones only).
+    pub keep: bool,
 }
 
 impl Default for Instance {
     fn default() -> Self {
-        Instance { name: String::new(), light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, sharp: false }
+        Instance { name: String::new(), model: MODELS[0].id, light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, sharp: false, keep: true }
     }
 }
 
@@ -79,7 +112,7 @@ impl Instance {
             Gpu::Software => "software".into(),
             Gpu::Card(c) => format!("card:{c}"),
         };
-        format!("name={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\n", self.name, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, if self.sharp { "sharp" } else { "fast" })
+        format!("name={}\nmodel={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\nkeep={}\n", self.name, self.model, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, if self.sharp { "sharp" } else { "fast" }, if self.keep { "yes" } else { "no" })
     }
 
     /// (What is missing or unreadable keeps its default.)
@@ -93,6 +126,7 @@ impl Instance {
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             match k {
                 "name" => i.name = v.trim().into(),
+                "model" => i.model = MODELS.iter().find(|m| m.id == v).map_or(i.model, |m| m.id),
                 "cores" => i.cores = v.parse().ok().filter(|c| i.all_cores().contains(c)).unwrap_or(i.cores),
                 "ram_gb" => i.ram_mb = ram(v.parse::<u32>().ok().and_then(|g| g.checked_mul(1024)), &i),
                 "ram_mb" => i.ram_mb = ram(v.parse().ok(), &i),
@@ -105,17 +139,21 @@ impl Instance {
                 }
                 "mode" => i.desktop = v == "desktop",
                 "screen" => i.sharp = v == "sharp",
+                "keep" => i.keep = v != "no",
                 _ => {}
             }
         }
         i
     }
 
+    pub fn phone(&self) -> &'static Model {
+        MODELS.iter().find(|m| m.id == self.model).unwrap_or(&MODELS[0])
+    }
+
     /// Size and density of its screen, for `HF_SCREEN`.
     pub fn screen(&self) -> &'static str {
         match (self.desktop, self.sharp) {
-            (false, false) => "720x1560@280",
-            (false, true) => "1080x2340@420",
+            (false, sharp) => self.phone().screens[sharp as usize],
             (true, false) => "1440x810@120",
             (true, true) => "1920x1080@160",
         }
@@ -183,10 +221,16 @@ pub fn command(i: &Instance, dir: &Path, s: &Settings, card: Option<u64>) -> Res
     let mut env: Vec<(&str, OsString)> = vec![
         ("HF_DATA", dir.join("data").into()),
         ("HF_TITLE", i.name.clone().into()),
+        ("HF_DEVICE", i.model.into()),
         ("HF_SCREEN", i.screen().into()),
+        // (For when it is changed to the other mode in its window.)
+        (if i.desktop { "HF_SCREEN_PHONE" } else { "HF_SCREEN_DESKTOP" }, Instance { desktop: !i.desktop, ..i.clone() }.screen().into()),
         ("HF_MODE", if i.desktop { "desktop" } else { "phone" }.into()),
         ("HF_CPUS", i.cores.to_string().into()),
     ];
+    if i.light && i.keep {
+        env.push(("HF_KEEP", "1".into()));
+    }
     if let Some(a) = &s.angle {
         env.push(("HF_ANGLE_DIR", a.into()));
     }
@@ -276,7 +320,7 @@ mod tests {
     fn instances_are_kept() {
         let h = home("kept");
         assert!(h.instances().is_empty());
-        let a = Instance { name: "Work = play".into(), light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, sharp: true };
+        let a = Instance { name: "Work = play".into(), model: "pixel9pro", light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, sharp: true, keep: false };
         let b = Instance { name: "b".into(), ..Default::default() }.of_kind(true, 0);
         let dir = h.create(&a).unwrap();
         assert_ne!(h.create(&b).unwrap(), dir);
@@ -321,13 +365,16 @@ mod tests {
         assert_eq!(get("HF_GPU_CARD").unwrap(), "1234");
         assert_eq!((get("HF_SCREEN").unwrap(), get("HF_ANGLE_DIR").unwrap()), ("720x1560@280".into(), "C:/angle".into()));
         assert!(get("HF_DATA").unwrap().ends_with("data"));
+        assert_eq!((get("HF_DEVICE").unwrap(), get("HF_SCREEN_DESKTOP").unwrap()), ("s26ultra".into(), "1440x810@120".into()));
         let i = i.of_kind(true, 0);
         assert!(command(&i, &h.0, &s, Some(1)).is_err(), "no image");
         for f in ["kernel-ranchu", "ramdisk.img", "system.img", "encryptionkey.img"] {
             std::fs::write(root.join(f), "").unwrap();
         }
         s.image = Some(root);
-        let (args, _) = command(&i, &h.0, &s, Some(1)).unwrap();
+        let (args, env) = command(&i, &h.0, &s, Some(1)).unwrap();
+        assert!(env.iter().any(|e| e.0 == "HF_KEEP"));
+        assert!(!command(&Instance { keep: false, ..i.clone() }, &h.0, &s, Some(1)).unwrap().1.iter().any(|e| e.0 == "HF_KEEP"));
         assert_eq!((&args[0], &args[5..]), (&"linux".into(), &["--cpus", &light_cores().to_string(), "--mb", "1536"].map(OsString::from)[..]));
         std::fs::remove_dir_all(&h.0).unwrap();
     }

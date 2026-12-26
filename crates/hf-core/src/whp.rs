@@ -164,6 +164,7 @@ mod win {
         interrupt: unsafe extern "system" fn(Handle, *const [u64; 2], u32) -> Hresult,
         /// (Not in the first versions of the platform.)
         resume_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
+        suspend_time: Option<unsafe extern "system" fn(Handle) -> Hresult>,
         advise: Option<unsafe extern "system" fn(Handle, *const [u64; 2], u32, u32, *const c_void, u32) -> Hresult>,
     }
 
@@ -203,6 +204,10 @@ mod win {
                 get_regs: f!("WHvGetVirtualProcessorRegisters"),
                 set_regs: f!("WHvSetVirtualProcessorRegisters"),
                 interrupt: f!("WHvRequestInterrupt"),
+                suspend_time: {
+                    // SAFETY: as above; null becomes None.
+                    unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle) -> Hresult>>(GetProcAddress(dll, c"WHvSuspendPartitionTime".as_ptr() as *const u8)) }
+                },
                 resume_time: {
                     // SAFETY: as above; null becomes None.
                     unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn(Handle) -> Hresult>>(GetProcAddress(dll, c"WHvResumePartitionTime".as_ptr() as *const u8)) }
@@ -381,6 +386,12 @@ mod win {
         /// stands still until it first runs. False if this Windows can't.
         pub fn start_time(&self) -> bool {
             self.a.resume_time.is_some_and(|f| unsafe { f(self.part) } >= 0)
+        }
+
+        /// Let the partition's time stand still. None of its processors may
+        /// run. False if this Windows can't.
+        pub fn stop_time(&self) -> bool {
+            self.a.suspend_time.is_some_and(|f| unsafe { f(self.part) } >= 0)
         }
 
         /// Which processor this is.

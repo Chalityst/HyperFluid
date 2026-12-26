@@ -1,9 +1,9 @@
 package com.hyperfluid.shell;
 
+import android.app.AlarmManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
-import android.content.Intent;
 import android.net.Uri;
 import android.os.Environment;
 import android.os.Handler;
@@ -52,7 +52,7 @@ final class Pc {
             while (true) {
                 try (Socket s = call('W')) {
                     DataInputStream in = new DataInputStream(s.getInputStream());
-                    while (true) s.getOutputStream().write(take(app, in) ? 1 : 0);
+                    while (true) s.getOutputStream().write(take(app, in));
                 } catch (IOException e) {
                     Log.i(TAG, "no line to the PC: " + e);
                 }
@@ -79,10 +79,22 @@ final class Pc {
         }
     }
 
-    /** One file into Downloads. False if it can't be kept. */
-    private static boolean take(Context c, DataInputStream in) throws IOException {
+    /** The phone stood still for a while: set its clock. */
+    private static boolean clock(Context c, long now) {
+        try {
+            c.getSystemService(AlarmManager.class).setTime(now);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "can't set the clock", e);
+            return false;
+        }
+    }
+
+    /** One file into Downloads: what to answer (share.rs). */
+    private static int take(Context c, DataInputStream in) throws IOException {
         String name = in.readUTF();
         long left = in.readLong();
+        if (name.isEmpty()) return clock(c, left) ? 1 : 0;
         int dot = name.lastIndexOf('.');
         String type = dot < 0 ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.ROOT));
         ContentResolver all = c.getContentResolver();
@@ -126,22 +138,18 @@ final class Pc {
         } finally {
             if (!whole && uri != null) all.delete(uri, null, null);
         }
-        if (whole) tell(c, name, uri, type);
-        return whole;
-    }
-
-    private static void tell(Context c, String name, Uri uri, String type) {
-        new Handler(Looper.getMainLooper()).post(() -> {
-            Toast.makeText(c, name + " is in Downloads", Toast.LENGTH_LONG).show();
-            // An app: Android asks whether to install it.
-            if (!name.toLowerCase(Locale.ROOT).endsWith(".apk")) return;
-            try {
-                c.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION));
-            } catch (RuntimeException e) {
-                Log.w(TAG, "can't offer to install it", e);
-            }
-        });
+        if (!whole) return 0;
+        String said = name + " is in Downloads";
+        int answer = 1;
+        if (Install.isApp(name)) {
+            // Whoever sent it wants it there.
+            String problem = Install.now(c, uri);
+            answer = problem == null ? 2 : 3;
+            said = problem == null ? "Installed" : "Not installed: " + problem;
+        }
+        String line = said;
+        new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(c, line, Toast.LENGTH_LONG).show());
+        return answer;
     }
 
     /** Start again as a desktop, or a desktop as a phone. */

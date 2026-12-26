@@ -131,6 +131,8 @@ unsafe extern "system" {
     fn PostMessageW(h: Handle, m: u32, w: usize, l: isize) -> i32;
     fn IsWindowVisible(h: Handle) -> i32;
     fn SetForegroundWindow(h: Handle) -> i32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn GetPropW(h: Handle, name: *const u16) -> Handle;
     fn ShowWindow(h: Handle, cmd: i32) -> i32;
 }
 
@@ -661,26 +663,44 @@ pub fn end_process(pid: u32) {
 
 /// The visible phone window of a process.
 pub fn phone_window(pid: u32) -> Option<Handle> {
+    any_window(pid, |h| unsafe { IsWindowVisible(h) } != 0)
+}
+
+/// The window of a phone that is paused (it marks it; see hf-core's `frame`).
+pub fn kept_window(pid: u32) -> Option<Handle> {
+    any_window(pid, |h| !unsafe { GetPropW(h, wide("HyperFluidKept").as_ptr()) }.is_null())
+}
+
+fn any_window(pid: u32, fits: fn(Handle) -> bool) -> Option<Handle> {
     unsafe extern "system" fn see(h: Handle, p: isize) -> i32 {
         unsafe {
-            let want = &mut *(p as *mut (u32, Handle));
+            let want = &mut *(p as *mut (u32, Handle, fn(Handle) -> bool));
             let (mut pid, mut name) = (0, [0u16; 32]);
             GetWindowThreadProcessId(h, &mut pid);
             let n = GetClassNameW(h, name.as_mut_ptr(), 32) as usize;
-            if pid == want.0 && IsWindowVisible(h) != 0 && String::from_utf16_lossy(&name[..n]) == "HyperFluidDisplay" {
+            if pid == want.0 && want.2(h) && String::from_utf16_lossy(&name[..n]) == "HyperFluidDisplay" {
                 want.1 = h;
                 return 0;
             }
             1
         }
     }
-    let mut want: (u32, Handle) = (pid, null_mut());
+    let mut want = (pid, null_mut::<c_void>(), fits);
     unsafe { EnumWindows(see, &mut want as *mut _ as isize) };
     (!want.1.is_null()).then_some(want.1)
 }
 
+/// Turn the phone off (a plain WM_CLOSE may only pause it).
 pub fn close_window(h: Handle) {
-    unsafe { PostMessageW(h, 0x10, 0, 0) };
+    unsafe { PostMessageW(h, 0x10, 1, 0) };
+}
+
+/// Have a paused phone back; it may come to the front.
+pub fn wake_window(h: Handle, pid: u32) {
+    unsafe {
+        AllowSetForegroundWindow(pid);
+        PostMessageW(h, 0x8003, 0, 0);
+    }
 }
 
 pub fn show_window(h: Handle) {

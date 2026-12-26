@@ -80,6 +80,8 @@ const SHELL_PERMISSIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <privapp-permissions package="com.hyperfluid.shell">
         <permission name="android.permission.REAL_GET_TASKS" />
         <permission name="android.permission.WRITE_SECURE_SETTINGS" />
+        <permission name="android.permission.SET_TIME" />
+        <permission name="android.permission.INSTALL_PACKAGES" />
         <permission name="android.permission.SET_WALLPAPER_COMPONENT" />
         <permission name="android.permission.READ_WALLPAPER_INTERNAL" />
         <permission name="android.permission.PACKAGE_USAGE_STATS" />

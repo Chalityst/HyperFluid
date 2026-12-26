@@ -53,6 +53,7 @@ const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_PRESSURE: u16 = 0x3a;
 pub const KEY_BACK: u16 = 158;
+pub const KEY_ESC: u16 = 1;
 pub const KEY_HOMEPAGE: u16 = 172;
 /// The apps used last (Android's APP_SWITCH).
 pub const KEY_APPSELECT: u16 = 580;
@@ -94,6 +95,10 @@ pub enum Host {
     MouseLost,
     /// A Linux key code and whether it is down.
     Key(u16, bool),
+    /// The mouse itself, wherever its cursor is: steps, a button, the wheel.
+    Steps(i32, i32),
+    Press(u16, bool),
+    Turn(i32),
     /// The window lost the focus: nothing stays pressed.
     Release,
     Close,
@@ -228,6 +233,11 @@ pub fn set_gain(sdk: Option<u32>) {
             _ => 1.0,
         })
     });
+}
+
+/// See [`set_gain`].
+pub fn gain() -> f64 {
+    GAIN.with(Cell::get)
 }
 
 /// Events' times will be the guest's own.
@@ -411,6 +421,7 @@ impl Mouse {
             let done = match e {
                 Host::MouseMove(p) | Host::Button(_, _, p) | Host::Scroll(_, _, p) => self.go(p.pixel(), now),
                 Host::MouseLeave => self.leave(now),
+                Host::Steps(x, y) => self.step(x, y, now),
                 _ => true,
             };
             if !done {
@@ -420,6 +431,8 @@ impl Mouse {
             match e {
                 Host::Button(code, down, _) => self.button(code, down, now),
                 Host::Scroll(x, y, _) => self.scroll([x, y], now),
+                Host::Press(code, down) => self.button(code, down, now),
+                Host::Turn(n) => self.scroll([0, n], now),
                 Host::MouseLost => self.let_go(now),
                 _ => {}
             }
@@ -433,6 +446,19 @@ impl Mouse {
             return false;
         }
         self.moved = Some(now.host);
+        true
+    }
+
+    /// Steps as they come. (Where Android's pointer is then, nobody knows.)
+    fn step(&mut self, x: i32, y: i32, now: Now) -> bool {
+        let moves: Vec<_> = [(EV_REL, REL_X, x), (EV_REL, REL_Y, y)].into_iter().filter(|m| m.2 != 0).collect();
+        if !moves.is_empty() {
+            if !self.may_move(now) {
+                return false;
+            }
+            self.at = None;
+            self.emit(now, &moves);
+        }
         true
     }
 
@@ -698,7 +724,12 @@ pub fn deliver(now: Now) -> bool {
                         None => {}
                     }
                 }
-                Host::MouseMove(_) | Host::Button(..) | Host::Scroll(..) | Host::MouseLeave | Host::MouseLost => {
+                Host::MouseMove(_) | Host::Button(..) | Host::Scroll(..) | Host::MouseLeave | Host::MouseLost | Host::Steps(..) | Host::Press(..) | Host::Turn(_) => {
+                    let mut e = e;
+                    if let (Host::Steps(x, y), Some(&Host::Steps(a, b))) = (e, s.mouse.later.back()) {
+                        s.mouse.later.pop_back();
+                        e = Host::Steps(x + a, y + b);
+                    }
                     if let (Host::MouseMove(_), Some(Host::MouseMove(_))) = (e, s.mouse.later.back()) {
                         s.mouse.later.pop_back();
                     }

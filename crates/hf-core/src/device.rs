@@ -1,7 +1,7 @@
 //! The phone HyperFluid presents: its name and its screen.
 //!
-//! `HF_DEVICE` picks the profile: `s26ultra` (the default) or `generic` (the
-//! image's own identity on a 720x1280 screen). `HF_SCREEN=<w>x<h>@<dpi>`
+//! `HF_DEVICE` picks the profile, one of [`ALL`]: `s26ultra` (the default),
+//! `generic` (the image's own identity on a 720x1280 screen), ... `HF_SCREEN=<w>x<h>@<dpi>`
 //! sets another screen. `HF_MODE=desktop` (default `phone`) turns it into a
 //! desktop: a 1920x1080 landscape screen with apps in windows (see
 //! [`crate::desktop`]). A profile names the model; the build fingerprint
@@ -12,9 +12,10 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
-    /// Brand, manufacturer (as Android reports them) and model; empty for
+    /// Brand, manufacturer and model (as Android reports them); empty for
     /// the image's own.
     pub brand: &'static str,
+    pub maker: &'static str,
     pub model: &'static str,
     pub width: u32,
     pub height: u32,
@@ -23,12 +24,30 @@ pub struct Device {
     pub desktop: bool,
 }
 
-const GENERIC: Device = Device { brand: "", model: "", width: 720, height: 1280, dpi: 320, desktop: false };
+const GENERIC: Device = Device { brand: "", maker: "", model: "", width: 720, height: 1280, dpi: 320, desktop: false };
 
 /// Samsung Galaxy S26 Ultra: a 6.9" 1440x3120 panel, here at 1080x2340 (the
 /// same shape and layout with 56% of the pixels; the panel's own size is
 /// `HF_SCREEN=1440x3120@560`).
-const S26_ULTRA: Device = Device { brand: "samsung", model: "SM-S948B", width: 1080, height: 2340, dpi: 420, desktop: false };
+const S26_ULTRA: Device = phone("samsung", "samsung", "SM-S948B", 1080, 2340, 420);
+
+const fn phone(brand: &'static str, maker: &'static str, model: &'static str, width: u32, height: u32, dpi: u32) -> Device {
+    Device { brand, maker, model, width, height, dpi, desktop: false }
+}
+
+/// Every profile: its word for `HF_DEVICE`, its name, and the phone. Their
+/// screens have the real one's shape, with 1080 pixels across (a tablet: 1200).
+pub const ALL: [(&str, &str, Device); 9] = [
+    ("s26ultra", "Samsung Galaxy S26 Ultra", S26_ULTRA),
+    ("s25", "Samsung Galaxy S25", phone("samsung", "samsung", "SM-S931B", 1080, 2340, 420)),
+    ("s24ultra", "Samsung Galaxy S24 Ultra", phone("samsung", "samsung", "SM-S928B", 1080, 2340, 420)),
+    ("a55", "Samsung Galaxy A55", phone("samsung", "samsung", "SM-A556B", 1080, 2340, 420)),
+    ("tabs9", "Samsung Galaxy Tab S9", phone("samsung", "samsung", "SM-X710", 1200, 1920, 240)),
+    ("pixel9pro", "Google Pixel 9 Pro", phone("google", "Google", "Pixel 9 Pro", 1080, 2408, 420)),
+    ("xiaomi14", "Xiaomi 14", phone("Xiaomi", "Xiaomi", "23127PN0CG", 1080, 2400, 420)),
+    ("oneplus12", "OnePlus 12", phone("OnePlus", "OnePlus", "CPH2581", 1080, 2376, 420)),
+    ("generic", "Android's own", GENERIC),
+];
 
 pub fn current() -> &'static Device {
     static D: OnceLock<Device> = OnceLock::new();
@@ -45,9 +64,8 @@ pub fn current() -> &'static Device {
 
 fn choose(name: Option<&str>, screen: Option<&str>, mode: Option<&str>) -> Result<Device, String> {
     let mut d = match name {
-        None | Some("s26ultra") => S26_ULTRA,
-        Some("generic") => GENERIC,
-        Some(n) => return Err(format!("no device profile {n:?} (s26ultra, generic)")),
+        None => S26_ULTRA,
+        Some(n) => ALL.iter().find(|d| d.0 == n).map(|d| d.2).ok_or_else(|| format!("no device profile {n:?} ({})", ALL.map(|d| d.0).join(", ")))?,
     };
     match mode {
         None | Some("phone") => {}
@@ -114,7 +132,7 @@ impl Device {
         }
         if !self.brand.is_empty() {
             for part in ["", "product.", "odm.", "vendor.", "system_ext.", "system."] {
-                for (k, v) in [("brand", self.brand), ("manufacturer", self.brand), ("model", self.model)] {
+                for (k, v) in [("brand", self.brand), ("manufacturer", self.maker), ("model", self.model)] {
                     s += &format!("ro.product.{part}{k}={v}\n");
                 }
             }
@@ -158,6 +176,8 @@ mod tests {
             assert!(choose(None, Some(bad), None).is_err(), "{bad}");
         }
         assert!(choose(Some("s99"), None, None).is_err());
+        let p = choose(Some("pixel9pro"), None, None).unwrap().props(None);
+        assert!(p.contains("ro.product.brand=google\n") && p.contains("ro.product.manufacturer=Google\n"));
     }
 
     #[test]

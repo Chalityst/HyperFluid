@@ -19,6 +19,12 @@ type Handle = *mut c_void;
 pub static LIGHT: AtomicBool = AtomicBool::new(false);
 /// Start it again once it is off.
 pub static AGAIN: AtomicBool = AtomicBool::new(false);
+/// Closing the window really ends the phone, rather than keeping it ready.
+pub static QUIT: AtomicBool = AtomicBool::new(false);
+/// The manager wants the kept phone's window back.
+pub static WAKE: AtomicBool = AtomicBool::new(false);
+/// The phone is kept: its window is hidden, and it stands still.
+pub static KEPT: AtomicBool = AtomicBool::new(false);
 /// Where the key mapping is kept.
 pub static MAP_FILE: OnceLock<PathBuf> = OnceLock::new();
 static TOP: AtomicUsize = AtomicUsize::new(0);
@@ -42,10 +48,18 @@ pub fn end(again: bool) -> bool {
         return false;
     }
     AGAIN.store(again, Relaxed);
+    QUIT.store(true, Relaxed);
     if again {
         say("Restarting");
     }
     unsafe { PostMessageW(h, 0x10, 0, 0) != 0 } // WM_CLOSE
+}
+
+/// Take the window off the screen, from any thread. The manager sees by a
+/// mark on it that the phone is kept, and sends it [`BACK`] to have it again.
+pub fn hide() {
+    let h = TOP.load(Relaxed) as Handle;
+    unsafe { PostMessageW(h, HIDE, 0, 0) };
 }
 
 /// Where to save a picture of the screen, if one was asked for.
@@ -62,12 +76,14 @@ pub fn shot() -> Option<PathBuf> {
 
 const TITLE: f32 = 46.0;
 const PAD: f32 = 8.0;
-const BAR: f32 = 48.0;
+/// The strip of tools at the right, and Android's own buttons below.
+const BAR: f32 = 38.0;
+const NAV: f32 = 40.0;
 /// The dark rim around the screen.
 const RIM: f32 = 6.0;
 pub const RIM_COLOR: u32 = 0x121013;
 /// What the frame adds to the screen's size.
-pub const EXTRA: (i32, i32) = ((PAD + RIM + RIM + PAD + BAR + PAD) as i32, (TITLE + RIM + RIM + PAD) as i32);
+pub const EXTRA: (i32, i32) = ((PAD + RIM + RIM + PAD + BAR + PAD) as i32, (TITLE + RIM + RIM + PAD + NAV + PAD) as i32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Btn {
@@ -78,6 +94,7 @@ enum Btn {
     Shake,
     Turn,
     Keys,
+    Mouse,
     Mode,
     Menu,
     Minimize,
@@ -95,6 +112,7 @@ impl Btn {
             Btn::Shake => Icon::Shake,
             Btn::Turn => Icon::Turn,
             Btn::Keys => Icon::Keys,
+            Btn::Mouse => Icon::Mouse,
             Btn::Mode if input::desktop() => Icon::Phone,
             Btn::Mode => Icon::Desktop,
             Btn::Menu => Icon::More,
@@ -110,10 +128,11 @@ impl Btn {
             Btn::Back => "Back",
             Btn::Home => "Home",
             Btn::Recent => "Recent apps",
-            Btn::Send => "Send files to the phone",
+            Btn::Send => "Install an app or send files",
             Btn::Shake => "Shake",
             Btn::Turn => "Rotate",
             Btn::Keys => "Keys as touch: on or off",
+            Btn::Mouse => "Mouse and keyboard for games",
             Btn::Mode if input::desktop() => "Phone mode",
             Btn::Mode => "Desktop mode",
             Btn::Menu => "More",
@@ -132,7 +151,7 @@ impl Btn {
 }
 
 /// The bar's buttons, in groups.
-fn groups(light: bool, desktop: bool) -> [Vec<Btn>; 3] {
+fn groups(light: bool, desktop: bool) -> [Vec<Btn>; 2] {
     let mut tools = Vec::new();
     if light {
         tools.push(Btn::Send);
@@ -145,18 +164,19 @@ fn groups(light: bool, desktop: bool) -> [Vec<Btn>; 3] {
         tools.push(Btn::Keys);
     }
     if light {
+        tools.push(Btn::Mouse);
         tools.push(Btn::Mode);
     }
-    [vec![Btn::Back, Btn::Home, Btn::Recent], tools, vec![Btn::Menu]]
+    [tools, vec![Btn::Menu]]
 }
 
 struct Layout {
     /// Android's screen.
     screen: Area,
     bar: Area,
+    /// Back, home and recent apps, below the screen.
+    nav: Area,
     buttons: Vec<(Btn, Area)>,
-    /// Heights of the lines between groups.
-    lines: Vec<f32>,
 }
 
 fn layout(w: f32, h: f32, shape: (u32, u32), light: bool, desktop: bool) -> Layout {
@@ -165,30 +185,33 @@ fn layout(w: f32, h: f32, shape: (u32, u32), light: bool, desktop: bool) -> Layo
     let screen = Area::new(PAD + RIM + x as f32, TITLE + RIM + y as f32, sw as f32, sh as f32);
     let bar = Area::new(w - PAD - BAR, TITLE, BAR, h - TITLE - PAD);
     let mut buttons = Vec::new();
-    let mut lines = Vec::new();
     let groups = groups(light, desktop);
     let n = groups.iter().map(Vec::len).sum::<usize>() as f32;
-    let gap = 13.0;
-    let step = ((bar.h - 8.0 - 2.0 * gap) / n).min(44.0);
-    let size = (step - 4.0).clamp(20.0, 40.0);
+    let step = ((bar.h - 12.0) / n).min(36.0);
+    let size = (step - 4.0).clamp(18.0, 32.0);
     let mut at = bar.y + 4.0;
     for (i, g) in groups.iter().enumerate() {
-        if i == 2 {
+        if i == 1 {
             // (The menu is at the bottom.)
             at = bar.y + bar.h - 4.0 - step;
-        } else if i > 0 {
-            lines.push(at + gap / 2.0);
-            at += gap;
         }
         for b in g {
             buttons.push((*b, Area::new(bar.x + (BAR - size) / 2.0, at + (step - size) / 2.0, size, size)));
             at += step;
         }
     }
+    // (As wide as the screen, where Android has them too.)
+    let rim = screen.grown(RIM);
+    let nav = Area::new(rim.x, rim.y + rim.h + PAD, rim.w, NAV);
+    let each = (nav.w / 3.0).min(110.0);
+    for (i, b) in [Btn::Back, Btn::Home, Btn::Recent].into_iter().enumerate() {
+        let x = nav.x + nav.w / 2.0 + (i as f32 - 1.5) * each;
+        buttons.push((b, Area::new(x + 3.0, nav.y + 4.0, each - 6.0, NAV - 8.0)));
+    }
     for (i, b) in [Btn::Close, Btn::Maximize, Btn::Minimize].into_iter().enumerate() {
         buttons.push((b, Area::new(w - PAD - 36.0 * (i + 1) as f32, 6.0, 34.0, 34.0)));
     }
-    Layout { screen, bar, buttons, lines }
+    Layout { screen, bar, nav, buttons }
 }
 
 /// The display's size as it is turned now.
@@ -290,6 +313,8 @@ thread_local! {
         hot: None, down: None, row: None, sure: None, glass: false, pinned: false, active: true, before: (0, 0), chosen: None, drag: false, next: 0,
     }) };
     static KEYS: RefCell<Map> = RefCell::default();
+    /// The app has the mouse; the parts of steps still to go.
+    static GAME: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
     static NAME: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
@@ -400,11 +425,15 @@ unsafe extern "system" {
     fn DestroyWindow(h: Handle) -> i32;
     fn DefWindowProcW(h: Handle, m: u32, w: usize, l: isize) -> isize;
     fn PostMessageW(h: Handle, m: u32, w: usize, l: isize) -> i32;
+    fn SetPropW(h: Handle, name: *const u16, v: Handle) -> i32;
+    fn RemovePropW(h: Handle, name: *const u16) -> Handle;
+    fn SetForegroundWindow(h: Handle) -> i32;
     fn GetClientRect(h: Handle, r: *mut Rect) -> i32;
     fn GetWindowRect(h: Handle, r: *mut Rect) -> i32;
     fn SetWindowPos(h: Handle, after: Handle, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32;
     fn ShowWindow(h: Handle, cmd: i32) -> i32;
     fn IsZoomed(h: Handle) -> i32;
+    fn IsWindowVisible(h: Handle) -> i32;
     fn InvalidateRect(h: Handle, r: *const Rect, erase: i32) -> i32;
     fn BeginPaint(h: Handle, p: *mut Paint) -> Handle;
     fn EndPaint(h: Handle, p: *const Paint) -> i32;
@@ -463,6 +492,10 @@ unsafe extern "system" {
 }
 
 const REPAINT: u32 = 0x8001;
+/// (The manager's `win.rs` knows this number, and the mark's name.)
+const BACK: u32 = 0x8003;
+const HIDE: u32 = 0x8004;
+const MARK: &str = "HyperFluidKept";
 const TIP_TIMER: usize = 1;
 const SAID_TIMER: usize = 2;
 
@@ -630,14 +663,14 @@ fn draw_top(h: Handle, w: i32, hh: i32) -> Canvas {
     // The bar.
     c.fill(l.bar, 14.0, Ink(WHITE, 0.055));
     c.outline(l.bar, 14.0, 1.0, Ink(WHITE, 0.1));
-    for y in &l.lines {
-        c.line(&[(l.bar.x + 13.0, *y), (l.bar.x + BAR - 13.0, *y)], 1.0, Ink(WHITE, 0.16));
-    }
+    c.fill(l.nav, 14.0, Ink(WHITE, 0.055));
+    c.outline(l.nav, 14.0, 1.0, Ink(WHITE, 0.1));
     let zoomed = unsafe { IsZoomed(h) } != 0;
     for (b, a) in &l.buttons {
         let (hot, down) = (n.hot == Some(*b), n.down == Some(*b));
         let on = match b {
             Btn::Keys => KEYS.with_borrow(|k| k.on),
+            Btn::Mouse => GAME.get().is_some(),
             Btn::Turn => input::turned() != 0,
             Btn::Menu => !n.menu.is_null(),
             _ => false,
@@ -650,7 +683,7 @@ fn draw_top(h: Handle, w: i32, hh: i32) -> Canvas {
             c.fill(*a, 10.0, ink);
         }
         let small = matches!(b, Btn::Close | Btn::Maximize | Btn::Minimize);
-        c.icon(b.icon(zoomed), *a, if small { 14.0 } else { (a.w * 0.52).min(21.0) }, if on { Ink(0xbcd0ff, 1.0) } else { Ink(WHITE, if hot { 1.0 } else { 0.82 * bright }) });
+        c.icon(b.icon(zoomed), *a, if small { 14.0 } else { (a.h * 0.58).min(19.0) }, if on { Ink(0xbcd0ff, 1.0) } else { Ink(WHITE, if hot { 1.0 } else { 0.82 * bright }) });
     }
     c
 }
@@ -887,6 +920,7 @@ fn press(b: Btn) {
                 say(if KEYS.with_borrow(|k| k.on) { "Keys as touch: on" } else { "Keys as touch: off" });
             }
         }
+        Btn::Mouse => play(true),
         // The menu asks whether to restart.
         Btn::Mode => {
             open_menu();
@@ -927,10 +961,14 @@ fn choose(i: Item) {
         }
         Item::Mode => {
             AGAIN.store(true, Relaxed);
+            QUIT.store(true, Relaxed);
             say("Restarting");
             input::post(Host::Close);
         }
-        Item::Off => input::post(Host::Close),
+        Item::Off => {
+            QUIT.store(true, Relaxed);
+            input::post(Host::Close);
+        }
         Item::Line => {}
     }
 }
@@ -1071,16 +1109,34 @@ unsafe extern "system" fn top_proc(h: Handle, m: u32, w: usize, l: isize) -> isi
             unsafe { SetTimer(h, SAID_TIMER, 5100, std::ptr::null_mut()) };
             redraw(h);
         }
+        HIDE => unsafe {
+            SetPropW(h, wide(MARK).as_ptr(), 1 as Handle);
+            ShowWindow(h, 0);
+        },
+        BACK => unsafe {
+            if !RemovePropW(h, wide(MARK).as_ptr()).is_null() {
+                WAKE.store(true, Relaxed);
+                if std::env::var("HF_DISPLAY").map_or(true, |v| v != "0") {
+                    ShowWindow(h, 5);
+                    SetForegroundWindow(h);
+                }
+            }
+        },
         0x233 => dropped(w as Handle), // WM_DROPFILES
         0x08 => {
             // WM_KILLFOCUS
             close_menu();
+            play(false);
             stop_looking();
             KEYS.with_borrow_mut(Map::let_go);
             return unsafe { crate::hostgl::screen_message(n.screen, m, w, l) };
         }
         // The keys, the wheel, scripts and the end are the screen's.
         0x10 | 0x100 | 0x101 | 0x104 | 0x105 | 0x20a | 0x20e | 0x8000 if !n.screen.is_null() => {
+            // (WM_CLOSE with a 1: the manager's Stop.)
+            if m == 0x10 && w == 1 {
+                QUIT.store(true, Relaxed);
+            }
             // (Alt+F4 is Windows'.)
             if m == 0x104 && w == 0x73 {
                 return unsafe { DefWindowProcW(h, m, w, l) };
@@ -1114,7 +1170,7 @@ fn open_tip() {
     let Some(b) = n.hot.filter(|_| n.menu.is_null()) else { return };
     let Some((_, a)) = places(n.top).buttons.into_iter().find(|x| x.0 == b) else { return };
     let w = 22 + b.tip().len() as i32 * 7;
-    let mut p = [a.x as i32 - w - 8, (a.y + a.h / 2.0) as i32 - 14];
+    let mut p = if b.key().is_some() { [(a.x + a.w / 2.0) as i32 - w / 2, a.y as i32 - 36] } else { [a.x as i32 - w - 8, (a.y + a.h / 2.0) as i32 - 14] };
     unsafe { ClientToScreen(n.top, &mut p) };
     let t = popup((p[0], p[1]), (w, 28), "HyperFluidTip");
     set(|n| n.tip = t);
@@ -1195,8 +1251,18 @@ fn follow_look(was: bool) {
     if is == was {
         return;
     }
+    hold_mouse(is);
+    say(if is { "The mouse looks around" } else { "The mouse is free" });
+}
+
+/// Keep the cursor over the screen, out of sight; or let it go.
+fn hold_mouse(hold: bool) {
     unsafe {
-        if is {
+        // (Not the user's cursor, for a window that isn't there.)
+        if IsWindowVisible(NOW.get().top) == 0 {
+            return;
+        }
+        if hold {
             let n = NOW.get();
             let (w, h) = inner(n.screen);
             let mut p = [0, 0];
@@ -1205,13 +1271,67 @@ fn follow_look(was: bool) {
             let m = middle();
             SetCursorPos(m[0], m[1]);
             SetCursor(std::ptr::null_mut());
-            say("The mouse looks around");
         } else {
             ClipCursor(std::ptr::null());
             SetCursor(LoadCursorW(std::ptr::null_mut(), 32512));
-            say("The mouse is free");
         }
     }
+}
+
+/// The app has the PC's mouse and keyboard themselves, or no more: every
+/// motion, however far, and Escape as Escape. (Apps made for a mouse take
+/// it over when they want; for others Android shows its pointer.)
+fn play(on: bool) {
+    if on == GAME.get().is_some() || (on && !NOW.get().editor.is_null()) {
+        return;
+    }
+    stop_looking();
+    KEYS.with_borrow_mut(Map::let_go);
+    input::post(Host::Release);
+    GAME.set(on.then_some((0.0, 0.0)));
+    hold_mouse(on);
+    say(if on { "Right Ctrl gives the mouse back" } else { "The mouse is free" });
+    redraw(NOW.get().top);
+}
+
+/// What the game's mouse gets of a message.
+fn game_mouse(m: u32, w: usize, l: isize, rest: (f32, f32)) {
+    let side = if w >> 16 & 1 != 0 { input::BTN_SIDE } else { input::BTN_EXTRA };
+    let (button, down) = match m {
+        0x200 => {
+            let (w, h) = inner(NOW.get().screen);
+            let p = point(l);
+            let (dx, dy) = (p.0 - (w / 2) as f32, p.1 - (h / 2) as f32);
+            if (dx, dy) != (0.0, 0.0) {
+                // (As far as the hand would move the PC's cursor there.)
+                let k = shape().0 as f32 / w.max(1) as f32 / input::gain() as f32;
+                let (x, y) = (dx * k + rest.0, dy * k + rest.1);
+                GAME.set(Some((x.fract(), y.fract())));
+                input::post(Host::Steps(x as i32, y as i32));
+                let m = middle();
+                unsafe {
+                    if IsWindowVisible(NOW.get().top) != 0 {
+                        SetCursorPos(m[0], m[1]);
+                    }
+                }
+            }
+            return;
+        }
+        0x20 => {
+            unsafe { SetCursor(std::ptr::null_mut()) };
+            return;
+        }
+        0x201 | 0x203 => (input::BTN_LEFT, true),
+        0x202 => (input::BTN_LEFT, false),
+        0x204 | 0x206 => (input::BTN_RIGHT, true),
+        0x205 => (input::BTN_RIGHT, false),
+        0x207 | 0x209 => (input::BTN_MIDDLE, true),
+        0x208 => (input::BTN_MIDDLE, false),
+        0x20b | 0x20d => (side, true),
+        0x20c => (side, false),
+        _ => return,
+    };
+    input::post(Host::Press(button, down));
 }
 
 fn stop_looking() {
@@ -1231,6 +1351,16 @@ pub fn key(code: u16, down: bool) -> bool {
         }
         return true;
     }
+    if GAME.get().is_some() {
+        const RIGHT_CTRL: u16 = 97;
+        match code {
+            RIGHT_CTRL if down => play(false),
+            RIGHT_CTRL => {}
+            input::KEY_BACK => input::post(Host::Key(input::KEY_ESC, down)),
+            _ => input::post(Host::Key(code, down)),
+        }
+        return true;
+    }
     let was = KEYS.with_borrow(Map::looking);
     let Some(events) = KEYS.with_borrow_mut(|k| k.key(code, down, aspect())) else { return false };
     give(events);
@@ -1239,7 +1369,11 @@ pub fn key(code: u16, down: bool) -> bool {
 }
 
 /// The mouse over the screen, before Android gets it. True if used.
-pub fn mouse(m: u32, _w: usize, l: isize) -> bool {
+pub fn mouse(m: u32, w: usize, l: isize) -> bool {
+    if let Some(rest) = GAME.get() {
+        game_mouse(m, w, l, rest);
+        return true;
+    }
     if matches!(m, 0x201 | 0x204 | 0x207) {
         close_menu();
     }
@@ -1502,6 +1636,10 @@ unsafe extern "system" fn editor_proc(h: Handle, m: u32, w: usize, l: isize) -> 
 /// The wheel, while the editor is open (Windows gives it to the window with
 /// the focus).
 pub fn wheel(w: usize, l: isize) -> bool {
+    if GAME.get().is_some() {
+        input::post(Host::Turn((w >> 16) as i16 as i32));
+        return true;
+    }
     let e = NOW.get().editor;
     if e.is_null() {
         return false;
@@ -1526,6 +1664,8 @@ mod tests {
                 assert!(l.buttons[..i].iter().all(|o| !o.1.has(cx, cy)) && !l.screen.has(cx, cy), "{b:?} is covered");
             }
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Shake), light);
+            let below = |b: &(Btn, Area)| b.1.y > l.screen.y + l.screen.h;
+            assert!(l.buttons.iter().all(|b| b.0.key().is_none() || below(b)));
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Mode), light);
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Turn), light && !desktop);
         }

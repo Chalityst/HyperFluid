@@ -14,7 +14,7 @@
 
 use crate::whp::{reg, HostMem, Value, Vm, MAP_R, MAP_W, MAP_X};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::Mutex;
 
 mod goldfish;
@@ -253,6 +253,7 @@ static SAVED: AtomicBool = AtomicBool::new(false);
 
 /// Have Linux write everything down, and wait for it (10 s at most).
 fn save(keyboard: &input::Feed) {
+    SAVED.store(false, Relaxed);
     // (Key 5: let it say so. Then S.)
     keyboard.sysrq(6);
     keyboard.sysrq(31);
@@ -263,6 +264,68 @@ fn save(keyboard: &input::Feed) {
     if !SAVED.load(Relaxed) {
         println!("[hf] Linux didn't say that it had saved everything");
     }
+}
+
+/// Keeps the processors standing still between two instructions.
+#[derive(Default)]
+struct Hold {
+    on: AtomicBool,
+    /// How many stand.
+    still: AtomicU32,
+}
+
+impl Hold {
+    /// A processor is between instructions: stay there while told to.
+    fn here(&self, off: &AtomicBool) {
+        if self.on.load(SeqCst) {
+            self.still.fetch_add(1, SeqCst);
+            while self.on.load(SeqCst) && !off.load(Relaxed) {
+                std::thread::park_timeout(std::time::Duration::from_secs(1));
+            }
+            self.still.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+/// Is a phone whose window is closed kept, to be there at once when it is
+/// wanted again (`HF_KEEP=1`)?
+fn keeps() -> bool {
+    std::env::var("HF_KEEP").is_ok_and(|v| v == "1") && crate::frame::LIGHT.load(Relaxed)
+}
+
+/// Keep the phone until it is wanted, or is to end: its window is hidden,
+/// its files are safe on the disk, and its processors and its time stand.
+fn keep(vm: &Vm, cpus: u32, hold: &Hold, keyboard: &input::Feed, wake: impl Fn(), off: &AtomicBool) {
+    use crate::frame::{KEPT, QUIT, WAKE};
+    let begun = std::time::Instant::now();
+    let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let wanted = || WAKE.load(Relaxed) || QUIT.load(Relaxed) || off.load(Relaxed);
+    crate::frame::hide();
+    // (The PC may be turned off while it stands.)
+    save(keyboard);
+    if !wanted() {
+        hold.on.store(true, SeqCst);
+        while hold.still.load(SeqCst) < cpus && !off.load(Relaxed) {
+            (0..cpus).for_each(|i| vm.processor(i).canceler().cancel());
+            nap(1);
+        }
+        KEPT.store(true, SeqCst);
+        let stopped = vm.stop_time();
+        println!("[hf] kept, after {} ms{}", begun.elapsed().as_millis(), if stopped { "" } else { " (its time goes on)" });
+        let t = std::time::Instant::now();
+        while !wanted() {
+            nap(15);
+        }
+        if stopped {
+            vm.start_time();
+        }
+        KEPT.store(false, SeqCst);
+        hold.on.store(false, SeqCst);
+        wake();
+        println!("[hf] goes on, after {:.1} s", t.elapsed().as_secs_f64());
+        share::clock();
+    }
+    WAKE.store(false, Relaxed);
 }
 
 /// What the processors share: the serial port and the I/O APIC.
@@ -393,9 +456,10 @@ fn light_processors() -> u32 {
 }
 
 /// One processor, until the computer is off.
-fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, gold: &goldfish::Devices, off: &AtomicBool) -> Result<(), String> {
+fn processor(vm: &Vm, dev: &Mutex<Devices>, bus: &pci::Bus, gold: &goldfish::Devices, hold: &Hold, off: &AtomicBool) -> Result<(), String> {
     let mut c = Box::new([0u64; 32]);
     while !off.load(Relaxed) {
+        hold.here(off);
         vm.run_raw(&mut c)?;
         // SAFETY: plain bytes of the same array.
         let b: [u8; 256] = unsafe { std::mem::transmute(*c) };
@@ -650,20 +714,31 @@ pub fn main(args: &[String]) -> Result<(), String> {
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));
     let bus = pci::Bus::new(devices, goldfish::Space::new(memory));
-    let off = AtomicBool::new(false);
+    let (off, hold) = (AtomicBool::new(false), Hold::default());
     let end = std::thread::scope(|s| {
         let all: Vec<_> = (0..a.cpus)
             .map(|i| {
-                let (vm, dev, bus, gold, off) = (vm.processor(i), &dev, &bus, &gold, &off);
+                let (vm, dev, bus, gold, hold, off) = (vm.processor(i), &dev, &bus, &gold, &hold, &off);
                 s.spawn(move || {
-                    let r = processor(&vm, dev, bus, gold, off);
+                    let r = processor(&vm, dev, bus, gold, hold, off);
                     off.store(true, Relaxed);
                     r
                 })
             })
             .collect();
-        while !off.load(Relaxed) && !gold.closed() && started.elapsed().as_secs() < a.seconds {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        while !off.load(Relaxed) && started.elapsed().as_secs() < a.seconds {
+            if !gold.closed() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            if !keeps() || !gold.started() || crate::frame::QUIT.load(Relaxed) {
+                break;
+            }
+            keep(&vm, a.cpus, &hold, &keyboard, || all.iter().for_each(|t| t.thread().unpark()), &off);
+            if crate::frame::QUIT.load(Relaxed) {
+                break;
+            }
+            gold.reopen();
         }
         if a.phone && !off.load(Relaxed) {
             // What Linux hasn't written to the disk yet would be lost.

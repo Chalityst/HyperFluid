@@ -234,7 +234,7 @@ mod win {
     }
 
     unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
-        if matches!(m, 0x20 | 0x200..=0x209) && crate::frame::mouse(m, w, l) {
+        if matches!(m, 0x20 | 0x200..=0x209 | 0x20b..=0x20d) && crate::frame::mouse(m, w, l) {
             return 1;
         }
         if m == 0x20a && crate::frame::wheel(w, l) {

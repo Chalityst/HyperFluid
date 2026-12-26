@@ -8,7 +8,10 @@
 //! After the secret comes what it wants:
 //! - `W`: files from the PC, as they are sent: the name's length (2 bytes,
 //!   big-endian as all numbers), the name, the size (8), the contents. The
-//!   phone answers each with 1 (kept) or 0.
+//!   phone answers each with 1 (kept), 0, or for an app 2 (installed)
+//!   or 3 (kept, but not installed). An empty name is no file: then
+//!   comes the PC's time (8; milliseconds since 1970), after the phone stood
+//!   still for a while.
 //! - `S`: to give the PC a file: the name as above, then pieces, each with
 //!   its length (4), and 0 at the end. The answer is 1 or 0. It goes to
 //!   Downloads, HyperFluid, and is marked as one from outside; nothing here
@@ -31,12 +34,14 @@ pub const PORT: u16 = 4010;
 pub const SECRET: (&str, &[u8]) = ("etc/hyperfluid/pc", b"u:object_r:cache_file:s0\0");
 
 static HERE: OnceLock<(SocketAddrV4, String)> = OnceLock::new();
-static WAITING: Mutex<Queue> = Mutex::new(Queue { files: VecDeque::new(), turn: 0, there: false });
+static WAITING: Mutex<Queue> = Mutex::new(Queue { files: VecDeque::new(), clock: false, turn: 0, there: false });
 static NEWS: Condvar = Condvar::new();
 
 struct Queue {
     /// Files to send, and how often it was tried.
     files: VecDeque<(PathBuf, u32)>,
+    /// The phone's clock is behind.
+    clock: bool,
     /// Counts the phone's calls: only the last one is served.
     turn: u64,
     there: bool,
@@ -78,6 +83,12 @@ pub fn start() -> Option<&'static str> {
 /// Where the guest's calls to [`PORT`] go.
 pub fn address() -> Option<SocketAddrV4> {
     HERE.get().map(|h| h.0)
+}
+
+/// Tell the phone what time it is: it stood still.
+pub fn clock() {
+    WAITING.lock().unwrap().clock = true;
+    NEWS.notify_all();
 }
 
 /// Send these to the phone.
@@ -138,6 +149,16 @@ fn give(mut c: TcpStream) -> std::io::Result<()> {
                 if q.turn != turn {
                     return Ok(());
                 }
+                if std::mem::take(&mut q.clock) {
+                    drop(q);
+                    if let Err(e) = put_clock(&mut c) {
+                        // (Then to its next call.)
+                        WAITING.lock().unwrap().clock = true;
+                        return Err(e);
+                    }
+                    q = WAITING.lock().unwrap();
+                    continue;
+                }
                 if let Some(f) = q.files.pop_front() {
                     break f;
                 }
@@ -151,8 +172,10 @@ fn give(mut c: TcpStream) -> std::io::Result<()> {
             continue;
         };
         match put(&mut c, &name, size, f) {
-            Ok(true) => say(format!("Sent {name}")),
-            Ok(false) => say(format!("The phone could not keep {name}")),
+            Ok(1) => say(format!("Sent {name}")),
+            Ok(2) => say(format!("Installed {name}")),
+            Ok(3) => say(format!("{name} could not be installed")),
+            Ok(_) => say(format!("The phone could not keep {name}")),
             Err(e) => {
                 // The phone is gone, or calls again: once more then.
                 let mut q = WAITING.lock().unwrap();
@@ -183,7 +206,16 @@ impl Progress {
     }
 }
 
-fn put(c: &mut TcpStream, name: &str, size: u64, mut from: impl Read) -> std::io::Result<bool> {
+fn put_clock(c: &mut TcpStream) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    c.write_all(&[[0; 2].as_slice(), &now.to_be_bytes()].concat())?;
+    // (A line that broke meanwhile is known soon.)
+    c.set_read_timeout(Some(Duration::from_secs(5)))?;
+    c.read_exact(&mut [0])?;
+    c.set_read_timeout(Some(Duration::from_secs(120)))
+}
+
+fn put(c: &mut TcpStream, name: &str, size: u64, mut from: impl Read) -> std::io::Result<u8> {
     let short: String = name.chars().take(200).collect();
     c.write_all(&(short.len() as u16).to_be_bytes())?;
     c.write_all(short.as_bytes())?;
@@ -201,9 +233,21 @@ fn put(c: &mut TcpStream, name: &str, size: u64, mut from: impl Read) -> std::io
         left -= n as u64;
         told.tell(size - left, Some(size));
     }
+    if is_app(name) {
+        say(format!("Installing {name}"));
+        // (A big one takes its time.)
+        c.set_read_timeout(Some(Duration::from_secs(400)))?;
+    }
     let mut answer = [0];
     c.read_exact(&mut answer)?;
-    Ok(answer[0] == 1)
+    c.set_read_timeout(Some(Duration::from_secs(120)))?;
+    Ok(answer[0])
+}
+
+/// (The phone knows them by the same endings: Install.java.)
+fn is_app(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".apk", ".apks", ".xapk", ".apkm"].iter().any(|e| name.ends_with(e))
 }
 
 fn take(mut c: TcpStream, dir: &Path) -> std::io::Result<()> {
