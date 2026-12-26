@@ -33,16 +33,21 @@ def place(src, dst):
 
 def program(src, dst):
     """One that is running can't be replaced, but it can be renamed."""
-    old = dst.with_name(dst.name + ".old")
-    try:
-        old.unlink(missing_ok=True)
-        if dst.exists():
-            dst.rename(old)
-    except PermissionError:
-        raise SystemExit(f"{dst.name} is running from before the last update: close it first")
+    for old in dst.parent.glob(dst.name + ".old*"):
+        try:
+            old.unlink()
+        except PermissionError:
+            pass  # still running, from before an earlier update
+    n = 0
+    if dst.exists():
+        n = 1
+        while (old := dst.with_name(f"{dst.name}.old{n}")).exists():
+            n += 1
+        dst.rename(old)
     shutil.copy2(src, dst)
     try:
-        old.unlink(missing_ok=True)
+        if n:
+            old.unlink()
     except PermissionError:
         print(f"{dst.name} is running: the new one is there when it is opened again")
 
