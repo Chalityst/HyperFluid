@@ -148,7 +148,7 @@ Only one pop-up is open at a time. A click outside or Esc closes it, and the cli
 
 ### Desktop
 
-Icons 48 in 96-wide cells, from (20, 24), down then right. **Double click** opens in the real build (the mockup uses one click). Right click: All apps, Open Files, Change wallpaper, light/dark theme, Display settings, Switch to phone mode.
+Icons 48 in 96-wide cells, from (20, 24), down then right. One click opens. Right click: All apps, Open Files, Change wallpaper, light/dark theme, Display settings, Switch to phone mode.
 
 ### Windows
 

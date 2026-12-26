@@ -11,7 +11,6 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -132,8 +131,6 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
     }
 
     private final class Icon extends Tile {
-        private long last, up;
-
         Icon(Apps.App a) {
             super(activity, DesktopHome.this.theme, true);
             icon(Icons.app(activity, a, theme.dp(52)), 52).label(a.label).shadow();
@@ -142,22 +139,13 @@ final class DesktopHome implements HomeActivity.Screen, Apps.Listener {
             selected = 0x40ffffff;
             radius = theme.dp(18);
             click(() -> {
-                long now = up; // (of the press itself: a busy app gets it late)
-                boolean twice = now - last < ViewConfiguration.getDoubleTapTimeout() + 200;
-                last = twice ? 0 : now;
                 select(this);
-                if (twice) windows.open(a, false);
+                windows.open(a, false);
             });
             menu = (x, y) -> {
                 select(this);
                 appMenu(a, x, y);
             };
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent e) {
-            if (e.getActionMasked() == MotionEvent.ACTION_UP) up = e.getEventTime();
-            return super.onTouchEvent(e);
         }
     }
 

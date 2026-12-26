@@ -2,12 +2,14 @@ package com.hyperfluid.shell;
 
 import android.app.ActivityOptions;
 import android.app.TaskStackListener;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -39,6 +41,9 @@ final class WindowList {
     /** A window has been on show since home was last in front. */
     private boolean shown;
     private int cascade;
+    /** The app that is being opened, and since when. */
+    private ComponentName opening;
+    private long since;
     private boolean stopped;
 
     WindowList(Context c, Runnable changed) {
@@ -86,6 +91,7 @@ final class WindowList {
         }
         tasks.clear();
         tasks.addAll(kept);
+        for (Sys.Task t : tasks) if (opening != null && t.component.getPackageName().equals(opening.getPackageName())) opening = null;
         for (Sys.Task t : tasks) if (t.visible && !t.maximized) remember(t);
         if (!summary().equals(before)) changed.run();
         if (listener == null) main.postDelayed(update, POLL);
@@ -229,15 +235,31 @@ final class WindowList {
         return ok;
     }
 
+    /** The app's window. Some (Files) go on in another activity than the one that starts them. */
+    private Sys.Task windowOf(Apps.App a) {
+        for (Sys.Task t : tasks) if (t.component.equals(a.component)) return t;
+        for (Sys.Task t : tasks) {
+            if (!t.component.getPackageName().equals(a.component.getPackageName())) continue;
+            boolean other = false; // (one package may be several apps)
+            for (Apps.App b : Apps.get(context).all()) other |= b.component.equals(t.component);
+            if (!other) return t;
+        }
+        return null;
+    }
+
     /** Opens the app, or brings its window to the front. */
     void open(Apps.App a, boolean fullScreen) {
-        for (Sys.Task t : tasks) {
-            if (t.component.equals(a.component)) {
-                if (fullScreen && !t.maximized) maximize(t);
-                else front(t);
-                return;
-            }
+        Sys.Task open = windowOf(a);
+        if (open != null) {
+            if (fullScreen && !open.maximized) maximize(open);
+            else front(open);
+            return;
         }
+        // A second click, while the first is still opening it.
+        long now = SystemClock.uptimeMillis();
+        if (a.component.equals(opening) && now - since < 2000) return;
+        opening = a.component;
+        since = now;
         ActivityOptions o = ActivityOptions.makeBasic();
         if (fullScreen) Sys.fullScreen(o);
         else o.setLaunchBounds(placeOf(a.component.getPackageName(), tall(a)));
