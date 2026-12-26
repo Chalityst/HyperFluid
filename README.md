@@ -197,6 +197,8 @@ starts them, without a command line:
 - **Start phone** or **Start desktop** turns one on in that mode.
 - **Screen**: how many pixels (fast, sharp, 2K, 4K or your own), its shape, the
   size of text, frames per second, a frame counter, and VSync.
+- **Graphics card**: which one draws, and Vulkan for apps (light phones; off
+  unless you turn it on).
 - **Phone model**: which phone apps see: several of Samsung's, or one of Google,
   Xiaomi or OnePlus.
 - **Eco**, **Balanced** and **High performance** set cores, memory, frames and

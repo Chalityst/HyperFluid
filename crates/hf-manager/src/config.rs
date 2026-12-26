@@ -111,11 +111,13 @@ pub struct Instance {
     /// Closing its window only pauses it, so that it is there at once (light
     /// ones only).
     pub keep: bool,
+    /// Apps may draw with Vulkan (light ones only; an early version).
+    pub vulkan: bool,
 }
 
 impl Default for Instance {
     fn default() -> Self {
-        Instance { name: String::new(), model: MODELS[0].id, light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, size: 0, custom: Default::default(), shape: 0, scale: 100, fps: 60, counter: false, vsync: false, keep: true }
+        Instance { name: String::new(), model: MODELS[0].id, light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, size: 0, custom: Default::default(), shape: 0, scale: 100, fps: 60, counter: false, vsync: false, keep: true, vulkan: false }
     }
 }
 
@@ -147,7 +149,7 @@ impl Instance {
             Gpu::Software => "software".into(),
             Gpu::Card(c) => format!("card:{c}"),
         };
-        format!("name={}\nmodel={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\ncustom_phone={}\ncustom_desktop={}\nshape={}\nscale={}\nfps={}\ncounter={}\nvsync={}\nkeep={}\n", self.name, self.model, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, SIZES[self.size], self.custom[0], self.custom[1], SHAPES[self.shape], self.scale, self.fps, yes(self.counter), yes(self.vsync), yes(self.keep))
+        format!("name={}\nmodel={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\ncustom_phone={}\ncustom_desktop={}\nshape={}\nscale={}\nfps={}\ncounter={}\nvsync={}\nkeep={}\nvulkan={}\n", self.name, self.model, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, SIZES[self.size], self.custom[0], self.custom[1], SHAPES[self.shape], self.scale, self.fps, yes(self.counter), yes(self.vsync), yes(self.keep), yes(self.vulkan))
     }
 
     /// (What is missing or unreadable keeps its default.)
@@ -182,6 +184,7 @@ impl Instance {
                 "counter" => i.counter = v == "yes",
                 "vsync" => i.vsync = v == "yes",
                 "keep" => i.keep = v != "no",
+                "vulkan" => i.vulkan = v == "yes",
                 _ => {}
             }
         }
@@ -301,6 +304,8 @@ pub fn command(i: &Instance, dir: &Path, s: &Settings, card: Option<u64>) -> Res
         ("HF_VSYNC", (i.vsync as u32).to_string().into()),
         ("HF_CPUS", i.cores.to_string().into()),
     ];
+    // (It draws on a real card only.)
+    env.push(("HF_VULKAN", ((i.light && i.vulkan && i.gpu != Gpu::Software) as u32).to_string().into()));
     if i.light && i.keep {
         env.push(("HF_KEEP", "1".into()));
     }
@@ -393,7 +398,7 @@ mod tests {
     fn instances_are_kept() {
         let h = home("kept");
         assert!(h.instances().is_empty());
-        let a = Instance { name: "Work = play".into(), model: "pixel9pro", light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, size: CUSTOM, custom: ["".into(), "1600x900@150".into()], shape: 2, scale: 125, fps: 144, counter: true, vsync: true, keep: false };
+        let a = Instance { name: "Work = play".into(), model: "pixel9pro", light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, size: CUSTOM, custom: ["".into(), "1600x900@150".into()], shape: 2, scale: 125, fps: 144, counter: true, vsync: true, keep: false, vulkan: true };
         let b = Instance { name: "b".into(), ..Default::default() }.of_kind(true, 0);
         let dir = h.create(&a).unwrap();
         assert_ne!(h.create(&b).unwrap(), dir);
@@ -466,6 +471,11 @@ mod tests {
         s.image = Some(root);
         let (args, env) = command(&i, &h.0, &s, Some(1)).unwrap();
         assert!(env.iter().any(|e| e.0 == "HF_KEEP"));
+        let vulkan = |i: Instance| command(&i, &h.0, &s, Some(1)).unwrap().1.iter().any(|e| *e == ("HF_VULKAN", "1".into()));
+        assert!(!vulkan(i.clone()), "off unless asked for");
+        assert!(vulkan(Instance { vulkan: true, ..i.clone() }));
+        assert!(!vulkan(Instance { vulkan: true, gpu: Gpu::Software, ..i.clone() }));
+        assert!(!vulkan(Instance { vulkan: true, light: false, ..i.clone() }));
         assert!(!command(&Instance { keep: false, ..i.clone() }, &h.0, &s, Some(1)).unwrap().1.iter().any(|e| e.0 == "HF_KEEP"));
         assert_eq!((&args[0], &args[5..]), (&"linux".into(), &["--cpus", &light_cores().to_string(), "--mb", "1536"].map(OsString::from)[..]));
         std::fs::remove_dir_all(&h.0).unwrap();

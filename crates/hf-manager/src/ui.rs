@@ -703,7 +703,13 @@ impl App {
                         self.later(c, body.x, y, run.is_some());
                     }
                     Page::Graphics => {
-                        let y = self.graphics(c, body, &i);
+                        let mut y = self.graphics(c, body, &i);
+                        if i.light && i.gpu != Gpu::Software {
+                            y += 4.0;
+                            self.row(c, body, &mut y, "Vulkan (early version)", vec![("Off", !i.vulkan, Instance { vulkan: false, ..i.clone() }), ("On, for apps that need it", i.vulkan, Instance { vulkan: true, ..i.clone() })]);
+                            c.text("Many games may not work with it yet. If an app shows a black picture, turn it off.", rect(body.x, y - 6.0, body.w, 20.0), 12.5, false, DIM, Align::Left);
+                            y += 24.0;
+                        }
                         self.later(c, body.x, y, run.is_some());
                     }
                     Page::Screen => self.draw_screen(c, body, &i, run),
