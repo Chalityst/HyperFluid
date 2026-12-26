@@ -49,6 +49,12 @@ pub const ALL: [(&str, &str, Device); 9] = [
     ("generic", "Android's own", GENERIC),
 ];
 
+/// How many pictures a second the display takes (`HF_FPS`, 60 by default).
+pub fn rate() -> u32 {
+    static R: OnceLock<u32> = OnceLock::new();
+    *R.get_or_init(|| std::env::var("HF_FPS").ok().and_then(|v| v.parse().ok()).filter(|r| (15..=240).contains(r)).unwrap_or(60))
+}
+
 pub fn current() -> &'static Device {
     static D: OnceLock<Device> = OnceLock::new();
     D.get_or_init(|| {
@@ -79,8 +85,8 @@ fn choose(name: Option<&str>, screen: Option<&str>, mode: Option<&str>) -> Resul
             Some((w.parse().ok()?, h.parse().ok()?, dpi.parse().ok()?))
         };
         (d.width, d.height, d.dpi) = parse()
-            .filter(|&(w, h, dpi)| (320..=4096).contains(&w) && (320..=4096).contains(&h) && (120..=640).contains(&dpi))
-            .ok_or_else(|| format!("HF_SCREEN={s:?} is not <w>x<h>@<dpi> (320 to 4096 pixels, 120 to 640 dpi)"))?;
+            .filter(|&(w, h, dpi)| (320..=5120).contains(&w) && (320..=5120).contains(&h) && (72..=999).contains(&dpi))
+            .ok_or_else(|| format!("HF_SCREEN={s:?} is not <w>x<h>@<dpi> (320 to 5120 pixels, 72 to 999 dpi)"))?;
     }
     Ok(d)
 }

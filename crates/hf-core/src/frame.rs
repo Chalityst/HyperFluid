@@ -8,7 +8,7 @@ use crate::paint::{Area, Canvas, Icon, Ink};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ type Handle = *mut c_void;
 pub static LIGHT: AtomicBool = AtomicBool::new(false);
 /// Start it again once it is off.
 pub static AGAIN: AtomicBool = AtomicBool::new(false);
+/// How many pictures the window has shown, for the frame counter.
+pub static PICTURES_SHOWN: AtomicU32 = AtomicU32::new(0);
 /// Closing the window really ends the phone, rather than keeping it ready.
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 /// The manager wants the kept phone's window back.
@@ -76,14 +78,13 @@ pub fn shot() -> Option<PathBuf> {
 
 const TITLE: f32 = 46.0;
 const PAD: f32 = 8.0;
-/// The strip of tools at the right, and Android's own buttons below.
+/// The strip at the right: tools, and at its bottom Android's own buttons.
 const BAR: f32 = 38.0;
-const NAV: f32 = 40.0;
 /// The dark rim around the screen.
 const RIM: f32 = 6.0;
 pub const RIM_COLOR: u32 = 0x121013;
 /// What the frame adds to the screen's size.
-pub const EXTRA: (i32, i32) = ((PAD + RIM + RIM + PAD + BAR + PAD) as i32, (TITLE + RIM + RIM + PAD + NAV + PAD) as i32);
+pub const EXTRA: (i32, i32) = ((PAD + RIM + RIM + PAD + BAR + PAD) as i32, (TITLE + RIM + RIM + PAD) as i32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Btn {
@@ -167,15 +168,14 @@ fn groups(light: bool, desktop: bool) -> [Vec<Btn>; 2] {
         tools.push(Btn::Mouse);
         tools.push(Btn::Mode);
     }
-    [tools, vec![Btn::Menu]]
+    tools.push(Btn::Menu);
+    [tools, vec![Btn::Back, Btn::Home, Btn::Recent]]
 }
 
 struct Layout {
     /// Android's screen.
     screen: Area,
     bar: Area,
-    /// Back, home and recent apps, below the screen.
-    nav: Area,
     buttons: Vec<(Btn, Area)>,
 }
 
@@ -192,26 +192,18 @@ fn layout(w: f32, h: f32, shape: (u32, u32), light: bool, desktop: bool) -> Layo
     let mut at = bar.y + 4.0;
     for (i, g) in groups.iter().enumerate() {
         if i == 1 {
-            // (The menu is at the bottom.)
-            at = bar.y + bar.h - 4.0 - step;
+            // (These are at the bottom, where Android has them.)
+            at = bar.y + bar.h - 4.0 - step * g.len() as f32;
         }
         for b in g {
             buttons.push((*b, Area::new(bar.x + (BAR - size) / 2.0, at + (step - size) / 2.0, size, size)));
             at += step;
         }
     }
-    // (As wide as the screen, where Android has them too.)
-    let rim = screen.grown(RIM);
-    let nav = Area::new(rim.x, rim.y + rim.h + PAD, rim.w, NAV);
-    let each = (nav.w / 3.0).min(110.0);
-    for (i, b) in [Btn::Back, Btn::Home, Btn::Recent].into_iter().enumerate() {
-        let x = nav.x + nav.w / 2.0 + (i as f32 - 1.5) * each;
-        buttons.push((b, Area::new(x + 3.0, nav.y + 4.0, each - 6.0, NAV - 8.0)));
-    }
     for (i, b) in [Btn::Close, Btn::Maximize, Btn::Minimize].into_iter().enumerate() {
         buttons.push((b, Area::new(w - PAD - 36.0 * (i + 1) as f32, 6.0, 34.0, 34.0)));
     }
-    Layout { screen, bar, nav, buttons }
+    Layout { screen, bar, buttons }
 }
 
 /// The display's size as it is turned now.
@@ -229,6 +221,7 @@ enum Item {
     Shot,
     Edit,
     Pin,
+    Fps,
     Mode,
     Off,
     Line,
@@ -242,7 +235,7 @@ fn items() -> Vec<Item> {
     if !input::desktop() {
         v.push(Item::Edit);
     }
-    v.extend([Item::Pin, Item::Line]);
+    v.extend([Item::Pin, Item::Fps, Item::Line]);
     if LIGHT.load(Relaxed) {
         v.push(Item::Mode);
     }
@@ -274,6 +267,7 @@ fn entry(i: Item, sure: Option<Item>) -> (Icon, &'static str) {
         Item::Shot => (Icon::Camera, "Take a screenshot"),
         Item::Edit => (Icon::Keys, "Edit keys as touch..."),
         Item::Pin => (Icon::Pin, "Keep on top"),
+        Item::Fps => (Icon::Desktop, "Show the frame rate"),
         Item::Mode if input::desktop() => (Icon::Phone, "Phone mode (restarts)"),
         Item::Mode => (Icon::Desktop, "Desktop mode (restarts)"),
         Item::Off | Item::Line => (Icon::Power, "Turn off"),
@@ -313,6 +307,8 @@ thread_local! {
         hot: None, down: None, row: None, sure: None, glass: false, pinned: false, active: true, before: (0, 0), chosen: None, drag: false, next: 0,
     }) };
     static KEYS: RefCell<Map> = RefCell::default();
+    /// The frame counter, if it is on: the last second's, and what it goes by.
+    static FPS: Cell<Option<(u32, u32, Instant)>> = const { Cell::new(None) };
     /// The app has the mouse; the parts of steps still to go.
     static GAME: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
     static NAME: RefCell<String> = const { RefCell::new(String::new()) };
@@ -498,6 +494,7 @@ const HIDE: u32 = 0x8004;
 const MARK: &str = "HyperFluidKept";
 const TIP_TIMER: usize = 1;
 const SAID_TIMER: usize = 2;
+const FPS_TIMER: usize = 3;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -650,8 +647,10 @@ fn draw_top(h: Handle, w: i32, hh: i32) -> Canvas {
     let room = w as f32 - PAD - 36.0 * 3.0 - 52.0;
     let name = NAME.with_borrow(String::clone);
     text(&mut c, &name, Area::new(44.0, 6.0, room, 19.0), 14.0, true, Ink(WHITE, 0.92 * bright), Align::Left);
+    let rate = FPS.get().map(|f| format!("{} FPS", f.0));
     let (line, ink) = match &said {
         Some(s) => (s.0.as_str(), Ink(ACCENT, 1.0)),
+        None if rate.is_some() => (rate.as_deref().unwrap_or_default(), Ink(ACCENT, 1.0)),
         None if input::desktop() => ("Desktop mode", Ink(WHITE, 0.5 * bright)),
         None => ("Android phone", Ink(WHITE, 0.5 * bright)),
     };
@@ -663,8 +662,6 @@ fn draw_top(h: Handle, w: i32, hh: i32) -> Canvas {
     // The bar.
     c.fill(l.bar, 14.0, Ink(WHITE, 0.055));
     c.outline(l.bar, 14.0, 1.0, Ink(WHITE, 0.1));
-    c.fill(l.nav, 14.0, Ink(WHITE, 0.055));
-    c.outline(l.nav, 14.0, 1.0, Ink(WHITE, 0.1));
     let zoomed = unsafe { IsZoomed(h) } != 0;
     for (b, a) in &l.buttons {
         let (hot, down) = (n.hot == Some(*b), n.down == Some(*b));
@@ -703,7 +700,7 @@ fn draw_menu(w: i32, h: i32) -> Canvas {
         let ink = if n.sure == Some(i) { Ink(0xff8a8d, 1.0) } else { Ink(WHITE, 0.92) };
         c.icon(icon, Area::new(a.x + 8.0, a.y, 24.0, a.h), 18.0, ink);
         text(&mut c, label, Area::new(a.x + 42.0, a.y, a.w - 70.0, a.h), 14.0, false, ink, Align::Left);
-        if i == Item::Pin && n.pinned {
+        if (i == Item::Pin && n.pinned) || (i == Item::Fps && FPS.get().is_some()) {
             c.icon(Icon::Check, Area::new(a.x + a.w - 28.0, a.y, 20.0, a.h), 16.0, Ink(ACCENT, 1.0));
         }
     }
@@ -757,7 +754,7 @@ fn open_menu() {
     let l = places(n.top);
     let Some((_, a)) = l.buttons.iter().find(|b| b.0 == Btn::Menu) else { return };
     let h = rows().last().map_or(0.0, |r| r.1.y + r.1.h) + 6.0;
-    let mut p = [(a.x - MENU - 8.0) as i32, (a.y + a.h - h) as i32];
+    let mut p = [(a.x - MENU - 8.0) as i32, a.y.min(inner(n.top).1 as f32 - h - 8.0).max(8.0) as i32];
     unsafe { ClientToScreen(n.top, &mut p) };
     let m = popup((p[0], p[1]), (MENU as i32, h as i32), "HyperFluidMenu");
     set(|n| n.menu = m);
@@ -793,6 +790,9 @@ pub fn create(title: &str, screen: (u32, u32), proc_: unsafe extern "system" fn(
         arrange();
         if LIGHT.load(Relaxed) {
             DragAcceptFiles(top, 1);
+        }
+        if std::env::var("HF_SHOW_FPS").is_ok_and(|v| v == "1") {
+            count(true);
         }
         (top, child)
     }
@@ -900,6 +900,20 @@ fn dropped(d: Handle) {
     crate::linuxvm::share::send(files);
 }
 
+/// Count the pictures shown, or no more.
+fn count(on: bool) {
+    let n = NOW.get();
+    FPS.set(on.then(|| (0, PICTURES_SHOWN.load(Relaxed), Instant::now())));
+    unsafe {
+        if on {
+            SetTimer(n.top, FPS_TIMER, 1000, std::ptr::null_mut());
+        } else {
+            KillTimer(n.top, FPS_TIMER);
+        }
+    }
+    redraw(n.top);
+}
+
 fn press(b: Btn) {
     let n = NOW.get();
     match b {
@@ -959,6 +973,7 @@ fn choose(i: Item) {
             // HWND_TOPMOST or HWND_NOTOPMOST; no move, size or activation
             unsafe { SetWindowPos(n.top, if n.pinned { -2isize } else { -1 } as Handle, 0, 0, 0, 0, 0x13) };
         }
+        Item::Fps => count(FPS.get().is_none()),
         Item::Mode => {
             AGAIN.store(true, Relaxed);
             QUIT.store(true, Relaxed);
@@ -1096,6 +1111,14 @@ unsafe extern "system" fn top_proc(h: Handle, m: u32, w: usize, l: isize) -> isi
                 redraw(h);
             }
         }
+        0x113 if w == FPS_TIMER => {
+            if let Some((_, from, t)) = FPS.get() {
+                let now = PICTURES_SHOWN.load(Relaxed);
+                let rate = (now.wrapping_sub(from) as f32 / t.elapsed().as_secs_f32().max(0.1)).round() as u32;
+                FPS.set(Some((rate, now, Instant::now())));
+                unsafe { InvalidateRect(h, &Rect { l: 0, t: 0, r: inner(h).0, b: TITLE as i32 }, 0) };
+            }
+        }
         0x113 => {
             // WM_TIMER
             unsafe { KillTimer(h, w) };
@@ -1170,7 +1193,7 @@ fn open_tip() {
     let Some(b) = n.hot.filter(|_| n.menu.is_null()) else { return };
     let Some((_, a)) = places(n.top).buttons.into_iter().find(|x| x.0 == b) else { return };
     let w = 22 + b.tip().len() as i32 * 7;
-    let mut p = if b.key().is_some() { [(a.x + a.w / 2.0) as i32 - w / 2, a.y as i32 - 36] } else { [a.x as i32 - w - 8, (a.y + a.h / 2.0) as i32 - 14] };
+    let mut p = [a.x as i32 - w - 8, (a.y + a.h / 2.0) as i32 - 14];
     unsafe { ClientToScreen(n.top, &mut p) };
     let t = popup((p[0], p[1]), (w, 28), "HyperFluidTip");
     set(|n| n.tip = t);
@@ -1279,8 +1302,8 @@ fn hold_mouse(hold: bool) {
 }
 
 /// The app has the PC's mouse and keyboard themselves, or no more: every
-/// motion, however far, and Escape as Escape. (Apps made for a mouse take
-/// it over when they want; for others Android shows its pointer.)
+/// motion, however far, and Escape as Escape. (It is
+/// for apps that take the mouse over: Android draws no pointer here.)
 fn play(on: bool) {
     if on == GAME.get().is_some() || (on && !NOW.get().editor.is_null()) {
         return;
@@ -1664,8 +1687,8 @@ mod tests {
                 assert!(l.buttons[..i].iter().all(|o| !o.1.has(cx, cy)) && !l.screen.has(cx, cy), "{b:?} is covered");
             }
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Shake), light);
-            let below = |b: &(Btn, Area)| b.1.y > l.screen.y + l.screen.h;
-            assert!(l.buttons.iter().all(|b| b.0.key().is_none() || below(b)));
+            let y = |k: Btn| l.buttons.iter().find(|b| b.0 == k).unwrap().1.y;
+            assert!(y(Btn::Menu) < y(Btn::Back) && y(Btn::Recent) + 45.0 > l.bar.y + l.bar.h, "Android's own are at the bottom");
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Mode), light);
             assert_eq!(l.buttons.iter().any(|b| b.0 == Btn::Turn), light && !desktop);
         }

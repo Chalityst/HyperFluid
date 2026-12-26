@@ -27,9 +27,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::cell::RefCell;
 
-/// The display's refresh rate (its size is [`crate::device`]'s).
-pub const FPS: u32 = 60;
-
 const EGL_DONT_CARE: u32 = u32::MAX;
 
 /// The OpenGL ES extensions the guest's GL reports (what the host, ANGLE,
@@ -856,7 +853,7 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
                 1 => crate::device::current().width,
                 2 => crate::device::current().height,
                 3 | 4 => crate::device::current().dpi,
-                5 => FPS,
+                5 => crate::device::rate(),
                 6 | 7 => 1,
                 _ => 0,
             };
@@ -1025,7 +1022,7 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
                 1 => crate::device::current().width,
                 2 => crate::device::current().height,
                 3 | 4 => crate::device::current().dpi,
-                5 => FPS,
+                5 => crate::device::rate(),
                 _ => 0,
             };
             (vec![], v as i64)

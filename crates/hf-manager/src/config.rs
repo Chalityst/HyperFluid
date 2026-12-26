@@ -41,6 +41,29 @@ pub const MODELS: [Model; 9] = [
     model("generic", "Android", "Android's own", "as the image says", GALAXY),
 ];
 
+/// Names, what they mean, and their cores, memory, frames and pixels.
+pub const POWERS: [(&str, &str, (u32, u32, u32, usize)); 3] = [
+    ("Eco", "Half the frames on 2 cores: for many phones at once, or on battery", (2, 1536, 30, 0)),
+    ("Balanced", "Everyday apps", (4, 1536, 60, 0)),
+    ("High performance", "More memory and up to 120 frames a second, for games", (4, 3000, 120, 1)),
+];
+
+/// The last is the user's own.
+pub const SIZES: [&str; 5] = ["fast", "sharp", "2k", "4k", "custom"];
+pub const CUSTOM: usize = 4;
+/// As the phone (or a common monitor) is, wide, and very wide.
+pub const SHAPES: [&str; 3] = ["own", "landscape", "ultrawide"];
+pub const SCALES: [u32; 4] = [80, 100, 125, 150];
+pub const FPS: [u32; 6] = [30, 60, 90, 120, 144, 240];
+
+/// A screen as `HF_SCREEN` takes it (see hf-core's `device.rs`).
+pub fn parse_screen(s: &str) -> Option<(u32, u32, u32)> {
+    let (size, dpi) = s.trim().split_once('@')?;
+    let (w, h) = size.split_once('x')?;
+    let (w, h, dpi) = (w.parse().ok()?, h.parse().ok()?, dpi.parse().ok()?);
+    ((320..=5120).contains(&w) && (320..=5120).contains(&h) && (72..=999).contains(&dpi)).then_some((w, h, dpi))
+}
+
 pub const CORES: [u32; 4] = [1, 2, 4, 8];
 pub const RAM_MB: [u32; 5] = [2048, 4096, 6144, 8192, 12288];
 /// For light ones (the kernel's devices leave room for 3 GB).
@@ -72,8 +95,19 @@ pub struct Instance {
     pub ram_mb: u32,
     pub gpu: Gpu,
     pub desktop: bool,
-    /// The full number of pixels, rather than fewer and faster.
-    pub sharp: bool,
+    /// How many pixels: one of [`SIZES`].
+    pub size: usize,
+    /// Its own sizes, as a phone and as a desktop (`<w>x<h>@<dpi>`).
+    pub custom: [String; 2],
+    /// One of [`SHAPES`].
+    pub shape: usize,
+    /// How large things are on it, in percent.
+    pub scale: u32,
+    /// Pictures a second, whether they are counted, and whether they wait
+    /// for the monitor.
+    pub fps: u32,
+    pub counter: bool,
+    pub vsync: bool,
     /// Closing its window only pauses it, so that it is there at once (light
     /// ones only).
     pub keep: bool,
@@ -81,7 +115,7 @@ pub struct Instance {
 
 impl Default for Instance {
     fn default() -> Self {
-        Instance { name: String::new(), model: MODELS[0].id, light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, sharp: false, keep: true }
+        Instance { name: String::new(), model: MODELS[0].id, light: false, cores: 1, ram_mb: 4096, gpu: Gpu::Auto, desktop: false, size: 0, custom: Default::default(), shape: 0, scale: 100, fps: 60, counter: false, vsync: false, keep: true }
     }
 }
 
@@ -107,12 +141,13 @@ impl Instance {
     }
 
     pub fn to_text(&self) -> String {
+        let yes = |b| if b { "yes" } else { "no" };
         let gpu = match &self.gpu {
             Gpu::Auto => "auto".into(),
             Gpu::Software => "software".into(),
             Gpu::Card(c) => format!("card:{c}"),
         };
-        format!("name={}\nmodel={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\nkeep={}\n", self.name, self.model, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, if self.sharp { "sharp" } else { "fast" }, if self.keep { "yes" } else { "no" })
+        format!("name={}\nmodel={}\nkind={}\ncores={}\nram_mb={}\ngpu={gpu}\nmode={}\nscreen={}\ncustom_phone={}\ncustom_desktop={}\nshape={}\nscale={}\nfps={}\ncounter={}\nvsync={}\nkeep={}\n", self.name, self.model, if self.light { "light" } else { "classic" }, self.cores, self.ram_mb, if self.desktop { "desktop" } else { "phone" }, SIZES[self.size], self.custom[0], self.custom[1], SHAPES[self.shape], self.scale, self.fps, yes(self.counter), yes(self.vsync), yes(self.keep))
     }
 
     /// (What is missing or unreadable keeps its default.)
@@ -138,7 +173,14 @@ impl Instance {
                     }
                 }
                 "mode" => i.desktop = v == "desktop",
-                "screen" => i.sharp = v == "sharp",
+                "screen" => i.size = SIZES.iter().position(|s| *s == v).unwrap_or(0),
+                "custom_phone" => i.custom[0] = v.trim().into(),
+                "custom_desktop" => i.custom[1] = v.trim().into(),
+                "shape" => i.shape = SHAPES.iter().position(|s| *s == v).unwrap_or(0),
+                "scale" => i.scale = v.parse().ok().filter(|s| SCALES.contains(s)).unwrap_or(100),
+                "fps" => i.fps = v.parse().ok().filter(|f| FPS.contains(f)).unwrap_or(60),
+                "counter" => i.counter = v == "yes",
+                "vsync" => i.vsync = v == "yes",
                 "keep" => i.keep = v != "no",
                 _ => {}
             }
@@ -151,12 +193,40 @@ impl Instance {
     }
 
     /// Size and density of its screen, for `HF_SCREEN`.
-    pub fn screen(&self) -> &'static str {
-        match (self.desktop, self.sharp) {
-            (false, sharp) => self.phone().screens[sharp as usize],
-            (true, false) => "1440x810@120",
-            (true, true) => "1920x1080@160",
+    pub fn screen(&self) -> String {
+        let own = &self.custom[self.desktop as usize];
+        if self.size == CUSTOM && parse_screen(own).is_some() {
+            return own.trim().into();
         }
+        let size = if self.size == CUSTOM { 0 } else { self.size };
+        // (Pixels across the short side; whole blocks of 8.)
+        let round = |v: f32| (v / 8.0).round() as u32 * 8;
+        let (mut w, mut h, mut dpi) = if self.desktop {
+            [(1440, 810, 120), (1920, 1080, 160), (2560, 1440, 213), (3840, 2160, 320)][size]
+        } else {
+            let of = |s: &str| parse_screen(s).unwrap_or((720, 1560, 280));
+            let all = self.phone().screens;
+            match size {
+                0 | 1 => of(all[size]),
+                _ => {
+                    let (w, h, dpi) = of(all[1]);
+                    let long = [3120.0, 3840.0][size - 2];
+                    let k = long / h as f32;
+                    (round(w as f32 * k), long as u32, (dpi as f32 * k).round() as u32)
+                }
+            }
+        };
+        match self.shape {
+            1 if w < h => (w, h) = (h, w),
+            2 => {
+                // (No wider than Android is given here.)
+                h = w.min(h).min(2160);
+                w = round(h as f32 * 64.0 / 27.0);
+            }
+            _ => {}
+        }
+        dpi = (dpi * self.scale / 100).clamp(72, 999);
+        format!("{w}x{h}@{dpi}")
     }
 }
 
@@ -226,6 +296,9 @@ pub fn command(i: &Instance, dir: &Path, s: &Settings, card: Option<u64>) -> Res
         // (For when it is changed to the other mode in its window.)
         (if i.desktop { "HF_SCREEN_PHONE" } else { "HF_SCREEN_DESKTOP" }, Instance { desktop: !i.desktop, ..i.clone() }.screen().into()),
         ("HF_MODE", if i.desktop { "desktop" } else { "phone" }.into()),
+        ("HF_FPS", i.fps.to_string().into()),
+        ("HF_SHOW_FPS", (i.counter as u32).to_string().into()),
+        ("HF_VSYNC", (i.vsync as u32).to_string().into()),
         ("HF_CPUS", i.cores.to_string().into()),
     ];
     if i.light && i.keep {
@@ -320,7 +393,7 @@ mod tests {
     fn instances_are_kept() {
         let h = home("kept");
         assert!(h.instances().is_empty());
-        let a = Instance { name: "Work = play".into(), model: "pixel9pro", light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, sharp: true, keep: false };
+        let a = Instance { name: "Work = play".into(), model: "pixel9pro", light: false, cores: 4, ram_mb: 8192, gpu: Gpu::Card("Some GPU 9000".into()), desktop: true, size: CUSTOM, custom: ["".into(), "1600x900@150".into()], shape: 2, scale: 125, fps: 144, counter: true, vsync: true, keep: false };
         let b = Instance { name: "b".into(), ..Default::default() }.of_kind(true, 0);
         let dir = h.create(&a).unwrap();
         assert_ne!(h.create(&b).unwrap(), dir);
@@ -335,6 +408,25 @@ mod tests {
         h.save_settings(&s).unwrap();
         assert_eq!(h.settings(), s);
         std::fs::remove_dir_all(&h.0).unwrap();
+    }
+
+    #[test]
+    fn screens() {
+        let i = Instance::default().of_kind(true, 0);
+        let s = |size, shape, scale, desktop| Instance { size, shape, scale, desktop, ..i.clone() }.screen();
+        assert_eq!([s(0, 0, 100, false), s(1, 0, 100, false), s(2, 0, 100, false)], ["720x1560@280", "1080x2340@420", "1440x3120@560"]);
+        assert_eq!([s(0, 1, 100, false), s(0, 0, 100, true), s(1, 0, 125, true)], ["1560x720@280", "1440x810@120", "1920x1080@200"]);
+        assert_eq!([s(2, 2, 100, true), s(3, 0, 100, true)], ["3416x1440@213", "3840x2160@320"]);
+        // Every one is a screen that can be, and a damaged one of the user's isn't used.
+        for m in &MODELS {
+            for (size, shape, scale, desktop) in (0..4).flat_map(|a| (0..3).flat_map(move |b| SCALES.into_iter().flat_map(move |c| [(a, b, c, false), (a, b, c, true)]))) {
+                let t = Instance { model: m.id, size, shape, scale, desktop, ..i.clone() }.screen();
+                let (w, h, _) = parse_screen(&t).unwrap_or_else(|| panic!("{} {t}", m.id));
+                assert!(w % 2 == 0 && h % 2 == 0, "{t}");
+            }
+        }
+        let own = |t: &str| Instance { size: CUSTOM, custom: [t.into(), "".into()], ..i.clone() }.screen();
+        assert_eq!([own("800x600@160"), own("8x600@160"), own("")], ["800x600@160", "720x1560@280", "720x1560@280"]);
     }
 
     #[test]

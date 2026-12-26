@@ -401,6 +401,7 @@ mod win {
         shown: bool,
         /// The window's size when it was last drawn.
         pub drawn: (i32, i32),
+        vsync: i32,
     }
 
     /// ANGLE's folder: `HF_ANGLE_DIR`, else beside the running program.
@@ -493,7 +494,7 @@ mod win {
                 let title = std::env::var("HF_TITLE").unwrap_or_else(|_| "HyperFluid".into());
                 let (_, hwnd) = crate::frame::create(&title, (w, h), wndproc);
                 let window = if hwnd.is_null() { std::ptr::null_mut() } else { (egl.create_window_surface)(dpy, config, hwnd, [EGL_NONE].as_ptr()) };
-                Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false, drawn: (0, 0) })
+                Some(Gl { hwnd, egl, gles, dpy, config, pbuffer, window, root, current: root, procs: HashMap::new(), shown: false, drawn: (0, 0), vsync: std::env::var("HF_VSYNC").is_ok_and(|v| v == "1") as i32 })
             }
         }
 
@@ -565,7 +566,8 @@ mod win {
                 (self.egl.make_current)(self.dpy, self.window, self.window, self.root);
                 // Don't wait for the monitor's vsync: every guest process
                 // runs on this thread, and the guest paces its own frames.
-                (self.egl.swap_interval)(self.dpy, 0);
+                // (Unless it is asked for: `HF_VSYNC=1`.)
+                (self.egl.swap_interval)(self.dpy, self.vsync);
             }
             self.current = std::ptr::null_mut();
             true
@@ -579,6 +581,7 @@ mod win {
                     self.shown = true;
                 }
                 input::window(self.shown);
+                crate::frame::PICTURES_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 (self.egl.swap_buffers)(self.dpy, self.window);
             }
             self.make_current(self.root);

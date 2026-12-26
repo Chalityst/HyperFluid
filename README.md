@@ -16,7 +16,8 @@ A high-performance Android emulator written from scratch in Rust.
 > with apps in windows, both with HyperFluid's own look, and it is on the
 > internet and plays sound. **HyperFluid Manager** makes and starts as many
 > separate phones as you like. ARM64 programs run too, through HyperFluid's own
-> CPU core and JIT, but ARM apps don't run inside x86-64 Android yet.
+> CPU core and JIT, and light phones run ARM64 apps with the translator in
+> Google's image.
 
 | Works | Not yet |
 |---|---|
@@ -30,7 +31,9 @@ A high-performance Android emulator written from scratch in Rust.
 | Sound, through the PC's speakers | Microphone (apps record silence) |
 | Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera; sensors other than motion (light phones only) |
 | Bluetooth turns on (classic; a virtual controller, no radio) | Real Bluetooth devices |
-| ARM64 Linux and Android command-line programs, with a JIT | ARM apps on x86-64 Android |
+| ARM64 Linux and Android command-line programs, with a JIT; ARM64 apps on light phones (tested with one small app) | 32-bit ARM apps |
+| Installing apps from the PC: `.apk`, `.apks`, `.xapk`, `.apkm` (light) | Game data (`.obb`) inside an `.xapk` |
+| 30 to 240 frames a second (120 measured), a frame counter, other screen sizes and shapes | |
 | Up to 4 processor cores (light) | Several cores on classic phones |
 
 ## Why from scratch
@@ -146,7 +149,11 @@ Measured on an Intel Core i5-8400T (6 cores) with 24 GB:
 | Memory taken from the PC | 1.8 GB |
 | Processor, when nothing happens | about 0.1 of a core, once Android has settled (a minute or two after a start, longer on a new phone) |
 
-Closing the window has Linux write everything to its disks first.
+Closing the window has Linux write everything to its disks first. With
+`HF_KEEP=1`, as HyperFluid Manager starts them, the phone is then paused
+rather than turned off: its processors and its time stand still, and it is
+back within a tenth of a second. It keeps its memory meanwhile, and what was
+saved survives if the PC is turned off.
 
 ### Classic phones
 
@@ -183,11 +190,19 @@ shaders are compiled only the first time. It is safe to delete as well.
 `hf-manager.exe`, beside `hf.exe`, makes instances (separate phones) and
 starts them, without a command line:
 
-- For each: light or classic, a name, CPU cores, memory, graphics card, phone
-  or desktop mode, and a fast or a sharp screen. A phone stays light or
+- For each: light or classic, a name, CPU cores, memory, graphics card, and
+  phone or desktop mode. Changes count once you press **Save**. A phone stays light or
   classic for good, because the two keep their files differently. Classic
   ones run on one core in this version, so a higher number is only remembered.
 - **Start phone** or **Start desktop** turns one on in that mode.
+- **Screen**: how many pixels (fast, sharp, 2K, 4K or your own), its shape, the
+  size of text, frames per second, a frame counter, and VSync.
+- **Phone model**: which phone apps see: several of Samsung's, or one of Google,
+  Xiaomi or OnePlus.
+- **Eco**, **Balanced** and **High performance** set cores, memory, frames and
+  pixels in one go.
+- Closing a light phone's window pauses it, and **Open** has it back at once.
+  **Stop** turns it off. *Name and mode* can have closing turn it off too.
 - The dashboard shows how much memory and processor each one uses.
 - Light ones share Google's image, classic ones its unpacked files. Both are
   chosen once in Settings, as is ANGLE's folder; folders named `image`,
@@ -217,13 +232,20 @@ the image's.
 | Esc | Back | Back |
 | Other keys | Typed, by Android's keyboard layout | The same |
 
-The buttons beside the screen: Back, Home and Recent apps; for light phones
-also Send files, Shake, Rotate and Desktop or Phone mode; and, in phone mode, Keys as touch. The
-menu (...) has the rest.
+The strip beside the screen has Back, Home and Recent apps at its bottom. Above
+are, for light phones, Send files, Shake, Rotate, Mouse and keyboard for games,
+and Desktop or Phone mode; and, in phone mode, Keys as touch. The menu (...)
+has the rest.
+
+- **Install an app**: drop its file on the window's frame, or use the Send
+  button. Google's Play Protect may ask about it on the phone's screen. Parts
+  of an app in one file (`.apks`, `.xapk`, `.apkm`) are installed together.
+- **Mouse and keyboard for games** gives an app that supports them the PC's
+  own: free mouse movement, all buttons, and Esc as Esc. The right Ctrl key
+  gives the mouse back. Apps that don't take the mouse over show no pointer.
 
 - **Files to the phone**: the Send button, or drop them on the window's
-  frame. They go to the phone's Downloads; for an app (`.apk`) Android then
-  asks whether to install it.
+  frame. They go to the phone's Downloads.
 - **Files from the phone**: Share, then "Send to PC". They go to
   `Downloads\HyperFluid` on the PC, marked as downloads, and are never opened
   by themselves.
@@ -239,7 +261,7 @@ menu (...) has the rest.
   the phone's home screen, "Phone mode" in the desktop's apps panel) restart a light phone in the other mode,
   for this run: Manager's own setting stays.
 
-Closing the window ends the run. While the window is open, a classic phone's clock
+Closing the window ends the run (or pauses it: see `HF_KEEP` above). While the window is open, a classic phone's clock
 keeps time with the PC's.
 
 `HF_MODE=desktop` starts a 1920x1080 desktop instead of a phone: apps open in
@@ -274,8 +296,10 @@ own, so an app that looks closely can tell.
 
 | Setting | Effect |
 |---|---|
-| `HF_DEVICE=generic` | The image's own identity, 720x1280 |
+| `HF_DEVICE=<name>` | Another phone: `s25`, `s24ultra`, `a55`, `tabs9`, `pixel9pro`, `xiaomi14`, `oneplus12`; or `generic`, the image's own identity, 720x1280 |
 | `HF_SCREEN=1440x3120@560` | Another screen: width x height @ dpi |
+| `HF_FPS=120` | Frames a second, 15 to 240 (60 by default) |
+| `HF_SHOW_FPS=1`, `HF_VSYNC=1` | Count the frames in the title; wait for the monitor |
 | `HF_MODE=desktop` | A desktop: 1920x1080 landscape at 160 dpi, apps open in movable, resizable windows |
 | `HF_NET=0` | No internet |
 | `HF_SOUND=0` | No sound (`1`: also without a window) |

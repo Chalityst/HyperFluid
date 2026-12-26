@@ -100,7 +100,8 @@ fn settings(boot: &str, dir: &Path) -> String {
     let serial = dir.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let serial = format!("HF{:010X}", serial >> 24);
     let mut t = String::from("androidboot.boot_devices=\"pci0000:00/0000:00:03.0\",\"pci0000:00/0000:00:06.0\"\n");
-    let ours = [("hardware", "ranchu"), ("verifiedbootstate", "orange"), ("serialno", &serial), ("qemu", "1"), ("dalvik.vm.heapsize", "256m"), ("opengles.version", "196609"), ("hardwareegl", "emulation")];
+    let rate = crate::device::rate().to_string();
+    let ours = [("qemu.vsync", rate.as_str()), ("hardware", "ranchu"), ("verifiedbootstate", "orange"), ("serialno", &serial), ("qemu", "1"), ("dalvik.vm.heapsize", "256m"), ("opengles.version", "196609"), ("hardwareegl", "emulation")];
     ours.iter().for_each(|(k, v)| t += &format!("androidboot.{k}=\"{v}\"\n"));
     own.for_each(|(k, v)| t += &format!("{k}=\"{v}\"\n"));
     t

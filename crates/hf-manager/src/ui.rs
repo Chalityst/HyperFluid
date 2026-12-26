@@ -40,6 +40,7 @@ enum Page {
     Dashboard,
     Processor,
     Graphics,
+    Screen,
     Model,
     General,
     Storage,
@@ -257,9 +258,20 @@ unsafe extern "system" fn window(h: Handle, m: u32, w: usize, l: isize) -> isize
             let mut act = None;
             with(&mut |a| {
                 let typing = matches!(a.page, Page::New | Page::General);
+                if let (Page::Screen, Some(mut i)) = (a.page, a.edit.clone().or(a.current().map(|s| s.i.clone())).filter(|i| i.size == config::CUSTOM)) {
+                    let own = &mut i.custom[i.desktop as usize];
+                    match c.to_ascii_lowercase() {
+                        '\x08' => _ = own.pop(),
+                        c @ ('0'..='9' | 'x' | '@') if own.len() < 14 => own.push(c),
+                        _ => {}
+                    }
+                    if !matches!(c, '\r' | '\x1b') {
+                        a.edit = Some(i);
+                    }
+                }
                 match c {
                     '\r' if a.page == Page::New => act = Some(Act::Create),
-                    '\r' if typing => act = Some(Act::Save),
+                    '\r' if typing || a.page == Page::Screen => act = Some(Act::Save),
                     '\x1b' if a.chosen.is_some() => act = Some(Act::Go(Page::Dashboard)),
                     '\x08' if typing => _ = a.name.pop(),
                     c if typing && !c.is_control() && a.name.chars().count() < 40 => a.name.push(c),
@@ -505,6 +517,10 @@ impl App {
         if !self.name_fits(Some(&dir)) {
             return false;
         }
+        if i.size == config::CUSTOM && config::parse_screen(&i.custom[i.desktop as usize]).is_none() {
+            self.problem = "The screen's size must look like 1600x900@160 (320 to 5120 pixels, 72 to 999 dpi).".into();
+            return false;
+        }
         if let Err(e) = config::save(&dir, &i) {
             self.problem = format!("It could not be saved: {e}");
             return false;
@@ -680,13 +696,17 @@ impl App {
                 match page {
                     Page::Dashboard => self.draw_dashboard(c, body, &dir, &i, run),
                     Page::Processor => {
-                        let y = self.processor(c, body, &i);
+                        let mut y = self.processor(c, body, &i);
+                        if i.light {
+                            y = self.powers(c, body.x, y - 4.0, body.w, &i);
+                        }
                         self.later(c, body.x, y, run.is_some());
                     }
                     Page::Graphics => {
                         let y = self.graphics(c, body, &i);
                         self.later(c, body.x, y, run.is_some());
                     }
+                    Page::Screen => self.draw_screen(c, body, &i, run),
                     Page::Model => self.draw_models(c, body, &i, run),
                     Page::General => self.draw_general(c, body, &i, run),
                     _ => self.draw_storage(c, body, &dir, run),
@@ -741,7 +761,7 @@ impl App {
     fn draw_menu(&mut self, c: &Canvas) {
         c.fill(rect(0.0, TABS, MENU, c.h - TABS), 0.0, SIDE);
         let mut y = TABS + 26.0;
-        let instance = [('\u{e9d9}', "Dashboard", Page::Dashboard), ('\u{e950}', "Processor and memory", Page::Processor), ('\u{e7f4}', "Graphics and screen", Page::Graphics), ('\u{e8ea}', "Phone model", Page::Model), ('\u{e70f}', "Name and mode", Page::General), ('\u{eda2}', "Storage", Page::Storage)];
+        let instance = [('\u{e9d9}', "Dashboard", Page::Dashboard), ('\u{e950}', "Processor and memory", Page::Processor), ('\u{e7f4}', "Graphics card", Page::Graphics), ('\u{e740}', "Screen", Page::Screen), ('\u{e8ea}', "Phone model", Page::Model), ('\u{e70f}', "Name and mode", Page::General), ('\u{eda2}', "Storage", Page::Storage)];
         let program = [('\u{e977}', "This PC", Page::Pc), ('\u{e713}', "Settings", Page::Settings)];
         for (title, items) in [("INSTANCE", &instance[..]), ("PROGRAM", &program[..])] {
             if title == "INSTANCE" && self.list.is_empty() {
@@ -894,7 +914,7 @@ impl App {
         let last = fs::metadata(dir.join("running")).and_then(|m| m.modified()).map_or("Never".into(), ago);
         let tiles = [
             ('\u{e7f4}', "Graphics card", gpu_name(&i.gpu), Page::Graphics),
-            ('\u{e740}', "Screen", screen_size(i), Page::Graphics),
+            ('\u{e740}', "Screen", screen_size(i), Page::Screen),
             ('\u{eda2}', "Storage", size, Page::Storage),
             ('\u{e823}', "Last start", last, Page::Storage),
         ];
@@ -1004,15 +1024,70 @@ impl App {
             self.option(c, rect(a.x, y, a.w, 40.0), &name, note, on, Instance { gpu, ..i.clone() });
             y += 44.0;
         }
-        y += 18.0;
-        c.text("Screen", rect(a.x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
-        y += 30.0;
-        let w = (a.w - 8.0) / 2.0;
-        for (k, (name, sharp)) in [("Fast", false), ("Sharp", true)].into_iter().enumerate() {
-            let to = Instance { sharp, ..i.clone() };
-            self.option(c, rect(a.x + k as f32 * (w + 8.0), y, w, 40.0), name, &format!("{} pixels", screen_size(&to)), i.sharp == sharp, to);
+        y + 12.0
+    }
+
+    /// Ways to use the PC, each a set of choices.
+    fn powers(&mut self, c: &Canvas, x: f32, mut y: f32, w: f32, i: &Instance) -> f32 {
+        c.text("Set for", rect(x, y, 300.0, 22.0), 14.0, true, TEXT, Align::Left);
+        y += 28.0;
+        for (name, note, (cores, ram_mb, fps, size)) in config::POWERS {
+            let cores = if self.threads < 4 { 2 } else { cores };
+            let to = Instance { cores, ram_mb, fps, size, ..i.clone() };
+            self.option(c, rect(x, y, w, 38.0), name, note, *i == to, to);
+            y += 43.0;
         }
-        y + 56.0
+        y + 4.0
+    }
+
+    /// Choices beside each other, under a title.
+    fn row(&mut self, c: &Canvas, a: RectF, y: &mut f32, title: &str, all: Vec<(&str, bool, Instance)>) {
+        c.text(title, rect(a.x, *y, a.w, 20.0), 13.5, true, TEXT, Align::Left);
+        let w = (a.w - 8.0 * (all.len() - 1) as f32) / all.len() as f32;
+        for (k, (name, on, to)) in all.into_iter().enumerate() {
+            self.option(c, rect(a.x + k as f32 * (w + 8.0), *y + 25.0, w, 36.0), name, "", on, to);
+        }
+        *y += 72.0;
+    }
+
+    fn draw_screen(&mut self, c: &Canvas, a: RectF, i: &Instance, run: Option<(u32, bool)>) {
+        let mut y = a.y - 6.0;
+        let now = i.screen();
+        let (size, dpi) = now.split_once('@').unwrap_or((&now, ""));
+        let title = format!("Pixels: {} at {dpi} dpi", size.replace('x', " × "));
+        let all = ["Fast", "Sharp", "2K", "4K", "Custom"].into_iter().enumerate().map(|(size, name)| {
+            let mut to = Instance { size, ..i.clone() };
+            let own = &mut to.custom[i.desktop as usize];
+            if size == config::CUSTOM && own.is_empty() {
+                *own = now.clone(); // (to begin with)
+            }
+            (name, i.size == size, to)
+        }).collect();
+        self.row(c, a, &mut y, &title, all);
+        if i.size == config::CUSTOM {
+            let r = rect(a.x, y - 4.0, 300.0, 36.0);
+            let own = &i.custom[i.desktop as usize];
+            c.fill(r, 6.0, WELL);
+            c.outline(r, 6.0, if config::parse_screen(own).is_some() { BLUE } else { RED }, 1.3);
+            let n = c.text(own, rect(r.x + 14.0, r.y, r.w - 28.0, r.h), 14.0, false, TEXT, Align::Left);
+            c.fill(rect(r.x + 15.0 + n, r.y + 9.0, 1.4, 18.0), 0.0, TEAL);
+            c.text("Type width x height @ dpi: 320 to 5120 pixels, 72 to 999 dpi", rect(r.x + 316.0, r.y, a.w - 316.0, r.h), 12.5, false, DIM, Align::Left);
+            y += 40.0;
+        } else {
+            let names: &[(usize, &str)] = if i.desktop { &[(0, "Landscape"), (2, "Ultrawide")] } else { &[(0, "Portrait, as the phone"), (1, "Landscape"), (2, "Ultrawide")] };
+            let is = if i.desktop && i.shape == 1 { 0 } else { i.shape };
+            self.row(c, a, &mut y, "Shape", names.iter().map(|&(shape, n)| (n, is == shape, Instance { shape, ..i.clone() })).collect());
+            self.row(c, a, &mut y, "Size of text and buttons", ["Smaller", "Normal", "Larger", "Largest"].into_iter().zip(config::SCALES).map(|(n, scale)| (n, i.scale == scale, Instance { scale, ..i.clone() })).collect());
+        }
+        if i.light {
+            let names: Vec<_> = config::FPS.iter().map(|f| f.to_string()).collect();
+            self.row(c, a, &mut y, "Frames per second, at most", names.iter().zip(config::FPS).map(|(n, fps)| (n.as_str(), i.fps == fps, Instance { fps, ..i.clone() })).collect());
+        }
+        let half = rect(a.x, 0.0, (a.w - 24.0) / 2.0, 0.0);
+        let mut z = y;
+        self.row(c, half, &mut z, "Frame counter", vec![("Hidden", !i.counter, Instance { counter: false, ..i.clone() }), ("In the title", i.counter, Instance { counter: true, ..i.clone() })]);
+        self.row(c, rect(a.x + half.w + 24.0, 0.0, half.w, 0.0), &mut y, "VSync: wait for the monitor", vec![("Off, quicker", !i.vsync, Instance { vsync: false, ..i.clone() }), ("On, no tearing", i.vsync, Instance { vsync: true, ..i.clone() })]);
+        self.later(c, a.x, y, run.is_some());
     }
 
     fn mode(&mut self, c: &Canvas, a: RectF, i: &Instance) -> f32 {
