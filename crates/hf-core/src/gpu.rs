@@ -6,8 +6,9 @@
 //!
 //! - `GLProcessPipe`: the guest writes a 4-byte confirmation (100) and reads
 //!   back its 8-byte process id ("puid").
-//! - `refcount`: gralloc names a color buffer it holds; the host keeps
-//!   buffers until `rcCloseColorBuffer`, so this is accepted and dropped.
+//! - `refcount`: gralloc names a color buffer. The file goes along with the
+//!   buffer from program to program, and once all have closed it the buffer
+//!   is of no more use ([`Conn::close`]). Nothing else tells so.
 //! - `opengles`: the guest's GL driver (`libEGL_emulation`, gralloc,
 //!   hwcomposer) writes a 4-byte client-flags word, then encoded calls.
 //!   Each call is `opcode: u32, size: u32` (size counts the 8-byte header)
@@ -51,6 +52,8 @@ pub struct Host {
     /// Window surfaces: id -> the color buffer it draws to.
     pub(crate) surfaces: HashMap<u32, u32>,
     contexts: HashMap<u32, u32>,
+    /// Color buffers that no program has any more, but that are in use here.
+    ended: Vec<u32>,
     /// The color buffer last posted to the display, and how many posts.
     pub posted: Option<u32>,
     pub frames: u64,
@@ -195,6 +198,13 @@ pub struct Conn {
     host: HostRef,
     /// This connection's current context and surfaces.
     cur: crate::gles::Cur,
+    /// The app's number (`rcSetPuid`), and its Vulkan if it uses any.
+    app: u64,
+    vulkan: Option<crate::vk::Client>,
+    /// The pipe that an app keeps while it runs: with it go its objects.
+    alive: Option<crate::vk::App>,
+    /// Where answers from other threads go.
+    pub answer: Option<crate::vk::Answer>,
 }
 
 enum Service {
@@ -218,7 +228,7 @@ pub type ConnRef = Rc<RefCell<Conn>>;
 
 impl Conn {
     pub fn new(host: HostRef) -> ConnRef {
-        Rc::new(RefCell::new(Conn { service: Service::Unconnected, input: Vec::new(), output: VecDeque::new(), host, cur: Default::default() }))
+        Rc::new(RefCell::new(Conn { service: Service::Unconnected, input: Vec::new(), output: VecDeque::new(), host, cur: Default::default(), app: 0, vulkan: None, alive: None, answer: None }))
     }
 
     /// The guest writes: Err(errno) if the service does not exist.
@@ -291,6 +301,25 @@ impl Conn {
         !self.output.is_empty()
     }
 
+    /// The guest has closed it, everywhere.
+    pub fn close(&mut self) {
+        if let (Service::Refcount, Some(id)) = (&self.service, self.input.first_chunk()) {
+            let (h, id) = (&mut *self.host.borrow_mut(), u32::from_le_bytes(*id));
+            h.ended.push(id);
+            // What is on show, or drawn to, has to wait.
+            let (wait, done): (Vec<u32>, Vec<u32>) = std::mem::take(&mut h.ended).into_iter().partition(|id| h.posted == Some(*id) || h.surfaces.values().any(|b| b == id));
+            h.ended = wait;
+            if std::env::var_os("HF_GPU").is_some() {
+                eprintln!("[gpu] {} color buffers, {} of them in use though ended, {} textures kept", h.buffers.len(), h.ended.len(), crate::gles::kept(h));
+            }
+            for id in done {
+                if let Some(b) = h.buffers.remove(&id) {
+                    crate::gles::delete_texture(h, b.tex);
+                }
+            }
+        }
+    }
+
     /// Bytes waiting to be read: changes whenever readiness may have.
     pub fn replied(&self) -> u64 {
         self.output.len() as u64
@@ -299,7 +328,9 @@ impl Conn {
     fn serve(&mut self) {
         match self.service {
             Service::Unconnected => {}
-            Service::Refcount | Service::Silent => self.input.clear(),
+            // (Kept until the end: the buffer's name.)
+            Service::Refcount => self.input.truncate(4),
+            Service::Silent => self.input.clear(),
             Service::Sensors { ref mut on, ref mut last } => {
                 let vm = self.host.borrow().shared.borrow().area.is_some();
                 while let Some(msg) = qemud_message(&mut self.input) {
@@ -343,6 +374,9 @@ impl Conn {
                     let mut h = self.host.borrow_mut();
                     h.next_puid += 1;
                     let puid = h.next_puid;
+                    if crate::vk::on() {
+                        self.alive = Some(crate::vk::App::new(puid));
+                    }
                     self.output.extend(puid.to_le_bytes());
                 }
             }
@@ -369,8 +403,21 @@ impl Conn {
                     if !self.output.is_empty() && std::env::var_os("HF_GPU").is_some() {
                         eprintln!("[gpu] {} reply bytes unread before opcode {op}", self.output.len());
                     }
+                    if op >= crate::vk::FIRST {
+                        if let (None, Some(a)) = (&self.vulkan, &self.answer) {
+                            self.vulkan = Some(crate::vk::Client::new(self.app, a.clone()));
+                        }
+                        if let Some(v) = &self.vulkan {
+                            v.send(self.input[at..at + size].to_vec());
+                        }
+                        at += size;
+                        continue;
+                    }
                     let body = self.input[at + 8..at + size].to_vec();
                     at += size;
+                    if let (10033, Some(id)) = (op, body.first_chunk()) {
+                        self.app = u64::from_le_bytes(*id);
+                    }
                     let mut h = self.host.borrow_mut();
                     let begun = h.meter.on.then(std::time::Instant::now);
                     let reply = call(&mut h, &mut self.cur, op, &body);
@@ -822,6 +869,7 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
                 0x1F00 => "HyperFluid",
                 0x1F01 => "HyperFluid host renderer",
                 0x1F02 => "OpenGL ES 3.0",
+                0x1F03 if crate::vk::on() => return string_answer(&format!("{GL_EXTENSIONS}{}", crate::vk::FEATURES), a[1].v()),
                 0x1F03 => GL_EXTENSIONS,
                 0x8B8C => "OpenGL ES GLSL ES 3.00",
                 _ => "",
@@ -1028,6 +1076,7 @@ fn rc(h: &mut Host, cur: &mut crate::gles::Cur, op: u32, a: &[Arg]) -> (Vec<Vec<
             (vec![], v as i64)
         }
         // The host features the guest driver may use: OpenGL ES up to 3.0.
+        10069 if crate::vk::on() => string_answer(&format!("{HOST_FEATURES}{}", crate::vk::FEATURES), a[0].v()),
         10069 => string_answer(HOST_FEATURES, a[0].v()),
         _ => none,
     }

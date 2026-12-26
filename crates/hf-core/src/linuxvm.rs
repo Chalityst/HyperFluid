@@ -711,6 +711,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         let _ = crate::frame::MAP_FILE.set(dir.join("keymap.txt"));
     }
     let gold = goldfish::Devices::new(memory, vm.interrupter(), area.ptr as usize, started, feeds);
+    let _ = crate::vk::AREA.set(crate::vk::Area { mapper: vm.mapper(), gpa: goldfish::AREA, host: area.ptr as usize, size: goldfish::AREA_SIZE });
     std::mem::forget(area);
     devices.push(vsock::start(memory, vm.interrupter(), gold.opener()));
     let bus = pci::Bus::new(devices, goldfish::Space::new(memory));

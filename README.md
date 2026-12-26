@@ -27,7 +27,7 @@ A high-performance Android emulator written from scratch in Rust.
 | Internet over IPv4, through the PC's connection | IPv6, connections from outside to the phone, per-app network limits |
 | Several separate phones, made and started with HyperFluid Manager; four light ones at once on a 6-core PC | |
 | Shared storage: Files and Gallery | SD cards, USB drives |
-| OpenGL ES 3.0 on the host GPU, through ANGLE | Vulkan, hardware video decoding |
+| OpenGL ES 3.0 on the host GPU, through ANGLE; first Vulkan apps (`HF_VULKAN=1`, off by default) | Vulkan games, hardware video decoding |
 | Sound, through the PC's speakers | Microphone (apps record silence) |
 | Java apps and system services, Binder, SELinux (enforcing on light phones, permissive on classic ones) | Camera; sensors other than motion (light phones only) |
 | Bluetooth turns on (classic; a virtual controller, no radio) | Real Bluetooth devices |
@@ -353,6 +353,7 @@ work for both. A light phone's kernel log is printed with
 | `HF_LOGCAT=1` | Print all of Android's log, not just warnings |
 | `HF_DISPLAY=0` | Don't open the window (the guest's clock then runs ahead when idle) |
 | `HF_SCREENSHOT=file.bmp` | Save every frame shown there (slow) |
+| `HF_VULKAN=1` | Vulkan for apps, on the PC's own Vulkan (light phones; an early version) |
 | `HF_GPU_BACKEND=d3d11\|d3d9\|vulkan\|warp` | ANGLE's backend (`warp` needs no GPU) |
 | `HF_GPU_CARD=<LUID in hex>` | The graphics card to use, with `d3d11` |
 | `HF_HVSTATS=1` | Where the time went: exits, page faults, the costliest system calls |

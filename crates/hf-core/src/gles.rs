@@ -203,6 +203,11 @@ pub fn delete_texture(h: &mut Host, tex: u32) {
     sweep(h);
 }
 
+/// How many textures wait for their last use to end.
+pub fn kept(h: &Host) -> usize {
+    h.gles.kept.len()
+}
+
 /// Delete the kept textures that nothing shows any more.
 fn sweep(h: &mut Host) {
     let s = &mut h.gles;
@@ -421,6 +426,11 @@ pub fn create_context(h: &mut Host, id: u32) {
 pub fn destroy_context(h: &mut Host, id: u32) {
     if let Some(c) = h.gles.ctxs.remove(&id) {
         if let Some(g) = h.gles.gl() {
+            // (Framebuffers go with it, but renderbuffers are everybody's.)
+            switch(g, c.handle);
+            for (_, _, rb) in c.fbos.values() {
+                gl(g, "glDeleteRenderbuffers", &[1, rb as *const u32 as u64]);
+            }
             #[cfg(windows)]
             g.delete_context(c.handle as *mut std::ffi::c_void);
             #[cfg(not(windows))]
@@ -495,8 +505,17 @@ pub fn flush_surface(h: &mut Host, surface: u32) {
     h.gles.flip_fbos = (rf, df);
 }
 
-/// rcDestroyWindowSurface: free its drawing texture.
+/// rcDestroyWindowSurface: free its drawing texture, and first what each
+/// context has made to draw in it (that would keep the texture's memory).
 pub fn destroy_surface(h: &mut Host, surface: u32) {
+    let made: Vec<_> = h.gles.ctxs.values_mut().filter_map(|c| c.fbos.remove(&surface).map(|f| (c.handle, f))).collect();
+    if let (Some(g), false) = (h.gles.gl(), made.is_empty()) {
+        for (handle, (fbo, _, rb)) in &made {
+            switch(g, *handle);
+            gl(g, "glDeleteFramebuffers", &[1, fbo as *const u32 as u64]);
+            gl(g, "glDeleteRenderbuffers", &[1, rb as *const u32 as u64]);
+        }
+    }
     if let Some((t, _, _)) = h.gles.backing.remove(&surface) {
         delete_texture(h, t);
     }

@@ -461,7 +461,7 @@ impl Devices {
 }
 
 /// The renderer's thread.
-fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
+fn render(g: &Arc<Shared>, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
     let host: crate::gpu::HostRef = Default::default();
     host.borrow_mut().meter.on = std::env::var_os("HF_STATS").is_some();
     host.borrow().shared.borrow_mut().area = Some((area, AREA_SIZE as usize));
@@ -528,6 +528,17 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
             crate::frame::say(if ok { "Saved in Pictures, HyperFluid" } else { "The screenshot could not be saved" });
         }
         let job = g.jobs.lock().unwrap().pop_front();
+        // (After the job is taken: whoever sent it may have finished a
+        // picture before.)
+        if crate::vk::on() {
+            for p in crate::vk::posts() {
+                let mut h = host.borrow_mut();
+                match h.buffers.get(&p.buffer).map(|b| b.tex) {
+                    Some(tex) if tex != 0 => crate::gles::update(&mut h, tex, 0, 0, p.width, p.height, 0x1908, 0x1401, &p.pixels),
+                    _ => {}
+                }
+            }
+        }
         let Some(job) = job else {
             if idle.elapsed() < Duration::from_micros(50) {
                 std::hint::spin_loop();
@@ -555,7 +566,27 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
         };
         match job {
             Job::Write(id, pipe, data) => {
-                let c = conns.entry(id).or_insert_with(|| crate::gpu::Conn::new(host.clone()));
+                let c = conns.entry(id).or_insert_with(|| {
+                    let c = crate::gpu::Conn::new(host.clone());
+                    if crate::vk::on() {
+                        // (Vulkan answers from threads of its own.)
+                        let (g, pipe) = (g.clone(), pipe.clone());
+                        c.borrow_mut().answer = Some(Arc::new(move |b| {
+                            let mut s = pipe.state.lock().unwrap();
+                            s.out.extend(b);
+                            if s.wake {
+                                s.wake = false;
+                                g.signal(id, WAKE_READ);
+                            }
+                            pipe.news.notify_all();
+                            drop(s);
+                            if let Some(d) = &pipe.tell {
+                                d.poke();
+                            }
+                        }));
+                    }
+                    c
+                });
                 let conn = c.clone();
                 let mut c = c.borrow_mut();
                 let ok = c.write(&data).is_ok();
@@ -587,7 +618,9 @@ fn render(g: &Shared, area: usize, begun: Instant, feeds: Vec<input::Feed>) {
                 }
             }
             Job::Close(id) => {
-                conns.remove(&id);
+                if let Some(c) = conns.remove(&id) {
+                    c.borrow_mut().close();
+                }
                 senses = senses.filter(|s| s.0 != id);
             }
             Job::Picture(path, done) => {

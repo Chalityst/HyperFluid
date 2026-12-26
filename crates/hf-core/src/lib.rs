@@ -59,6 +59,7 @@ pub mod signal;
 pub mod simd;
 pub mod vdso;
 pub mod vfs;
+pub mod vk;
 pub mod waits;
 pub mod watch;
 #[cfg(windows)]

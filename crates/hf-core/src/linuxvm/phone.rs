@@ -103,6 +103,9 @@ fn settings(boot: &str, dir: &Path) -> String {
     let rate = crate::device::rate().to_string();
     let ours = [("qemu.vsync", rate.as_str()), ("hardware", "ranchu"), ("verifiedbootstate", "orange"), ("serialno", &serial), ("qemu", "1"), ("dalvik.vm.heapsize", "256m"), ("opengles.version", "196609"), ("hardwareegl", "emulation")];
     ours.iter().for_each(|(k, v)| t += &format!("androidboot.{k}=\"{v}\"\n"));
+    if crate::vk::on() {
+        t += "androidboot.hardware.vulkan=\"ranchu\"\n";
+    }
     own.for_each(|(k, v)| t += &format!("{k}=\"{v}\"\n"));
     t
 }
