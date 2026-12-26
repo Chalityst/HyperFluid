@@ -220,21 +220,10 @@ fn wide(s: &str) -> Vec<u16> {
 /// The title bar's color, as 0xBBGGRR.
 const CAPTION: u32 = 0x24_170f;
 
-/// The program's icon: a ring with a drop in it.
+/// The program's icon, for its window.
 fn icon(inst: Handle) -> Handle {
     const N: usize = 32;
-    let mut px = vec![0u8; N * N * 4];
-    for (k, p) in px.chunks_exact_mut(4).enumerate() {
-        let (x, y) = ((k % N) as f32 - 15.5, (k / N) as f32 - 15.5);
-        let d = x.hypot(y);
-        // (A drop narrows upwards.)
-        let drop = 5.5 - x.hypot(y - 2.0).min(if y < 2.0 { x.abs() * 1.6 + (2.0 - y) * 0.62 } else { 99.0 });
-        let a = (3.0 - (d - 12.5).abs()).max(drop).clamp(0.0, 1.0);
-        let t = (y + 15.5) / 31.0;
-        let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
-        p.copy_from_slice(&[mix(255.0, 225.0), mix(96.0, 214.0), mix(92.0, 48.0), (a * 255.0) as u8]);
-    }
-    unsafe { CreateIcon(inst, N as i32, N as i32, 1, 32, vec![0u8; N * N / 8].as_ptr(), px.as_ptr()) }
+    unsafe { CreateIcon(inst, N as i32, N as i32, 1, 32, vec![0u8; N * N / 8].as_ptr(), crate::logo::pixels(N).as_ptr()) }
 }
 
 /// Open the window and serve it until it is closed.

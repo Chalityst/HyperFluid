@@ -5,6 +5,8 @@
 
 mod config;
 #[cfg(windows)]
+mod logo;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod win;

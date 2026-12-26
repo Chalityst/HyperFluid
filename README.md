@@ -196,6 +196,11 @@ starts them, without a command line:
 - They are kept in a folder named `home` beside the program if there is one,
   or else in `%LOCALAPPDATA%\HyperFluid`. `HF_MANAGER_HOME` names another.
 
+`make-app.py` puts everything a light phone needs into one folder, with
+`HyperFluid.exe` to open: the programs, Google's image, ANGLE and the
+interface. Move the folder as you like. Run it again to update the app: its
+phones are kept. It is for your own PC: Google's image may not be passed on.
+
 An instance's first start takes longer, as on a new phone. Without the
 manager, for a classic phone, `HF_DATA=<folder>` keeps a run's own files in that folder instead of
 the image's.
